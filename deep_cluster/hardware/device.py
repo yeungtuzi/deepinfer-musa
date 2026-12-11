@@ -11,11 +11,29 @@ from typing import Literal
 
 from deep_cluster.hardware import ascend, nvidia
 
-AcceleratorKind = Literal["cpu", "nvidia", "ascend"]
+AcceleratorKind = Literal["cpu", "nvidia", "ascend", "musa"]
+
+
+def musa_is_available() -> bool:
+    """find_spec first: a non-MUSA host never pays the torch_musa import."""
+    import importlib.util
+
+    try:
+        if importlib.util.find_spec("torch_musa") is None:
+            return False
+        import torch
+
+        return bool(torch.musa.is_available())
+    except Exception:
+        return False
 
 
 @functools.cache
 def accelerator_kind(*, _root: Path = Path("/")) -> AcceleratorKind:
+    # envs 缺省 "nvidia"（不区分未设置/显式）：两者都允许探测 musa。
+    accel = os.environ.get("DEEPINFER_ACCELERATOR") or "nvidia"
+    if accel == "musa" or (accel == "nvidia" and musa_is_available()):
+        return "musa"
     if ascend.is_available(_root=_root):
         return "ascend"
     if nvidia.is_available(_root=_root):
@@ -148,9 +166,11 @@ def num_gpus(
     return visible_device_count(_root=_root, _environ=_environ)
 
 
-def get_bf16_tflops_limit() -> int:
+def get_bf16_tflops_limit() -> float:
     if accelerator_kind() == "ascend":
         return 432
+    if accelerator_kind() == "musa":
+        return 397.0  # MTT S5000 bf16 GEMM 实测 374-397 TFLOPS (T3/T4)
     if is_sm_major_10():
         return 2500 if platform.machine() in {"aarch64", "arm64"} else 2250
     raise RuntimeError("unknown GPU type")
@@ -158,7 +178,7 @@ def get_bf16_tflops_limit() -> int:
 
 @functools.cache
 def is_sm_major_10() -> bool:
-    if accelerator_kind() != "nvidia":
+    if accelerator_kind() != "nvidia":  # nvidia-only probe; musa always False
         return False
     capability = nvidia.compute_capability()
     return capability is not None and capability[0] == 10

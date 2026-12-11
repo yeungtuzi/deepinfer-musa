@@ -13,6 +13,9 @@ def _so_platform_tag() -> str:
     只用轻量信号（环境变量 / deep_cluster.hardware），严禁在此 import torch。
     """
     accelerator = envs.DEEPINFER_ACCELERATOR
+    # envs 的缺省值是 "nvidia"；未显式设置时留空，交给 accelerator_kind() 探测（含 musa）。
+    if accelerator == "nvidia" and "DEEPINFER_ACCELERATOR" not in os.environ:
+        accelerator = ""
     if not accelerator:
         try:
             from deep_cluster.hardware import accelerator_kind
@@ -20,7 +23,7 @@ def _so_platform_tag() -> str:
             accelerator = accelerator_kind()
         except Exception:
             accelerator = ""
-    if accelerator not in ("nvidia", "ascend"):
+    if accelerator not in ("nvidia", "ascend", "musa"):
         accelerator = "nvidia"  # 无加速卡 / 探测失败：缺省按 nvidia
     return f"{accelerator}-{os.uname().machine}"
 

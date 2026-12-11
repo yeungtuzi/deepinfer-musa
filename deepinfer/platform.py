@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import enum
 import functools
+import importlib.util
 import os
 import warnings
 from typing import TYPE_CHECKING
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
 class PlatformEnum(enum.Enum):
     GPU = enum.auto()
     NPU = enum.auto()
+    MUSA = enum.auto()
 
 
 class Platform:
@@ -219,9 +221,28 @@ class PlatformNPU(Platform):
             )
 
 
+def _is_musa_platform() -> bool:
+    """Explicit DEEPINFER_ACCELERATOR=musa wins; otherwise probe torch_musa.
+
+    Probes with find_spec so a non-MUSA host never pays the import cost.
+    """
+    explicit = os.environ.get("DEEPINFER_ACCELERATOR")
+    if explicit:
+        return explicit == "musa"
+    if importlib.util.find_spec("torch_musa") is None:
+        return False
+    import torch
+
+    return torch.musa.is_available()
+
+
 @functools.cache
 def get_platform() -> Platform:
     from deep_cluster.hardware import accelerator_kind
 
+    if _is_musa_platform():
+        from deepinfer.platforms import PlatformMusa
+
+        return PlatformMusa()
     platform_class = PlatformNPU if accelerator_kind() == "ascend" else PlatformGPU
     return platform_class()

@@ -178,7 +178,7 @@ class ParallelProcessGroup:
         seen: set[int] = set()
         for value in self.__dict__.values():
             try:
-                if not isinstance(value, ProcessGroup) or dist.get_backend(value) not in ("nccl", "hccl"):
+                if not isinstance(value, ProcessGroup) or dist.get_backend(value) not in ("nccl", "hccl", "mccl"):
                     continue
             except Exception:
                 continue
