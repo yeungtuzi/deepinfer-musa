@@ -112,4 +112,10 @@ def install_shims(*, force: bool = False) -> dict[str, str]:
         patch_attr("deep_ep.EngramBuffer", HostEngramBuffer)
     except ImportError:
         logger.info("patch_imports: T9b engram_buffer absent, keeping the placeholder EngramBuffer")
+    try:  # T11a force-overrides tile_kernels.{quant,moe,transform,config} even when real pkg exists
+        from deepinfer.musa_ops.shims import tile_kernels_shim
+
+        tile_kernels_shim.register(sys.modules[__name__], force=True)
+    except ImportError:
+        logger.info("patch_imports: T11a tile_kernels_shim absent")
     return dict(_SHIMS)
