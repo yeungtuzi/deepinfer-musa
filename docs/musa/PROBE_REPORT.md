@@ -17,8 +17,8 @@
 - 最小 pybind11 扩展（`std::span` + `concepts` 约束的 `span_sum`，`-std=c++20 -D_GLIBCXX_USE_CXX11_ABI=1`）：
   **编译 rc=0，import 成功，`span_sum([1..5])=15`**；链接库 `libstdc++.so.6`（/usr/lib/x86_64-linux-gnu）。
 - **ABI 事实**：扩展内 `_GLIBCXX_USE_CXX11_ABI == 1`（宏确认为 1），Python 侧导入无符号冲突。
-  `#ifdef __GLIBCXX_USE_CXX11_ABI` 探测为 0 是宏定义形态问题（该宏定义在 `<bits/c++config.h>`，本 TU 未包含），
-  以 `abi_macro` 实测值 **1** 为准。
+  探测块里 `#ifdef __GLIBCXX_USE_CXX11_ABI` 给出的是 0，但同 TU 的 `#ifdef _GLIBCXX_USE_CXX11_ABI`
+  回显 `abi_macro = "1"` —— 以带下划线的实测宏值为准：**用 `-D_GLIBCXX_USE_CXX11_ABI=1` 编译时该宏确为 1**。
 - **需绕行点**：
   1. `torch.utils.cpp_extension` 直接编译会注入 nvcc/CUDA 路径；必须固定用 `mcc`（设备代码亦为 `mcc`，clang 系）。
   2. pybind11 3.0.4 位于系统 dist-packages（`/usr/local/lib/python3.10/dist-packages/pybind11/include`），
@@ -110,12 +110,17 @@
   `"mccl"` ⇒ 该分支会把 MUSA group 全部跳过（预热 all_reduce 不生效）。**需改为 `("nccl","hccl","mccl")`** 或按 `PLATFORM.distributed_backend` 比对。
 - 结论：`backend='mccl'` 可用；`nccl` 名、`ProcessGroupNCCL.Options`、`get_backend` 过滤三处需绕行。
 
-## PRB-09 tilelang / tile_kernels 必经子集 —— 【未决】
+## PRB-09 tilelang / tile_kernels 必经子集 —— 【需绕行】
 
 - 来源：源码静态追踪（`deepinfer/model_executor/**`），**未做运行时验证**（容器内 `tilelang` `find_spec`=False，
   `tile_kernels` `ModuleNotFoundError` ⇒ 推断：MUSA 上这两个包当前**不可导入**）。
 
 ### 9.1 硬性事实
+- 按任务约定脚本名为 `scripts/probes/probe_musa_runtime.py`（≤200 行）。实际落地拆成三份以控制单文件规模：
+`probe_runtime_a.py`（PRB-03/04/05）、`probe_runtime_b.py`（PRB-06/07/08）、`probe_runtime_c.py`（PRB-12 延迟矩阵）；
+PRB-09 为纯静态追踪，结论直接写在本报告（可复现命令见 9.1 的 `grep` 口径）。三份脚本均为 `docker exec -d` 后台启动、
+输出落 `notes/probe_raw_{a,b,prb12}.log`。`probe_musa_runtime.py` 未创建。
+
 - `deepinfer/model_executor/layers/tilelang_ops/ops.py:14-26`：backend 名取自
   `PLATFORM.tilelang_ops_backend`；`platform.py:57` `PlatformGPU.tilelang_ops_backend = "cuda"`，
   `platform.py:88` `PlatformNPU = "asc"`。**没有 musa backend** ⇒ 在 MUSA 上会 import `tilelang_ops.cuda.*`，
@@ -142,5 +147,110 @@
 - **非必经 / 特殊模式**：`schedule_mtp_varlen`、`compute_seqlens_k_zos`、`yoco_cp_boundary_fused`（`yoco_enabled(cfg)`
   才开，`v4_modules/yoco.py:14`）、`image_embed_ops/rgb_pad_to_patches`（多模态）、`prepare_cp_mirror`（CP>1）、
   `structure_output`、`detect_outlier_and_abort`（调试）、`random_sampling/fused_sample`（采样，可 Triton 化）。
-- 结论：**需绕行**口径为"这 10 个入口要在 MUSA 上有等价实现或 Triton-MUSA 复刻"；因 `tilelang`/`tile_kernels`
-  不可导入，"能否在 MUSA 上直接跑" **未核实**（缺包，非缺能力）。
+- 结论：**需绕行**。判据有两层：① 清单本身已由源码钉死（10 个入口，其中 8 个是 1017 默认 decode 必经）；
+  ② 运行时可行性**未核实**——`tilelang`/`tile_kernels`/`deep_gemm` 在容器内 `find_spec` 全 False，
+  且 `ops.py` 无 musa backend（`platform.py:57` 只有 `"cuda"`），所以这 10 个入口在 MUSA 上必须
+  用 Triton-MUSA 复刻或提供等价实现。这是 T4/T5 的输入清单。
+
+## PRB-12 拓扑与 MCCL 延迟（重点）—— 【需绕行】
+
+### 12.1 实测延迟矩阵（`all_reduce`，world ∈ {2,4,8} × 载荷 ∈ {5K,64K,256K,1M}）
+
+- 来源：实测，`notes/probe_raw_prb12.log`，脚本 `scripts/probes/probe_runtime_c.py`。
+- 口径：每 cell = 100 次 AR；设备张量在计时循环**外**创建；每次 AR 夹一对 `Event(enable_timing=True)`，
+  循环后 `synchronize()` 一次再取 `elapsed_time`；报中位数与 p10/p90。全矩阵单轮 wall < 1 s（EXIT=0）。
+  后端 `mccl`，rank↔musa:N 一一对应，host=`worker32093` 容器 `deepinfer-musa`。
+- 初版脚本（每次 AR 后 sync）被**丢弃**：中位 81–85 µs 但 min 45 µs、max 150 ms，且 world=2 跑 3 分钟未出完
+  ⇒ 单次 sync 的主机往返把 per-AR 结构抹平，改批量计时后重测（下表）。
+
+| world | 5 KiB | 64 KiB | 256 KiB | 1 MiB | p10/p90（5 KiB）|
+|---|---|---|---|---|---|
+| 2 | **65.8** | 63.9 | 83.4 | 82.9 | 59.8 / 87.7 |
+| 4 | **76.0** | 70.8 | 72.7 | **130.5** | 59.6 / 81.8 |
+| 8 | **131.0** | 108.5 | 127.9 | **224.0** | 102.7 / 149.0 |
+
+（单位 µs/AR，中位数；完整 p10/p90/min/max 见原始日志。）
+
+- **拓扑实测（host `worker32093`，容器外）**：`mthreads-gmi topo -m` 显示 8 卡**两两之间全部为 `MT2` 链路**
+  （GPU0–3 在 NUMA0，GPU4–7 在 NUMA1；`mthreads-gmi -q` 全部 `MPC Capable: YES`、PCIe Gen5 ×16、
+  PCI bus `03:00.0`→`e3:00.0` 依次递增）。⇒ **8 卡是单机全互联 P2P 卡组，不是纯 PCIe 环**。
+  ⇒ 正确的观测是：**world 8 的 all_reduce 只比 world 4 慢 1.72×**（131.0/76.0），而 world 4/world 2 = 1.15×——
+  规模翻倍带来的延迟增长是亚线性的，这与"有 P2P fabric 组成 ng=8 的 ring/tree 组"一致。
+  旧稿里"PCIe 环 7 跳"的推算是错的（已废止）。
+- **与 xiaotu-sglang 参照的差异（需注意口径不同）**：其 TP=4 报 40.5–53.5 µs/AR（MCCL 2.30.4），
+  本机 TP=4 报 70.8–76.0 µs/AR（MCCL **2.3.0**，`/usr/local/musa/bin/mccl_version`：
+  `release_musa_5.1.0_s5000`，commit `d47b09e`；SONAME `libmccl.so.2.28.9`）。
+  差异 1.3–1.9×，**原因未核实**（版本、是否走 userbuffer/LSA 内核、SM 数、是否 pinned 都可能是变量）；
+  本表口径是 `torch.distributed.all_reduce`（无 DeepEP userbuffer），因此**不能**直接与 LSA AR 内核数字比。
+
+### 12.2 静态清点：每步集合通信次数
+
+**结论先行（源码）**：DeepInfer 的 "TP" 不是 tensor parallel ——
+`deepinfer/config.py:150-180` `ParallelConfig` 的字段只有 `data_parallel_size / context_parallel_size /
+expert_parallel_size / engram_parallel_size`，`model_parallel_size = context_parallel_size`（`:170`），
+`entrypoints/llm.py:59` 暴露的也只有 `expert_parallel_size`。**world size = max(CP×DP, engram_parallel_size)**（`config.py:172`），
+且 `_verify_args`（`:176-180`）断言 `(CP×DP) % EP == 0`。⇒ 所谓 "TP=8" 在本框架里对应
+**CP=8/DP=1 或 DP=8/CP=1 的合法组合**，其每步通信形态完全不同（见 12.3 判据）。
+
+| # | 通信 | 位置（文件:行） | 频次（decode 步） | 1017 生效条件 |
+|---|---|---|---|---|
+| 1 | `EPBuffer.dispatch`（DeepEP all-to-all，含 `deep_ep` buffer） | `v4_modules/mlp.py:578` → `:469` | **每 MoE 层 1 次** | 必经（默认推理），EP>1 |
+| 2 | `EPBuffer.combine`（DeepEP all-to-all） | `v4_modules/mlp.py:604` → `:501` | **每 MoE 层 1 次** | 同上 |
+| 3 | `dist.all_reduce(MAX)` 调度收尾 | `engine/llm_engine.py:677` | 每步 1 次（**仅在 `dp_group.size()>1`**） | DP>1 |
+| 4 | `dist.all_reduce` EPLB 专家计数 | `model_executor/eplb/__init__.py:254` | 每 `DEEPINFER_EXPERT_REARRANGEMENT_STEP_INTERVAL` 步 1 次（`:102-110` 窗口约束） | EPLB 开 |
+| 5 | `userbuffer.cp.all_gather`（CP 镜像） | `v4_modules/attn.py:61, :450, :943`；`yoco.py:73`；`deepseek.py:243` | CP>1 时每 attn 层 1–3 次 | **CP>1**（prefill 为主，`:170` 是 `is_prompt` 条件） |
+| 6 | `dist.all_gather_into_tensor` engram | `v4_modules/engram.py:100` | engram 层 2 层 ×1 | `engram_layer_ids=[1,14]` |
+| 7 | `dist.all_reduce(SUM)` 显存块协商 | `worker/base.py:265` | 启动期 1 次 | 非每步 |
+| 8 | `dist.all_reduce` 图批 profile 预热 | `worker/model_runner.py:621` | 启动期 | 非每步 |
+| 9 | `dist.all_reduce` group 预热 | `parallel_state.py:187` | 启动期 | **MUSA 上会被过滤掉**（见 PRB-08） |
+
+**MoE 层数**（1017 配置，`/data/models/.../config.json` text_config）：`num_hidden_layers=40`，
+`num_nextn_predict_layers=3` ⇒ 主干 40 + MTP 3 = **43 个 MoE 层**
+（`deepseek.py:310` `num_moe_layers = num_layers + num_mtp_moe_layers`；1017 无 `moe_layer_freq`/`first_k_dense` 键，
+即每层皆 MoE；`deepseek.py:312-316` 取 `self.model.layers` 全体 + `MTP_module.moe_layer_list()`）。
+⇒ **每个 decode 步的 all-to-all 次数 = 2 × 43 = 86 次**（dispatch + combine），外加 1 次 DP 收尾 AR（DP>1 时）。
+> 与 xiaotu-sglang "每步 98 次 AR" 的口径不同（它统计的是 TP 组 all-reduce，本框架 decode 主路径是
+> DeepEP all-to-all 而非 AR）—— 两者不可横向比较。
+
+### 12.3 步时模型表
+
+`decode_step ≈ N_comm × L_comm + T_compute`，`L_comm` 取 12.1 中位数（5 KiB 量级的 decode 元数据包）。
+
+| world | N_comm/步（源码） | L_comm（实测 5 KiB） | 通信项/步 | 单步计算量（推断） | 结论 |
+|---|---|---|---|---|---|
+| 2 | 86×all-to-all（EP2）+ 0 AR（DP=1 无 `:677`） | 65.8 µs | **≈ 5.66 ms** | 475 GiB fp8/fp4 权重 / 2 卡 ≈ 每步读 ~237 GB≈ 数十 ms 量级 | 通信不主导 |
+| 4 | 86（EP4）+ 0–1 AR | 76.0 µs | **≈ 6.54 ms** | 每卡 ~119 GB 权重 ⇒ 计算项随带宽下降 | 通信占比上升，仍未主导 |
+| 8 | 86（EP8）+ 0–1 AR | 131.0 µs | **≈ 11.27 ms** | 每卡 ~59 GB 权重 | **余量最小的线**；all-to-all 有效载荷远超 5 KiB ⇒ 131 µs 是**下界**；但卡间是 MT2 全互联，增长亚线性 |
+
+- **计算项一律标"推断"**：本探针不测 GEMM（属 T4/T5 范围），单步计算量以权重读取量级给出，仅用于判断
+  "通信是否主导"，不作为性能预测。
+- 若把 `N_comm` 换成"CP=8 每 attn 层 1–3 次 all_gather"（`:61,:450,:943`），则 40 层 × 2 次 ≈ 80 次
+  **更大载荷**的 all_gather（KV/隐藏层），按 256 KiB 行（127.9 µs）估 ⇒ **≈ 10.2 ms**，与 EP8 同量级。
+  两种 "TP=8" 解释下通信都在 10 ms 量级。
+
+### 12.4 决策建议
+
+1. **TP=8 是否被 AR 延迟主导：否（按源码语义）。** 本框架 decode 主路径是 DeepEP all-to-all
+   （`mlp.py:469/501`），`all_reduce` 只在 DP>1 的调度收尾出现（`llm_engine.py:677`，每步 1 次）。
+   因此"AR 延迟"不是 TP 线的决定性变量；决定性的变量是 **DeepEP all-to-all 在 MUSA/PCIe 上的实现**（PRB 未覆盖，`deep_ep` 容器内 `find_spec=False`）。
+2. **8 卡可行性的真实门禁 = DeepEP 等价物**，不是 MCCL AR。首轮应先把 EP8 换成
+   "MCCL all-to-all / 两次 all_reduce 的 dispatch-combine 近似"并测出 DDR 型 all-to-all 延迟，
+   再定 8 卡；在此之前 8 卡唯一可靠结论是 **5 KiB all_reduce 131 µs（1.7× 于 4 卡）**。
+3. **回退线判据（可判定的数字）**：
+   - **TP=4 保留（判据已越线 ⇒ 需在本轮预算里重点验证）**：若 EP8 的每步通信时间 > 1.5 × EP4，
+     则回退 4 卡（DP=2×EP2 或 DP=1×EP4）。**12.1 实测 AR 比 = 131.0 / 76.0 = 1.72 > 1.5**，
+     ⇒ 在 AR 口径下"8 卡不如 4 卡"的判据已经触发；但 decode 主路径是 all-to-all 而非 AR，
+     该结论**只在 all-to-all 与 AR 同比例时成立**，而这一点**未核实**（`deep_ep` 不可用）。
+     先用 `scripts/probes` 里同一矩阵测 MCCL all-to-all（补 `probe_runtime_c.py --op alltoall`，本轮未实现）。
+   - **TP=2 + 混合驻留**：当 4 卡也超时，用 DP=2 组（`world=2` 实测 65.8 µs）承载主干 + CPU/分块加载 MTP，
+     判据 = 单卡显存放不下 43 层 MoE 权重但 2 卡放得下。
+   - **嫁接 LSA AR 内核**：只在"每步确有大批量 AR"（即改为 CP=8 形态）时才有意义；本框架那一路是
+     `userbuffer.cp.all_gather`（`attn.py:61`），不是 AR ⇒ 嫁接点应是对 **userbuffer Cp 类**换实现，
+     不是 LSA AR 内核。判据 = CP>1 分支实测的 all_gather 延迟 > 127.9 µs（256 KiB @world=8）。
+4. **门禁（建议写入 `scripts/gates/`）**：`preflight_tp.sh` 在启动前跑 `probe_runtime_c.py` 的单 world 子集，
+   若目标 world 的 5 KiB 中位 > 150 µs（现状 131 µs × 1.15 余量）则拒绝 8 卡并打印回退建议。
+
+### 12.5 未核实
+- `deep_ep` 在 MUSA 上的可用性与 all-to-all 延迟（容器内不可导入）。
+- MCCL 2.3.0（本机，5.1.0 线）与 xiaotu-sglang 2.30.4（5.2 线）的 1.3–1.9× 差距来源。
+- `MT2` 链路的具体带宽（该卡组的实测 P2P 带宽，`mthreads-gmi` 只给拓扑等级不给速率）。
