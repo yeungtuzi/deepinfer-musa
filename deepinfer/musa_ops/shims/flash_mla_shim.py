@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MUSA reference shim for ``flash_mla`` (CONTRACT_SPEC §1, 4 symbols + 4 fused methods).
+
+Call-site contract summary (shapes/dtypes verified against upstream callers):
+  - ``flash_mla_sparse_fwd(query, kv, indices, sm_scale=None, d_v=None, attn_sink=None, topk_length=None)``
+    Call: ``attention_backend.py:64-74``, ``attn.py:617-626``.
+    ``query`` [total_q, H_q, D] bf16, ``kv`` [total_k, H_kv, D] bf16, ``indices`` [total_q, 1, topk]|[total_q, topk] int32 (-1 invalid),
+    ``attn_sink`` [H_q] fp32|None (``mla_attn.py:295``), ``topk_length`` [total_q] int32|None.
+    Returns ``(output [total_q, H_q, d_v], max_logits [total_q, H_q] fp32, lse [total_q, H_q] fp32)``.
+  - ``flash_mla_with_kvcache(q, k_cache, block_table=None, cache_seqlens=None, head_dim_v=None, ..., indices=None, ...)``
+    Call: ``attention_backend.py:124-146``, ``attn.py:660-670,994-1007``.
+    ``q`` [B, s_q, H_q, D], ``k_cache`` [num_blocks, block_size, H_kv, bytes_per_tok] uint8 (V41_FORMAT: D fp8_e4m3fn + D//32 uint8 ue8m0,
+    ``cache_common.py:109-118,314-318``) or bf16/fp16/fp32. Supports paged (``block_table``+``cache_seqlens``) & sparse slot ``indices`` (+``extra_k_cache``).
+    Returns ``(output [B, s_q, H_q, d_v], lse [B, H_q, s_q] fp32)``. ``is_causal``/``page_block_size`` absent at callers (unverified).
+  - ``fused_norm_rope_attn_rope_cast.{prefill,decode,permute_q_b_proj,permute_wv_proj}``
+    Call: ``attention_backend.py:51-60,108-121``, ``attn.py:114,143,177-189``.
+    ``prefill`` -> ``(out_fp8, out_sf, max_logits, lse)``; ``decode`` -> ``(out_fp8, out_sf, lse)``;
+    ``permute_*`` -> paired identity clone (internal hardware channel permutation unverified without NV source).
+  - ``flash_mla_interface.FlashMLASchedMeta``: zero-arg metadata for ``defaultdict`` (``input_metadata.py:389``, ``dflash.py:83``).
+"""
+from __future__ import annotations
+
+import sys
+from types import ModuleType, SimpleNamespace
+from typing import Any
+import torch
+
+_KV_CHUNK = 4096
+
+
+class FlashMLASchedMeta:
+    """Minimal scheduling metadata placeholder required by InputMetadataV4/DFlash."""
+
+    def __init__(self, tile_scheduler_metadata: Any = None, num_splits: Any = None) -> None:
+        self.tile_scheduler_metadata, self.num_splits = tile_scheduler_metadata, num_splits
+        self.cache: dict[str, Any] = {}
+
+    def clear(self) -> None:
+        self.cache.clear()
+
+
+flash_mla_interface = ModuleType("flash_mla.flash_mla_interface")
+flash_mla_interface.FlashMLASchedMeta = FlashMLASchedMeta
+
+
+def _dequant_v41_kv(raw: torch.Tensor, head_dim: int, out_dtype: torch.dtype) -> torch.Tensor:
+    bpt, expected = raw.shape[-1], head_dim + head_dim // 32
+    if head_dim % 32 != 0 or bpt != expected:
+        raise NotImplementedError(
+            f"Unsupported uint8 KV cache layout: bytes_per_token={bpt}, expected V41_FORMAT={expected} "
+            f"(FP8 E4M3 + UE8M0/32 for head_dim={head_dim}); other formats (e.g. V41_FP4_FORMAT) lack contract"
+        )
+    q_bytes = raw[..., :head_dim].contiguous().view(torch.float8_e4m3fn).to(torch.float32)
+    u8 = raw[..., head_dim:].contiguous()
+    sf = torch.where(u8 == 0, torch.zeros_like(u8, dtype=torch.float32), torch.ldexp(torch.ones_like(u8, dtype=torch.float32), u8.to(torch.int32) - 127))
+    vals = (q_bytes.view(*raw.shape[:-1], head_dim // 32, 32) * sf.unsqueeze(-1)).reshape(*raw.shape[:-1], head_dim)
+    return vals.to(out_dtype) if out_dtype != torch.float32 else vals
+
+
+def _gather_slots(cache: torch.Tensor, slots: torch.Tensor, head_dim: int, is_fp8: bool, out_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    bs = cache.shape[1]
+    valid, safe = slots >= 0, slots.clamp_min(0).to(torch.int64)
+    raw = cache[torch.div(safe, bs, rounding_mode="floor"), safe % bs]
+    vals = _dequant_v41_kv(raw, head_dim, out_dtype) if (is_fp8 or raw.dtype == torch.uint8) else raw.to(out_dtype)
+    return vals, valid
+
+
+def _finalize_attn(
+    m: torch.Tensor, l: torch.Tensor, acc: torch.Tensor, m_max: torch.Tensor, attn_sink: torch.Tensor | None, H_q: int, out_dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if attn_sink is not None:
+        sink = attn_sink.to(device=m.device, dtype=torch.float32).view(1, H_q).expand_as(m)
+        m_fin = torch.maximum(m, sink)
+        alpha = torch.where(torch.isinf(m), torch.zeros_like(m), torch.exp(m - m_fin))
+        denom = l * alpha + torch.exp(sink - m_fin)
+        return (acc * alpha.unsqueeze(-1) / denom.unsqueeze(-1)).to(out_dtype), torch.maximum(m_max, sink), m_fin + torch.log(denom)
+    empty = (l <= 0) | torch.isinf(m)
+    denom = torch.where(empty, torch.ones_like(l), l)
+    out = torch.where(empty.unsqueeze(-1), torch.zeros_like(acc), acc / denom.unsqueeze(-1))
+    lse = torch.where(empty, torch.full_like(m, float("-inf")), m + torch.log(denom))
+    return out.to(out_dtype), m_max, lse
+
+
+def _run_chunked_attn(q: torch.Tensor, k_chunks: Any, d_v: int, sm_scale: float, attn_sink: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Chunked online-softmax attention over [N, H_q, D] queries (supports MQA & GQA without KV repeat)."""
+    N, H_q, D = q.shape
+    dev = q.device
+    m = torch.full((N, H_q), float("-inf"), dtype=torch.float32, device=dev)
+    m_max = torch.full((N, H_q), float("-inf"), dtype=torch.float32, device=dev)
+    l = torch.zeros((N, H_q), dtype=torch.float32, device=dev)
+    acc = torch.zeros((N, H_q, d_v), dtype=torch.float32, device=dev)
+
+    for k_blk, v_blk, valid_blk in k_chunks():
+        H_kv, K = k_blk.shape[2], k_blk.shape[1]
+        if H_q % H_kv != 0:
+            raise ValueError(f"H_q ({H_q}) must be divisible by H_kv ({H_kv})")
+        G = H_q // H_kv
+        q_g = q.view(N * H_kv, G, D).float()
+        k_g = k_blk.transpose(1, 2).reshape(N * H_kv, K, D).float()
+        v_g = v_blk.transpose(1, 2).reshape(N * H_kv, K, d_v).float()
+        logits = torch.bmm(q_g, k_g.transpose(-1, -2)).view(N, H_q, K) * sm_scale
+        mask = valid_blk.unsqueeze(1) if valid_blk.ndim == 2 else valid_blk
+        has_val = mask.any(dim=-1)
+        logits = logits.masked_fill(~mask, float("-inf"))
+        blk_max = torch.where(has_val, logits.max(dim=-1).values, float("-inf"))  # MUSA max(all -inf) returns -FLT_MAX
+        m_max = torch.maximum(m_max, blk_max)
+        m_new = torch.maximum(m, blk_max)
+        safe_m = torch.where(torch.isinf(m_new), torch.zeros_like(m_new), m_new)
+        alpha = torch.where(torch.isinf(m), torch.zeros_like(m), torch.exp(m - safe_m))
+        p = torch.where(torch.isinf(logits), torch.zeros_like(logits), torch.exp(logits - safe_m.unsqueeze(-1)))
+        l = l * alpha + p.sum(dim=-1)
+        pv = torch.bmm(p.view(N * H_kv, G, K), v_g).view(N, H_q, d_v)
+        acc = acc * alpha.unsqueeze(-1) + pv
+        m = m_new
+
+    return _finalize_attn(m, l, acc, m_max, attn_sink, H_q, q.dtype)
+
+
+def flash_mla_sparse_fwd(
+    query: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, sm_scale: float | None = None,
+    d_v: int | None = None, attn_sink: torch.Tensor | None = None, topk_length: torch.Tensor | None = None, **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sparse prefill MLA attention over gathered BF16/FP16/FP32 KV."""
+    total_q, _, head_dim = query.shape
+    dv = head_dim if d_v is None else int(d_v)
+    scale = (head_dim**-0.5) if sm_scale is None else float(sm_scale)
+    idx = indices.squeeze(1) if indices.ndim == 3 else indices
+    topk = idx.shape[-1]
+    ar_k = torch.arange(topk, device=idx.device, dtype=torch.int32).unsqueeze(0)
+
+    def _chunks():
+        for s in range(0, max(1, topk), _KV_CHUNK):
+            e = min(s + _KV_CHUNK, topk)
+            sub = idx[:, s:e]
+            valid = sub >= 0
+            if topk_length is not None:
+                valid = valid & (ar_k[:, s:e] < topk_length.view(total_q, 1))
+            kv_blk = kv[sub.clamp_min(0).to(torch.int64)]
+            yield kv_blk, kv_blk[..., :dv], valid
+
+    return _run_chunked_attn(query, _chunks, dv, scale, attn_sink)
+
+
+def flash_mla_with_kvcache(
+    q: torch.Tensor, k_cache: torch.Tensor, block_table: torch.Tensor | None = None, cache_seqlens: torch.Tensor | None = None,
+    head_dim_v: int | None = None, tile_scheduler_metadata: FlashMLASchedMeta | None = None, num_splits: int | None = None,
+    softmax_scale: float | None = None, causal: bool = False, is_fp8_kvcache: bool = False, indices: torch.Tensor | None = None,
+    attn_sink: torch.Tensor | None = None, extra_k_cache: torch.Tensor | None = None, extra_indices_in_kvcache: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None, extra_topk_length: torch.Tensor | None = None, enable_batch_invariant: bool = False, **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Paged/sparse MLA decode attention over V4.1 FP8 uint8 or BF16/FP32 KV cache."""
+    if q.ndim != 4:
+        raise ValueError(f"q must be 4D [B, s_q, H_q, D], got {tuple(q.shape)}")
+    B, s_q, H_q, D = q.shape
+    dv = D if head_dim_v is None else int(head_dim_v)
+    scale = (D**-0.5) if softmax_scale is None else float(softmax_scale)
+    q_flat = q.reshape(B * s_q, H_q, D)
+    kv_dt = torch.float32 if (is_fp8_kvcache or k_cache.dtype == torch.uint8) else q.dtype
+
+    if indices is not None:
+        srcs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = [(k_cache, indices.reshape(B * s_q, -1), topk_length)]
+        if extra_k_cache is not None and extra_indices_in_kvcache is not None:
+            srcs.append((extra_k_cache, extra_indices_in_kvcache.reshape(B * s_q, -1), extra_topk_length))
+
+        def _sparse_chunks():
+            for cache_src, idx_t, tlen in srcs:
+                tk = idx_t.shape[-1]
+                ar = torch.arange(tk, device=idx_t.device, dtype=torch.int32).unsqueeze(0)
+                for s in range(0, max(1, tk), _KV_CHUNK):
+                    e = min(s + _KV_CHUNK, tk)
+                    vals, val = _gather_slots(cache_src, idx_t[:, s:e], D, is_fp8_kvcache, kv_dt)
+                    if tlen is not None:
+                        val = val & (ar[:, s:e] < tlen.reshape(B * s_q, 1))
+                    yield vals, vals[..., :dv], val
+
+        out, _, lse = _run_chunked_attn(q_flat, _sparse_chunks, dv, scale, attn_sink)
+        return out.view(B, s_q, H_q, dv), lse.view(B, s_q, H_q).transpose(1, 2).contiguous()
+
+    if block_table is None or cache_seqlens is None:
+        raise NotImplementedError("flash_mla_with_kvcache requires indices or both block_table and cache_seqlens")
+
+    block_size = k_cache.shape[1]
+    max_seq = int(cache_seqlens.max().item()) if cache_seqlens.numel() > 0 else 0
+    q_pos = torch.arange(s_q, device=q.device, dtype=torch.int32).view(1, s_q, 1)
+    q_lim = (cache_seqlens.to(torch.int32).view(B, 1, 1) - (s_q - 1 - q_pos)) if (causal and s_q > 1) else cache_seqlens.to(torch.int32).view(B, 1, 1)
+
+    def _paged_chunks():
+        if max_seq == 0:
+            yield q_flat.new_zeros((B * s_q, 1, k_cache.shape[2], D), dtype=kv_dt), q_flat.new_zeros((B * s_q, 1, k_cache.shape[2], dv), dtype=kv_dt), torch.zeros((B * s_q, 1), dtype=torch.bool, device=q.device)
+            return
+        for s in range(0, max_seq, _KV_CHUNK):
+            e = min(s + _KV_CHUNK, max_seq)
+            t_pos = torch.arange(s, e, device=q.device, dtype=torch.int32)
+            blk_ids = block_table[:, torch.div(t_pos, block_size, rounding_mode="floor").clamp_max(block_table.shape[1] - 1).long()]
+            raw = k_cache[blk_ids.clamp_min(0).long(), (t_pos % block_size).long().unsqueeze(0)]
+            vals = _dequant_v41_kv(raw, D, kv_dt) if (is_fp8_kvcache or raw.dtype == torch.uint8) else raw.to(kv_dt)
+            vals = vals.unsqueeze(1).expand(B, s_q, -1, -1, -1).reshape(B * s_q, e - s, k_cache.shape[2], D)
+            valid = (blk_ids.unsqueeze(1) >= 0) & (t_pos.view(1, 1, -1) < q_lim)
+            valid = valid.unsqueeze(2).expand(B, s_q, H_q, e - s).reshape(B * s_q, H_q, e - s) if (causal and s_q > 1) else valid.reshape(B * s_q, e - s)
+            yield vals, vals[..., :dv], valid
+
+    out, _, lse = _run_chunked_attn(q_flat, _paged_chunks, dv, scale, attn_sink)
+    return out.view(B, s_q, H_q, dv), lse.view(B, s_q, H_q).transpose(1, 2).contiguous()
+
+
+def _apply_rmsnorm(x: torch.Tensor, eps: float) -> torch.Tensor:
+    xf = x.float()
+    return (xf * torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps)).to(x.dtype)
+
+
+def _apply_rope(x: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, rope_dim: int, is_neox: bool, conjugate: bool) -> torch.Tensor:
+    cs = cos_sin_cache[positions.long()].float()
+    half = rope_dim // 2
+    cos, sin = cs[:, :half].unsqueeze(1), cs[:, half : 2 * half].unsqueeze(1) * (-1.0 if conjugate else 1.0)
+    xr = x[..., -rope_dim:].float()
+    x0, x1 = (xr[..., :half], xr[..., half:]) if is_neox else (xr[..., 0::2], xr[..., 1::2])
+    y0, y1 = x0 * cos - x1 * sin, x0 * sin + x1 * cos
+    rot = torch.cat((y0, y1), dim=-1) if is_neox else torch.stack((y0, y1), dim=-1).flatten(-2)
+    return torch.cat((x[..., :-rope_dim], rot.to(x.dtype)), dim=-1) if rope_dim < x.shape[-1] else rot.to(x.dtype)
+
+
+def _quantize_fp8(x: torch.Tensor, n_wv_group: int, group_sz: int, round_sf: bool, use_packed_ue8m0: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    T, H, dv = x.shape
+    wv_dim = (H // n_wv_group) * dv
+    xg = x.reshape(T, n_wv_group, wv_dim // group_sz, group_sz).float()
+    sf = xg.abs().amax(dim=-1).clamp_min(1e-12) / 448.0
+    if round_sf or use_packed_ue8m0:
+        exp = torch.ceil(torch.log2(sf.clamp_min(2.0**-126))).to(torch.int32).clamp(-127, 127)
+        sf_q, sf_out = torch.ldexp(torch.ones_like(sf), exp), (exp + 127).to(torch.uint8)
+        if use_packed_ue8m0:
+            rem = sf_out.shape[-1] % 4
+            if rem:
+                sf_out = torch.cat([sf_out, torch.full((*sf_out.shape[:-1], 4 - rem), 127, dtype=torch.uint8, device=sf_out.device)], dim=-1)
+            sf_out = sf_out.contiguous().view(torch.int32)
+    else:
+        sf_q, sf_out = sf, sf
+    return (xg / sf_q.unsqueeze(-1)).clamp(-448.0, 448.0).reshape(T, n_wv_group, wv_dim).to(torch.float8_e4m3fn), sf_out
+
+
+def _fused_prefill(
+    q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, sm_scale: float | None = None,
+    attn_sink: torch.Tensor | None = None, topk_length: torch.Tensor | None = None, *,
+    enable_q_norm: bool = False, rms_norm_eps: float = 1e-6, token_positions: torch.Tensor,
+    is_rope_neox_style: bool = True, rope_dim: int = 64, cos_sin_cache: torch.Tensor,
+    n_wv_group: int = 1, num_per_channels: int = 32, round_sf: bool = True, use_packed_ue8m0: bool = True, **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    qr = _apply_rope(_apply_rmsnorm(q, rms_norm_eps) if enable_q_norm else q, token_positions, cos_sin_cache, rope_dim, is_rope_neox_style, False)
+    out, max_logits, lse = flash_mla_sparse_fwd(qr, kv, indices, sm_scale=sm_scale, attn_sink=attn_sink, topk_length=topk_length)
+    fp8, sf = _quantize_fp8(_apply_rope(out, token_positions, cos_sin_cache, rope_dim, is_rope_neox_style, True), n_wv_group, num_per_channels, round_sf, use_packed_ue8m0)
+    return fp8, sf, max_logits, lse
+
+
+def _fused_decode(
+    q: torch.Tensor, k_cache: torch.Tensor, indices_in_kvcache: torch.Tensor, sm_scale: float | None = None,
+    d_v: int | None = None, attn_sink: torch.Tensor | None = None, topk_length: torch.Tensor | None = None,
+    extra_k_cache: torch.Tensor | None = None, extra_indices_in_kvcache: torch.Tensor | None = None,
+    extra_topk_length: torch.Tensor | None = None, *, enable_q_norm: bool = False, rms_norm_eps: float = 1e-6,
+    token_positions: torch.Tensor, is_rope_neox_style: bool = True, rope_dim: int = 64, cos_sin_cache: torch.Tensor,
+    n_wv_group: int = 1, num_per_channels: int = 32, round_sf: bool = True, use_packed_ue8m0: bool = True, **kwargs: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    qr = _apply_rope(_apply_rmsnorm(q, rms_norm_eps) if enable_q_norm else q, token_positions, cos_sin_cache, rope_dim, is_rope_neox_style, False)
+    idx = indices_in_kvcache.unsqueeze(1) if indices_in_kvcache.ndim == 2 else indices_in_kvcache
+    ex_idx = extra_indices_in_kvcache.unsqueeze(1) if (extra_indices_in_kvcache is not None and extra_indices_in_kvcache.ndim == 2) else extra_indices_in_kvcache
+    out, lse = flash_mla_with_kvcache(
+        qr.unsqueeze(1), k_cache, head_dim_v=d_v, softmax_scale=sm_scale, is_fp8_kvcache=True,
+        indices=idx, attn_sink=attn_sink, extra_k_cache=extra_k_cache, extra_indices_in_kvcache=ex_idx,
+        topk_length=topk_length, extra_topk_length=extra_topk_length,
+    )
+    fp8, sf = _quantize_fp8(_apply_rope(out.squeeze(1), token_positions, cos_sin_cache, rope_dim, is_rope_neox_style, True), n_wv_group, num_per_channels, round_sf, use_packed_ue8m0)
+    return fp8, sf, lse.squeeze(-1)
+
+
+def _permute_q_b_proj(pair: tuple[torch.Tensor, torch.Tensor | None], num_heads: int, qk_head_dim: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    w, sf = pair
+    assert w.shape[0] == num_heads * qk_head_dim, f"{w.shape=} vs {num_heads * qk_head_dim=}"
+    return w.clone(), (sf.clone() if sf is not None else None)
+
+
+def _permute_wv_proj(pair: tuple[torch.Tensor, torch.Tensor | None], wv_group_size: int, d_o: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+    w, sf = pair
+    assert w.ndim >= 2 and w.shape[-1] == wv_group_size * d_o, f"{w.shape=} vs {wv_group_size * d_o=}"
+    return w.clone(), (sf.clone() if sf is not None else None)
+
+
+fused_norm_rope_attn_rope_cast = SimpleNamespace(
+    prefill=_fused_prefill, decode=_fused_decode, permute_q_b_proj=_permute_q_b_proj, permute_wv_proj=_permute_wv_proj,
+)
+
+
+def register(registry: Any) -> Any:
+    """Register ``flash_mla`` shim (and ``flash_mla.flash_mla_interface``) on ``registry``."""
+    mod = sys.modules[__name__]
+    sys.modules.setdefault("flash_mla.flash_mla_interface", flash_mla_interface)
+    if hasattr(registry, "register") and callable(registry.register):
+        try:
+            registry.register("flash_mla", __name__)
+        except TypeError:
+            registry.register("flash_mla", mod)
+    elif callable(registry):
+        registry("flash_mla", mod)
+    else:
+        registry["flash_mla"] = mod
+    return mod
