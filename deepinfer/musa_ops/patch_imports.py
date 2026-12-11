@@ -118,4 +118,10 @@ def install_shims(*, force: bool = False) -> dict[str, str]:
         tile_kernels_shim.register(sys.modules[__name__], force=True)
     except ImportError:
         logger.info("patch_imports: T11a tile_kernels_shim absent")
+    try:  # T11b force-overrides tile_kernels.{mhc,engram} and their *_kernel submodules
+        from deepinfer.musa_ops.shims import tile_kernels_mhc_shim
+
+        tile_kernels_mhc_shim.register(sys.modules[__name__], force=True)
+    except ImportError:
+        logger.info("patch_imports: T11b tile_kernels_mhc_shim absent")
     return dict(_SHIMS)
