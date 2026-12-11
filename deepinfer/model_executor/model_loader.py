@@ -66,17 +66,19 @@ def get_model(
     model_config: ModelConfig,
     skip_load: bool = False,
 ) -> nn.Module:
+    from deepinfer.platform import PlatformEnum, get_platform
+    is_musa = get_platform().enum is PlatformEnum.MUSA
     model_class = _get_model_architecture(model_config)
-    with _set_default_torch_dtype(model_config.dtype), torch.device("cuda"):
+    with _set_default_torch_dtype(model_config.dtype), torch.device(f"musa:{torch.musa.current_device()}" if is_musa else "cuda"):
         model = model_class.load_model(
             model_config.model,
             model_config.model_cfg,
             skip_load,
         )
     for n, p in model.named_parameters():
-        assert p.is_cuda, f"{n} not on cuda"
+        assert is_musa or p.is_cuda, f"{n} not on cuda"
         if hasattr(p, "sf"):
-            assert p.sf.is_cuda, f"{n}.sf not on cuda"
+            assert is_musa or p.sf.is_cuda, f"{n}.sf not on cuda"
     return model.eval().requires_grad_(False)
 
 
@@ -140,6 +142,10 @@ def load_hf_checkpoint(
     hf_coverage: HFCoverage,
 ) -> None:
     """Validate parameter coverage and shapes, then load the planned HF weights."""
+    from deepinfer.platform import PlatformEnum, get_platform
+    if get_platform().enum is PlatformEnum.MUSA:
+        from deepinfer.musa_ops.hybrid_weight_loader import load_hf_checkpoint_musa
+        return load_hf_checkpoint_musa(gpt, hf_dir=hf_dir, hf_coverage=hf_coverage)
     from deepinfer.hugging_face import load_covered_params, model_params, validate_hf_shapes
 
     params = model_params(gpt)
