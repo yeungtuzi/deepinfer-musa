@@ -1,7 +1,9 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal, Self, cast, overload
+from typing import Any, Literal, cast, overload
+
+from typing_extensions import Self
 
 import pytest
 import torch

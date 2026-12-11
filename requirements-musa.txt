@@ -1,0 +1,53 @@
+# requirements-musa.txt -- MUSA / MTT S5000 (worker32093, container deepinfer-musa)
+# Basis: docs/musa/DEP_ACQUISITION.md (T4a). Index: tuna
+# (https://pypi.tuna.tsinghua.edu.cn/simple -- reachable from the container; pypi.org is
+# not). Versions below are what was installed and import-verified in
+# /h/deepinfer-musa/.venv (CPython 3.10.12); see docs/musa/T4_DEPS_LOG.md.
+#
+# torch / torch_musa are PREINSTALLED IN THE IMAGE (2.9.1 / 2.9.1+e4d7093) and are
+# deliberately NOT listed: installing them would overwrite the validated MUSA build.
+# Never add torch, torch_musa, flash-attn, flash_mlp, flashinfer, deep_gemm,
+# triton_kernels, deepep or any nvidia-* package (CUDA-only).
+
+einops==0.8.2
+orjson==3.11.7
+posix_ipc==1.3.2
+pyzmq==27.1.0
+
+# --- numpy: KEEP THE IMAGE VERSION 1.23.5 -------------------------------------
+# Upstream pins numpy==2.3.5, which has no cp310 wheel; 2.2.6 is the cp310 ceiling.
+# 2.2.6 was installed once and rolled back: torch 2.9.1 is built against the numpy
+# 2.0 C-ABI, so under numpy 1.23.5 `torch.from_numpy` raises "Numpy is not available",
+# and packages built against numpy 2.x headers (ml-dtypes) fail to import. numpy
+# therefore stays at the system-site 1.23.5 and is intentionally not pinned here.
+# numpy==2.3.5   # do not enable without revalidating torch/torch_musa
+
+# --- packages needing a build against numpy 1.23.5 (NOT plain wheels) ---------
+# ml-dtypes: newest release whose declared numpy floor is <2 is 0.5.4. Its wheel is
+# built against numpy 2.x, so it must be compiled in place:
+#   python3 -m pip install --no-build-isolation --no-deps --no-binary ml-dtypes ml-dtypes==0.5.4
+# (setuptools 75 also rejects its PEP639 `license` string -- patch to table form.)
+# ml-dtypes==0.5.4
+
+# apache-tvm-ffi: interval = xgrammar>=0.1.9 (no cap) & tilelang<0.1.13,>=0.1.11.
+# 0.1.12 and 0.1.12.post0 are the only releases that accept a pre-registered
+# "ffi.Tensor" class (tilelang's bundled tvm subclasses tvm_ffi.core.Tensor at import
+# time); registry.py needs the ValueError tolerance patch. Built against numpy 1.23.5.
+# apache-tvm-ffi==0.1.12
+
+# --- conditional: structured output only (DEP_ACQUISITION.md §4.6) ------------
+# If absent, deepinfer.musa_ops.py_torch_compat supplies a lazy stub.
+xgrammar==0.2.2
+
+# tilelang ships a cp39-abi3 wheel => installable on CPython 3.10.
+tilelang==0.1.15
+
+# tile-kernels 2.1.0 declares Requires-Python>=3.12 and torch>=2.13; all 140 source
+# files parse under py3.10 (DEP_ACQUISITION.md §4.5). Install with:
+#   python3 -m pip install --no-build-isolation --ignore-requires-python \
+#       --no-deps tile-kernels==2.1.0
+# tile-kernels==2.1.0
+
+# --- build-only, needed to rebuild ml-dtypes / apache-tvm-ffi above -----------
+# scikit-build-core, cython, cmake==3.31.6 (cmake 4.5.1 has no cp310 wheel and pip
+# would compile it from source), setuptools (75.8.0 present in the image)
