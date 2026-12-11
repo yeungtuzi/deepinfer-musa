@@ -4,7 +4,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#if __has_include(<format>)
 #include <format>
+#endif
+#if defined(__cpp_lib_format) && __cpp_lib_format >= 201907L
+namespace _difmt = std;
+#else
+#include <fmt/format.h>
+namespace _difmt = fmt;
+#endif
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -44,11 +52,11 @@ inline std::string timestamp() {
     return std::string(buf, n);
 }
 
-template <typename... Args> inline void write(Level lv, const char *file, int line, std::format_string<Args...> f, Args &&...args) {
+template <typename... Args> inline void write(Level lv, const char *file, int line, _difmt::format_string<Args...> f, Args &&...args) {
     if (lv > level()) {
         return;
     }
-    std::string body = std::format(f, std::forward<Args>(args)...);
+    std::string body = _difmt::format(f, std::forward<Args>(args)...);
     std::lock_guard lock(mutex);
     std::fprintf(stdout, "[%s %s %s:%u] %s\n", level_name(lv), timestamp().c_str(), file, line, body.c_str());
     std::fflush(stdout);
