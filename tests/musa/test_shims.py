@@ -30,8 +30,14 @@ def registry():
 def test_registry_only_substitutes_missing_modules(registry):
     import importlib.util
 
-    assert set(registry) == {"deep_select", "deep_ep"}
-    assert importlib.util.find_spec("deep_gemm") is None  # T10 territory, must stay unshimmed
+    # T12a registered the T10 packages: the model import graph needs deep_gemm/flash_mla
+    # (input_metadata.py:9) and the ViT's flash_attn.cute.interface before any of them can run.
+    assert set(registry) == {
+        "deep_select", "deep_ep", "deep_gemm", "flash_mla", "flash_attn", "flash_attn.cute", "flash_attn.cute.interface",
+    }
+    # The shim itself is the module now, so find_spec resolves through the hook to its source file.
+    assert "deep_gemm_shim" in importlib.util.find_spec("deep_gemm").origin
+    assert importlib.util.find_spec("deep_gemm").origin != importlib.util.find_spec("torch").origin
 
 
 @pytest.mark.parametrize("k", [1, 3, 7, 40])
@@ -115,10 +121,11 @@ def test_engram_buffer_handed_over_to_t9b(registry):
 
 
 def test_worker_base_imports_under_musa(registry):
-    """Import only: deep_gemm (needed by worker.base -> userbuffer) is T10, not T9."""
-    with pytest.raises(ModuleNotFoundError) as err:
-        import deepinfer.worker.base  # noqa: F401
-    assert "deep_gemm" in str(err.value), err.value
+    """Import only: after T12a registered the T10/T12a packages, worker.base imports cleanly."""
+    from deepinfer import PLATFORM  # noqa: F401  # BREAK#1: parallel_state needs the package attribute live
+
+    import deepinfer.worker.base  # noqa: F401
+    import deepinfer.model_executor.model_loader  # noqa: F401
 
 
 def test_registry_replaces_and_restores_module(registry):

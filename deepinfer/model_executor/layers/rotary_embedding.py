@@ -31,13 +31,17 @@ import torch
 import torch.nn as nn
 from tile_kernels.transform import apply_rotary
 
+from deepinfer.musa_ops import torch_cuda_bridge
+
 
 def _build_cos_sin_cache(t: torch.Tensor, inv_freq: torch.Tensor, mscale: float = 1.0) -> torch.Tensor:
     # Preserve the reference implementation's order: polar conversion before scaling.
     freqs = torch.outer(t, inv_freq)
     freqs_cis = torch.polar(torch.ones_like(freqs), freqs)
-    cos = freqs_cis.real.cuda() * mscale
-    sin = freqs_cis.imag.cuda() * mscale
+    # `.cuda()` is not bridged (C10 CUDA key has no MUSA kernels); the tensors are already on the
+    # compute device, so the transport is a no-op that only has to keep them there (T12a).
+    cos = freqs_cis.real.to(torch_cuda_bridge.cuda_device()) * mscale
+    sin = freqs_cis.imag.to(torch_cuda_bridge.cuda_device()) * mscale
     return torch.cat((cos, sin), dim=-1)
 
 
@@ -72,13 +76,16 @@ class RotaryEmbedding(nn.Module):
         # avoid numerical issues with large base values (e.g., 10000000).
         # This may cause a slight numerical difference between the HF
         # implementation and ours.
-        inv_freq = 1.0 / (self.base ** (torch.arange(0, self.rotary_dim, 2, dtype=torch.float, device="cuda") / self.rotary_dim))
+        # torch.arange is excluded from the MUSA "cuda"->"musa" bridge (its factory path is special-cased
+        # in C), so the ROPE table device is resolved explicitly (T12a).
+        device = torch_cuda_bridge.cuda_device()
+        inv_freq = 1.0 / (self.base ** (torch.arange(0, self.rotary_dim, 2, dtype=torch.float, device=device) / self.rotary_dim))
         return inv_freq
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         """Compute the cos and sin cache."""
         inv_freq = self._compute_inv_freq()
-        t = torch.arange(self.max_position_embeddings, dtype=torch.float, device="cuda")
+        t = torch.arange(self.max_position_embeddings, dtype=torch.float, device=torch_cuda_bridge.cuda_device())
         return _build_cos_sin_cache(t, inv_freq, mscale=self.mscale)
 
     def forward(

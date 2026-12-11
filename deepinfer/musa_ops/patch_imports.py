@@ -37,10 +37,10 @@ def _import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A00
     """
     if level != 0:
         return _IMPORT(name, globals, locals, fromlist, level)
-    root = name.split(".", 1)[0]
-    if root not in _SHIMS:
-        return _SAVED.get(root, _IMPORT(name, globals, locals, fromlist, level))
-    return sys.modules[root]
+    key = name if name in _SHIMS else name.split(".", 1)[0]
+    if key not in _SHIMS:
+        return _SAVED.get(key, _IMPORT(name, globals, locals, fromlist, level))
+    return sys.modules[key]
 
 
 def _arm() -> None:
@@ -61,13 +61,18 @@ def register(name: str, module: str, *, force: bool = False) -> bool:
         return False
     if name in _SHIMS:
         return True
-    if importlib.util.find_spec(name) is not None:
+    # find_spec() imports the parent chain first, which is exactly what MUSA lacks, so the probe is
+    # limited to top-level names (nested ones are shim-only by construction).
+    if "." not in name and importlib.util.find_spec(name) is not None:
         logger.info("patch_imports: real package %r present, shim %r not installed", name, module)
         return False
     shim = importlib.import_module(module)
     logger.info("patch_imports: %r -> %s", name, module)
     _arm()
     _SHIMS[name] = module
+    parent = name.rpartition(".")[0]
+    if parent in _SHIMS:  # e.g. flash_attn.cute.interface under the flash_attn namespace shim
+        setattr(sys.modules[parent], name.rpartition(".")[2], shim)
     if name in sys.modules:
         _SAVED[name] = sys.modules[name]
     sys.modules[name] = shim
@@ -106,8 +111,23 @@ def install_shims(*, force: bool = False) -> dict[str, str]:
     """
     register("deep_select", "deepinfer.musa_ops.shims.deep_select_shim", force=force)
     register("deep_ep", "deepinfer.musa_ops.shims.deep_ep_shim", force=force)
+    # T10a/T10b package shims: the real packages are absent (or CUDA-only) on MUSA and the model
+    # import graph needs both (input_metadata.py:9 imports flash_mla.flash_mla_interface).
+    register("deep_gemm", "deepinfer.musa_ops.shims.deep_gemm_shim", force=force)
+    register("flash_mla", "deepinfer.musa_ops.shims.flash_mla_shim", force=force)
+    # ViT attention: vision_encoder/vit.py:13 imports flash_attn.cute.interface (CUDA-only).
+    # Deepest dotted name first: the parent is registered in the same pass, so `find_spec` below
+    # never has to import a missing parent.
+    register("flash_attn.cute.interface", "deepinfer.musa_ops.shims.vit_attn", force=force)
+    register("flash_attn.cute", "deepinfer.musa_ops.shims.flash_attn_pkg", force=force)
+    register("flash_attn", "deepinfer.musa_ops.shims.flash_attn_pkg", force=force)
     try:  # T9b takes over Engram storage when its module is present
-        from deepinfer.musa_ops.shims.engram_buffer import HostEngramBuffer
+        # Absolute import stays on real module objects: `deepinfer.platform` reached from inside this
+        # package would otherwise resolve `from deepinfer import PLATFORM` to the stale package stub and
+        # leave `from deepinfer.platform import get_platform` bound to a half-built module (T12a).
+        import importlib
+
+        HostEngramBuffer = importlib.import_module("deepinfer.musa_ops.shims.engram_buffer").HostEngramBuffer
 
         patch_attr("deep_ep.EngramBuffer", HostEngramBuffer)
     except ImportError:

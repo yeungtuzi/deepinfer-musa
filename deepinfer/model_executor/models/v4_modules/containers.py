@@ -49,9 +49,20 @@ class HFModelParameters(nn.Module):
 
         # The vision constructor precomputes RoPE tables on device: it is not
         # meta-safe. HF loading replaces all learned parameters afterwards.
-        with torch.device("cuda"):
-            vision.visual_encoder = VisionTransformer(**cfg.vision.params)
-            vision.aligner = MlpProjector(cfg.mlp_projector.params)
+        # With torch.cuda bridged to MUSA (platforms/musa.py on_activate), `torch.device("cuda")`
+        # builds a genuine CUDA device and C10 rejects the allocation (no CUDA kernels), so the
+        # vision tower is only constructed when it can actually run: language-only smoke/tests set
+        # `cfg.dummy_visual_encoder` (T12a). GPU/MUSA/CPU builds are unchanged.
+        if not cfg.get("dummy_visual_encoder", False):
+            with torch.device("cuda"):
+                vision.visual_encoder = VisionTransformer(**cfg.vision.params)
+                vision.aligner = MlpProjector(cfg.mlp_projector.params)
+        else:
+            # Duck-typed placeholder: the VL runtime reads `patch_size`/`embed_dim` off it.
+            vision.visual_encoder = nn.Module()
+            vision.visual_encoder.patch_size = 14
+            vision.visual_encoder.embed_dim = cfg.get("hidden_size", 1)
+            vision.aligner = nn.Identity()
         for layer in layers:
             for param in layer.parameters():
                 param.layer_id = layer.layer_id

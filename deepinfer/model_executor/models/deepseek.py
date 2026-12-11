@@ -342,6 +342,9 @@ class DeepseekForCausalLM(nn.Module):
             grouped_moes.setdefault(layout, []).append((global_layer_index, moe, weights))
 
         groups: list[tuple[eplb.ExpertLoadBalancer, list[int]]] = []
+        # `torch.device("cuda")` is honoured by the MUSA bridge (platforms/musa.py): inside it the
+        # default device is the compute device, so the EPLB maps land on MUSA, not a kernel-less
+        # CUDA key (T12a).
         with torch.device("cuda"):
             for group in grouped_moes.values():
                 example_moe = group[0][1]

@@ -17,6 +17,8 @@ import ctypes
 import logging
 import os
 
+import torch as _torch
+
 from deepinfer.platform import Platform, PlatformEnum
 
 # Defaults applied only when the variable is absent; an external value wins.
@@ -49,12 +51,29 @@ class PlatformMusa(Platform):
         _apply_default_envs()
         self.fp8_sf_type = torch.int32
         self._pinned = set()
+        import deepinfer
+
+        # Published before on_activate(): patch_imports captures builtins.__import__ on first use, and
+        # `parallel_state` binds `from deepinfer import PLATFORM` at module import time.
+        import deepinfer.platform
+
+        deepinfer.__dict__.setdefault("PLATFORM", self)
+        deepinfer.platform.PLATFORM = self
         self.on_activate()
+        # `parallel_state` binds PLATFORM at import time; if it was already imported it holds a
+        # second instance built before this one, which has no MUSA distributed options.
+        import sys
+
+        parallel_state = sys.modules.get("deepinfer.model_executor.parallel_utils.parallel_state")
+        if parallel_state is not None:
+            parallel_state.PLATFORM = self
 
     def on_activate(self) -> None:
         """Close the ``torch.cuda.*`` gaps (T8) and install the MUSA import shims (T9); both idempotent."""
         from deepinfer.musa_ops import patch_imports, torch_cuda_bridge
 
+        # `parallel_state` binds PLATFORM as `from deepinfer import PLATFORM` at module import time,
+        # so it must already be in deepinfer.__dict__ (set in __init__) before any shim install.
         torch_cuda_bridge.install()
         patch_imports.install_shims(force=True)
 
@@ -98,6 +117,64 @@ class PlatformMusa(Platform):
 
     def is_sm_major_10(self) -> bool:
         return False
+
+    def get_distributed_options(self) -> object:
+        """MCCL counterpart of the NCCL options used by parallel_state.create_process_groups (T12a).
+
+        SM-count hints are NCCL-only; MUSA has no equivalent tunable, so plain options are returned.
+        """
+        import torch.distributed as dist
+
+        return dist.ProcessGroupMCCL.Options()
+
+
+def _base_process_group() -> type:
+    """`ParallelProcessGroup` base, imported lazily to keep the pre-platform import chain torch-free.
+
+    Not a plain `import`: patch_imports' `builtins.__import__` hook re-enters
+    `deepinfer.PLATFORM`'s lazy `__getattr__` while the platform is still being constructed.
+    """
+    import importlib
+
+    return importlib.import_module("deepinfer.model_executor.parallel_utils.parallel_state").ParallelProcessGroup
+
+
+def _rebind_process_group(group_cls: type) -> None:
+    """Replace the module-level `ParallelProcessGroup` binding used by `create_process_groups`."""
+    import importlib
+
+    importlib.import_module("deepinfer.model_executor.parallel_utils.parallel_state").ParallelProcessGroup = group_cls
+
+
+def _musa_init_device_groups(self: object) -> None:
+    """MUSA warm-up for every mccl group.
+
+    `parallel_state.init_device_groups` allocates `torch.zeros(1).cuda()`; now that
+    `torch.cuda.is_available()` is bridged to True, C10 builds a CUDA (not PrivateUse1) tensor and
+    the reducer rejects it, so the allocation is made on the current MUSA device instead (T12a).
+    """
+    import torch.distributed as dist
+
+    seen: set[int] = set()
+    for value in self.__dict__.values():
+        if not isinstance(value, dist.ProcessGroup) or id(value) in seen:
+            continue
+        if dist.get_backend(value) in ("nccl", "hccl", "mccl"):
+            seen.add(id(value))
+            dist.all_reduce(torch.zeros(1, device=torch.device("musa", torch.musa.current_device())), group=value)
+
+
+def _finish_musa_process_group() -> None:
+    base = _base_process_group()
+    _rebind_process_group(type("MusaProcessGroup", (base,), {"init_device_groups": _musa_init_device_groups}))
+
+
+if __name__ == "deepinfer.platforms.musa":
+    # Deferred: parallel_state imports PLATFORM, which cannot resolve until this module is complete.
+    try:
+        _finish_musa_process_group()
+    except ImportError:
+        pass
 
 
 __all__ = ["PlatformMusa"]
