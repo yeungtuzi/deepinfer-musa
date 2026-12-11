@@ -22,7 +22,7 @@ def _dequant(w: torch.Tensor, sf: torch.Tensor) -> torch.Tensor:
     s = unpack_ue8m0_sf(sf.cpu()).repeat_interleave(32, dim=-1)
     return w.cpu().to(torch.float32) * s
 
-def test_register_and_api_contract(caplog):
+def test_register_and_api_contract():
     reg = {}
     assert register(reg) is HostEngramBuffer and reg["deep_ep.EngramBuffer"] is HostEngramBuffer
     gb, hb = HostEngramBuffer.get_storage_size_hint(None, [4096, 4096], 256, 128, 24, torch.float8_e4m3fn, 2)
@@ -32,9 +32,10 @@ def test_register_and_api_contract(caplog):
     buf = HostEngramBuffer(device="musa:0")
     buf.set_config([64, 64], 256, 16, 4, torch.float8_e4m3fn, 2)
     buf.write(ws, sfs)
-    with caplog.at_level(logging.WARNING):
-        hooks = buf.fetch(torch.zeros((2, 4), dtype=torch.int32, device="musa:0"), use_tma_aligned_col_major_sf=True)
-        assert len(hooks) == 2 and any("TMA" in r.message for r in caplog.records)
+    assert buf._warned_tma is False
+    hooks = buf.fetch(torch.zeros((2, 4), dtype=torch.int32, device="musa:0"), use_tma_aligned_col_major_sf=True)
+    assert len(hooks) == 2 and all(callable(hk) for hk in hooks)
+    assert buf._warned_tma is True
     buf.destroy()
 
 def test_gather_correctness_two_inputs_and_sentinel():

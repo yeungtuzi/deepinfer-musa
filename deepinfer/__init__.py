@@ -65,3 +65,15 @@ def __getattr__(name: str) -> Any:
     platform = get_platform()
     globals()[name] = platform
     return platform
+
+# MUSA: activate the stand-in shims at import time so submodules such as
+# deepinfer.worker.base resolve deep_ep/deep_select without first touching PLATFORM.
+if os.environ.get("DEEPINFER_ACCELERATOR") == "musa":
+    try:
+        from .musa_ops.patch_imports import install_shims
+
+        install_shims(force=True)
+    except Exception:  # activation must never break `import deepinfer`
+        import logging
+
+        logging.debug("musa shims activation failed", exc_info=True)
