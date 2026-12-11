@@ -5,13 +5,14 @@ Lives in its own module so neither ``PlatformGPU`` (NV) nor ``PlatformNPU``
 
 - collective backend is ``mccl`` and ``dist.ProcessGroupNCCL`` does not exist,
   so no per-collective ``max_ctas``/``min_ctas`` tuning is available.
-- ``torch.cuda.cudart()`` is ``None`` here and torch_musa exposes no
-  ``musaHostRegister`` Python binding, so the whole shared-memory table is
-  never registered (PRB-14): pin/unpin stay the pageable no-ops inherited
-  from ``Platform``. Explicitly pinned tensors are the supported path.
+- ``torch.cuda.cudart()`` is ``None`` and torch_musa has no
+  ``musaHostRegister`` binding: pin/unpin lazy-load ``libmusart.so`` via
+  ctypes in place (PRB-15 §3.1); rc != 0 warns and keeps pageable.
 - CUDA graph capture is off by default until P4 (``DEEPINFER_ENFORCE_EAGER=1``).
 """
 
+import ctypes
+import logging
 import os
 
 from deepinfer.platform import Platform, PlatformEnum
@@ -23,6 +24,15 @@ def _apply_default_envs() -> None:
     for key, value in _DEFAULT_ENVS.items():
         os.environ.setdefault(key, value)
 
+_MUSA_RT = None
+def _musart():
+    global _MUSA_RT
+    if _MUSA_RT is None:
+        rt = ctypes.CDLL(os.environ.get("MUSA_HOME", "/usr/local/musa") + "/lib/libmusart.so")
+        rt.musaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+        rt.musaHostUnregister.argtypes = [ctypes.c_void_p]
+        _MUSA_RT = rt
+    return _MUSA_RT
 
 class PlatformMusa(Platform):
     name = "musa"
@@ -36,6 +46,7 @@ class PlatformMusa(Platform):
 
         _apply_default_envs()
         self.fp8_sf_type = torch.int32
+        self._pinned = set()
 
     @property
     def is_npu(self) -> bool:
@@ -55,6 +66,25 @@ class PlatformMusa(Platform):
         import torch.musa  # noqa: F401
 
         return torch.musa.get_device_name(index)
+
+    def pin_host_memory(self, tensor: "torch.Tensor") -> bool:
+        if tensor.data_ptr() in self._pinned:
+            return True
+        rc = _musart().musaHostRegister(ctypes.c_void_p(tensor.data_ptr()), tensor.nbytes, 0)
+        if rc != 0:
+            logging.getLogger(__name__).warning("musaHostRegister rc=%d nbytes=%d; keep pageable", rc, tensor.nbytes)
+            return False
+        self._pinned.add(tensor.data_ptr())
+        return True
+    def unpin_host_memory(self, ptr: int) -> bool:
+        if ptr not in self._pinned:
+            return False
+        rc = _musart().musaHostUnregister(ctypes.c_void_p(ptr))
+        if rc != 0:
+            logging.getLogger(__name__).warning("musaHostUnregister rc=%d ptr=0x%x", rc, ptr)
+            return False
+        self._pinned.discard(ptr)
+        return True
 
     def is_sm_major_10(self) -> bool:
         return False

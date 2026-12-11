@@ -107,3 +107,4 @@ notes/t4_stage/
 notes/t4_install.sh
 notes/t4_install.log
 notes/t4_driver.out
+scripts/probes/t5_*.py
