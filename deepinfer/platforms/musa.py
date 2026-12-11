@@ -52,10 +52,11 @@ class PlatformMusa(Platform):
         self.on_activate()
 
     def on_activate(self) -> None:
-        """Close the ``torch.cuda.*`` gaps (T8); idempotent, no global import patch."""
-        from deepinfer.musa_ops import torch_cuda_bridge
+        """Close the ``torch.cuda.*`` gaps (T8) and install the MUSA import shims (T9); both idempotent."""
+        from deepinfer.musa_ops import patch_imports, torch_cuda_bridge
 
         torch_cuda_bridge.install()
+        patch_imports.install_shims(force=True)
 
     @property
     def is_npu(self) -> bool:

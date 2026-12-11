@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Import hook substituting MUSA shims for accelerator-only packages.
+
+Same ``builtins.__import__`` mechanism as ``deepinfer/npu_ops/patch_imports.py``, plus a registry
+(``register``/``unregister``/``patch_attr``) for later tasks, and a replacement is installed
+**only when the real package is absent** (``find_spec`` is ``None``).
+"""
+
+from __future__ import annotations
+
+import builtins
+import importlib
+import importlib.util
+import logging
+import sys
+from types import ModuleType
+
+logger = logging.getLogger(__name__)
+
+_SHIMS: dict[str, str] = {}  # missing module name -> shim module path
+_SAVED: dict[str, ModuleType] = {}  # module name -> object shadowed in sys.modules
+_HOOKED = False
+_IMPORT = builtins.__import__
+
+
+def _musa_active() -> bool:
+    from deepinfer.platform import get_platform
+
+    return get_platform().name == "musa"
+
+
+def _import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A002
+    """Only *global* lookups are redirected; relative imports keep their real parent.
+
+    A shim registered for ``deep_select`` is a real package, so ``deep_select.interface``
+    resolves through it like any other submodule.
+    """
+    if level != 0:
+        return _IMPORT(name, globals, locals, fromlist, level)
+    root = name.split(".", 1)[0]
+    if root not in _SHIMS:
+        return _SAVED.get(root, _IMPORT(name, globals, locals, fromlist, level))
+    return sys.modules[root]
+
+
+def _arm() -> None:
+    global _HOOKED, _IMPORT
+    if not _HOOKED:
+        _IMPORT = builtins.__import__
+        builtins.__import__ = _import
+        _HOOKED = True
+
+
+def register(name: str, module: str, *, force: bool = False) -> bool:
+    """Route imports of ``name`` to ``module``; False when the real package exists.
+
+    ``PlatformMusa.on_activate()`` passes ``force=True``: ``get_platform()`` caches only after
+    ``on_activate()`` returns, so probing it there recurses into ``PlatformMusa.__init__``.
+    """
+    if not force and not _musa_active():
+        return False
+    if name in _SHIMS:
+        return True
+    if importlib.util.find_spec(name) is not None:
+        logger.info("patch_imports: real package %r present, shim %r not installed", name, module)
+        return False
+    shim = importlib.import_module(module)
+    logger.info("patch_imports: %r -> %s", name, module)
+    _arm()
+    _SHIMS[name] = module
+    if name in sys.modules:
+        _SAVED[name] = sys.modules[name]
+    sys.modules[name] = shim
+    return True
+
+
+def unregister(name: str) -> bool:
+    """Drop ``name`` from the registry; restore the pre-shim module object if one was shadowed."""
+    if _SHIMS.pop(name, None) is None:
+        return False
+    if name in _SAVED:
+        sys.modules[name] = _SAVED.pop(name)
+    else:
+        sys.modules.pop(name, None)
+    return True
+
+
+def patch_attr(target: str, value) -> None:
+    """Replace ``<module>.<attr>`` on a registered shim (T9b: ``deep_ep.EngramBuffer``)."""
+    module_name, attr = target.rsplit(".", 1)
+    if module_name not in _SHIMS:
+        raise KeyError(f"{module_name!r} is not a registered shim")
+    setattr(sys.modules[module_name], attr, value)
+
+
+def active() -> dict[str, str]:
+    """Snapshot of substitutions (``module name -> shim module path``)."""
+    return dict(_SHIMS)
+
+
+def install_shims(*, force: bool = False) -> dict[str, str]:
+    """Install every MUSA shim; idempotent, returns ``active()``.
+
+    T9 registers ``deep_select``/``deep_ep`` plus T9b's ``EngramBuffer`` when present; T10 appends
+    flash_mla/deep_gemm/tile_kernels here.
+    """
+    register("deep_select", "deepinfer.musa_ops.shims.deep_select_shim", force=force)
+    register("deep_ep", "deepinfer.musa_ops.shims.deep_ep_shim", force=force)
+    try:  # T9b takes over Engram storage when its module is present
+        from deepinfer.musa_ops.shims.engram_buffer import HostEngramBuffer
+
+        patch_attr("deep_ep.EngramBuffer", HostEngramBuffer)
+    except ImportError:
+        logger.info("patch_imports: T9b engram_buffer absent, keeping the placeholder EngramBuffer")
+    return dict(_SHIMS)
