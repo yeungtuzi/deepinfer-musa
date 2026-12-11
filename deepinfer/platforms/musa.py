@@ -8,6 +8,8 @@ Lives in its own module so neither ``PlatformGPU`` (NV) nor ``PlatformNPU``
 - ``torch.cuda.cudart()`` is ``None`` and torch_musa has no
   ``musaHostRegister`` binding: pin/unpin lazy-load ``libmusart.so`` via
   ctypes in place (PRB-15 §3.1); rc != 0 warns and keeps pageable.
+- ``torch.cuda`` gaps (CUDAGraph/graph/cudart/sync-debug/Stream.cuda_stream)
+  are bridged in :mod:`deepinfer.musa_ops.torch_cuda_bridge` on construction.
 - CUDA graph capture is off by default until P4 (``DEEPINFER_ENFORCE_EAGER=1``).
 """
 
@@ -47,6 +49,13 @@ class PlatformMusa(Platform):
         _apply_default_envs()
         self.fp8_sf_type = torch.int32
         self._pinned = set()
+        self.on_activate()
+
+    def on_activate(self) -> None:
+        """Close the ``torch.cuda.*`` gaps (T8); idempotent, no global import patch."""
+        from deepinfer.musa_ops import torch_cuda_bridge
+
+        torch_cuda_bridge.install()
 
     @property
     def is_npu(self) -> bool:
