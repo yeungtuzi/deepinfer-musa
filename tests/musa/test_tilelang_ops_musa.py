@@ -139,3 +139,50 @@ def test_unavailable_stubs() -> None:
     for fn, args in ((ops.fused_sample_tl, ()), (ops.gather_input_ids_zos_tl, ())):
         with pytest.raises(ops.KernelUnavailableError): fn(*args)
     with pytest.raises(ops.KernelUnavailableError): _ = ops.does_not_exist_tl
+
+
+def _dst_offsets_reference(dst_offsets: torch.Tensor, seg_lens: torch.Tensor) -> torch.Tensor:
+    """Elementwise reference of the destination rows, without any mask + nonzero."""
+    rows = []
+    for dst, length in zip(dst_offsets.tolist(), seg_lens.tolist(), strict=True):
+        rows.extend(range(dst, dst + length))
+    return torch.tensor(rows, dtype=torch.int64, device=dst_offsets.device)
+
+
+@pytest.mark.parametrize(
+    "dst,lens",
+    [
+        (list(range(0, 128 * 32, 32)), [32] * 128),  # gate-like: 128 full pages of 32 rows
+        ([0, 32, 36, 44], [32, 4, 8, 5]),  # full page, absent page, partial tail
+        ([0, 0, 10], [3, 0, 4]),  # zero-length segment in the middle
+        ([9, 0, 5], [2, 3, 1]),  # unordered destinations (merged-index pattern reverses its tail)
+    ],
+)
+def test_segment_row_helpers_match_cartesian_form(dst, lens) -> None:
+    """T13h: the O(n) row mapping in `kv_ops` must equal the old mask+nonzero cartesian form."""
+    from deepinfer.model_executor.layers.tilelang_ops.musa.kv_ops import (
+        _rows_per_segment,
+        _segment_dst_offsets,
+        _segment_src_offsets,
+    )
+
+    block_size = 32
+    d = torch.tensor(dst, dtype=torch.int64, device=DEV)
+    length = torch.tensor(lens, dtype=torch.int64, device=DEV)
+    begins = torch.tensor([(i * 7) % block_size for i in range(len(lens))], dtype=torch.int64, device=DEV)
+    # Old form: (num_segments, block_size) cartesian product, masked, then nonzero.
+    offsets = torch.arange(block_size, dtype=torch.int64, device=DEV)
+    valid = offsets.unsqueeze(0) < length.unsqueeze(1)
+    old_dst = (d.unsqueeze(1) + offsets.unsqueeze(0))[valid]
+    old_src = (begins.unsqueeze(1) + offsets.unsqueeze(0))[valid]
+    got_dst, got_src = _segment_dst_offsets(d, length), _segment_src_offsets(begins, length)
+    assert torch.equal(got_dst, old_dst)
+    assert torch.equal(got_src, old_src)
+    assert torch.equal(got_dst, _dst_offsets_reference(d, length))
+    seg_id, row_in_seg = _rows_per_segment(length)
+    assert torch.equal(seg_id, torch.repeat_interleave(torch.arange(len(lens), device=DEV), length))
+    assert torch.equal(row_in_seg, (got_src - begins[seg_id]))
+    # degenerate: all segments empty
+    empty = torch.zeros(2, dtype=torch.int64, device=DEV)
+    assert _segment_dst_offsets(empty, empty).numel() == 0
+    assert _segment_src_offsets(empty, empty).numel() == 0

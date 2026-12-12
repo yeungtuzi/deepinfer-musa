@@ -36,11 +36,56 @@ def _gather_segments(
     safe_off: torch.Tensor,
     nonempty: torch.Tensor,
 ) -> torch.Tensor:
+    blk = exp_blk.reshape(-1)
+    off = safe_off.reshape(-1)
     if data.dtype == torch.float8_e4m3fn:
-        g = data.view(torch.uint8)[exp_blk, safe_off]
+        g = data.view(torch.uint8)[blk, off]
         return torch.where(nonempty, g, 0).view(data.dtype)
-    g = data[exp_blk, safe_off]
+    g = data[blk, off]
     return torch.where(nonempty, g, 0)
+
+
+def _rows_per_segment(seg_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Segment id and in-segment row of every destination row, in destination order.
+
+    Segment ``i`` owns ``seg_lens[i]`` consecutive rows and the rows are laid out in segment order,
+    so the owner of row ``k`` is the number of segment ends ``<= k``. Both outputs have length
+    ``seg_lens.sum()``; nothing of size ``num_segments * block_size`` is materialised (T13h).
+    """
+    total = int(seg_lens.sum())
+    flat = torch.arange(total, dtype=torch.int64, device=seg_lens.device)
+    ends = torch.cumsum(seg_lens, 0)
+    # `searchsorted(right=True)` maps a row to its owning segment. MUSA has no ranking kernel here,
+    # so boolean sums (whose kernels are unexercised in this build) stay off the path.
+    seg_id = torch.searchsorted(ends, flat, right=True)
+    starts = ends - seg_lens
+    return seg_id, flat - starts[seg_id]
+
+
+def _segment_dst_offsets(dst_offsets: torch.Tensor, seg_lens: torch.Tensor) -> torch.Tensor:
+    """Destination rows of ``load_segments`` (``[src_block_id, src_begin, src_end, dst_offset]``).
+
+    Replaces the masked cartesian product ``(dst_offsets.unsqueeze(1) + arange(block_size))[valid]``
+    and its ``nonzero`` reduction: the row count and the order are identical, the temporaries are
+    ``total_tokens`` instead of ``num_segments * block_size`` (T13h, see §15 of T13_FIRST_RUN.md).
+    """
+    if int(seg_lens.sum()) == 0:
+        return dst_offsets.new_empty(0)
+    seg_id, row_in_seg = _rows_per_segment(seg_lens)
+    return dst_offsets[seg_id] + row_in_seg
+
+
+def _segment_src_offsets(src_begins: torch.Tensor, seg_lens: torch.Tensor) -> torch.Tensor:
+    """Source page offset of every destination row (same order as :func:`_segment_dst_offsets`).
+
+    The previous code gathered ``(num_segments, block_size)`` rows out of
+    ``src_begins.unsqueeze(1) + arange(block_size)``; every segment contributed the same prefix
+    ``[0, seg_lens[i])``, so the flat result is ``src_begins[seg] + row_in_seg``.
+    """
+    if int(seg_lens.sum()) == 0:
+        return src_begins.new_empty(0)
+    seg_id, row_in_seg = _rows_per_segment(seg_lens)
+    return src_begins[seg_id] + row_in_seg
 
 
 def _hadamard_transform(x: torch.Tensor, scale: float) -> torch.Tensor:
@@ -99,43 +144,43 @@ def load_paged_kv_cache_tl(
     ) -> None:
         if load_segments.shape[0] == 0:
             return
-        src_block_ids = load_segments[:, 0].to(torch.int64)
-        nonempty = (src_block_ids != -1)[:, None, None]
-        safe_blk = src_block_ids.clamp_min(0)
+        src_block_ids = load_segments[:, 0]
+        safe_blk = src_block_ids.to(torch.int64).clamp_min(0)
         src_begins = load_segments[:, 1].to(torch.int64)
         seg_lens = (load_segments[:, 2] - load_segments[:, 1]).to(torch.int64)
         dst_offsets = load_segments[:, 3].to(torch.int64)
 
-        offsets = torch.arange(block_size, dtype=torch.int64, device=load_segments.device)
-        valid = offsets.unsqueeze(0) < seg_lens.unsqueeze(1)
-        dst_valid = (dst_offsets.unsqueeze(1) + offsets.unsqueeze(0))[valid]
+        dst_valid = _segment_dst_offsets(dst_offsets, seg_lens)
         if dst_valid.numel() == 0:
             return
 
-        safe_off = (src_begins.unsqueeze(1) + offsets.unsqueeze(0)).clamp(0, block_size - 1)
-        exp_blk = safe_blk.unsqueeze(1).expand_as(safe_off)
+        # Rows come out in destination order, so no (num_segments, block_size) mask is needed.
+        seg_of_row, _ = _rows_per_segment(seg_lens)
+        safe_off = _segment_src_offsets(src_begins, seg_lens).clamp(0, block_size - 1)
+        exp_blk = safe_blk[seg_of_row].unsqueeze(1)
+        nonempty_rows = (src_block_ids[seg_of_row] != -1)[:, None]
 
         if layout.quantized_dtype is None:
-            gathered = _gather_segments(cache_value, exp_blk, safe_off, nonempty)
-            kv.index_copy_(0, dst_valid, gathered[valid])
+            gathered = _gather_segments(cache_value, exp_blk, safe_off, nonempty_rows)
+            kv.index_copy_(0, dst_valid, gathered)
             return
 
-        g_val = _gather_segments(cache_value, exp_blk, safe_off, nonempty)
-        g_sf = _gather_segments(cache_sf, exp_blk, safe_off, nonempty)
+        g_val = _gather_segments(cache_value, exp_blk, safe_off, nonempty_rows)
+        g_sf = _gather_segments(cache_sf, exp_blk, safe_off, nonempty_rows)
         if layout.do_cast:
             if layout.sf_format == "ue8m0":
                 g_sf = (g_sf[..., : layout.num_scales].to(torch.int32) * (1 << 23)).view(torch.float32)
             bf16 = ref_cast_to_bf16(KVCacheTensors(g_val, g_sf, None), layout)
-            kv.index_copy_(0, dst_valid, bf16[valid])
+            kv.index_copy_(0, dst_valid, bf16)
             return
 
         if kv.dtype == torch.float8_e4m3fn:
-            kv.view(torch.uint8).index_copy_(0, dst_valid, g_val.view(torch.uint8)[valid])
+            kv.view(torch.uint8).index_copy_(0, dst_valid, g_val.view(torch.uint8))
         else:
-            kv.index_copy_(0, dst_valid, g_val[valid])
+            kv.index_copy_(0, dst_valid, g_val)
 
         sf_src = g_sf.view(torch.uint8) if g_sf.dtype == torch.float8_e4m3fn else g_sf
-        sf_v = sf_src[valid]
+        sf_v = sf_src
         if kv_sf.ndim == 1 and sf_v.ndim == 2 and sf_v.shape[-1] == 1:
             sf_v = sf_v.squeeze(-1)
         if kv_sf.dtype == torch.float8_e4m3fn:
