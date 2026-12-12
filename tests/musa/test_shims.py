@@ -88,12 +88,15 @@ def test_ep_buffer_single_rank_passthrough():
     buf = EPBuffer(group=None, num_max_tokens_per_rank=8, hidden=4, num_topk=2, explicitly_destroy=True)
     x = torch.arange(12, dtype=torch.float32).view(3, 4)
     weights = torch.rand(3, 2)
+    idx = torch.tensor([[0, 3], [1, 2], [0, 1]])
     hidden, out_idx, out_w, handle = buf.dispatch(
-        x=x, topk_idx=torch.tensor([[0, 3], [1, 2], [0, 1]]), topk_weights=weights, num_experts=4, expert_alignment=1
+        x=x, topk_idx=idx, topk_weights=weights, num_experts=4, expert_alignment=1, do_expand=True
     ).current_stream_wait()
-    assert torch.equal(hidden, x) and torch.equal(out_w, weights) and out_idx.dtype is torch.int32
-    assert handle.psum_num_recv_tokens_per_expert.tolist() == [2, 4, 5, 6]  # cumulative, 4 experts
-    assert torch.equal(buf.combine(hidden, handle).current_stream_wait()[0], x)
+    # do_expand=True: one row per (token, topk) slot, expert-grouped (T13b contract)
+    assert hidden.shape == (6, 4) and out_w.shape == (6,) and out_idx.dtype is torch.int32
+    want = torch.bincount(idx.reshape(-1), minlength=4).cumsum(0).to(torch.int32)
+    assert torch.equal(handle.psum_num_recv_tokens_per_expert, want)  # [1, 2, 4, 6]
+    assert torch.equal(buf.combine(hidden, handle).current_stream_wait()[0], hidden)
     assert type(buf.capture()).__name__ == "EventHandle"
 
 

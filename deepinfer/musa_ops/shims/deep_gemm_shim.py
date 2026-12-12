@@ -16,6 +16,7 @@ Tier C - Probes / Constants / Buffers (11):
   get_num_sms, set_num_sms, locality_domain, set_pdl, use_deterministic_algorithms.
 """
 from __future__ import annotations
+
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -47,7 +48,20 @@ def _dequant(x: Any, block_r: int | None, block_c: int | None, dtype: torch.dtyp
     if not isinstance(x, tuple):
         return x.to(dtype)
     q, sf = x
-    if q.dtype == torch.uint8:
+    # FP4 e2m1 pairs arrive as int8 (T12b packs them bit-exactly as int8) or uint8; two 4-bit values
+    # share a byte, so the dequantized width is twice the stored width. Distinguished from an FP8
+    # payload by the scale grid: an FP4 weight keeps cols/32 scales while FP8 keeps cols/128.
+    # Measured layout (T13): q is int8 (52, 4608, 2560) with scales (52, 4608, 40). 2560 stored
+    # bytes = 5120 logical fp4 columns; 40 int32 scales = 160 ue8m0 bytes = 5120/32 groups. So the
+    # fp4 test is `stored_cols * 2 == scale_bytes * 32`, with scale bytes = sf_cols * 4.
+    is_fp4 = (
+        q.element_size() == 1
+        and q.dtype in (torch.uint8, torch.int8)
+        and sf is not None
+        and int(q.shape[-1]) * 2 == int(sf.shape[-1]) * 4 * 32
+    )
+    if q.dtype == torch.uint8 or is_fp4:
+        q = q.view(torch.uint8)
         lut = torch.tensor(_FP4_LUT, dtype=dtype, device=q.device)
         qf = lut[torch.stack([q & 0xF, (q >> 4) & 0xF], dim=-1).reshape(*q.shape[:-1], q.shape[-1] * 2).long()]
     else:
@@ -70,7 +84,13 @@ def bf16_gemm_nt(a: torch.Tensor, b: torch.Tensor, d: torch.Tensor, c: torch.Ten
     if a.shape[0] == 0 or b.shape[0] == 0:
         return
     if c is None and d.dtype == torch.bfloat16 and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16:
-        torch.matmul(a, b.t(), out=d) if d.is_contiguous() else d.copy_(torch.matmul(a, b.t()))
+        res = torch.matmul(a, b.t())
+        # ``d`` may be a row slice of a grouped-GEMM output (``d[start:end]``), i.e. non-contiguous
+        # in the row stride; ``out=`` rejects that layout, so copy instead of narrowing the result.
+        if d.is_contiguous():
+            torch.matmul(a, b.t(), out=d)
+        else:
+            d.copy_(res)
         return
     res = torch.matmul(a.float(), b.float().t()) if d.dtype == torch.float32 else torch.matmul(a.to(torch.bfloat16), b.to(torch.bfloat16).t()).float()
     d.copy_((res + c.float() if c is not None else res).to(d.dtype))
@@ -113,8 +133,13 @@ def tf32_hc_prenorm_gemm(a: torch.Tensor, b: torch.Tensor, out_mul: torch.Tensor
         out_mul[s].copy_(torch.matmul(ac, bc.t())); sqr_sum[s].copy_((ac * ac).sum(dim=-1))
 
 
-def _grouped_gemm_impl(a: torch.Tensor, bq: torch.Tensor, b_sf: torch.Tensor | None, d: torch.Tensor, m_indices: torch.Tensor,
-                       use_psum_layout: bool, recipe_b: tuple[int, int], dt: torch.dtype) -> None:
+def _grouped_gemm_impl(a: Any, bq: torch.Tensor, b_sf: torch.Tensor | None, d: torch.Tensor, m_indices: torch.Tensor,
+                       use_psum_layout: bool, recipe_b: tuple[int, int], dt: torch.dtype,
+                       recipe_a: tuple[int, int] = (1, 32)) -> None:
+    # `a` may be an fp8 activation with its block scales (deep_ep dispatch payload); dequantize the
+    # whole matrix once so every expert slice is bf16 like the weight slice.
+    if isinstance(a, tuple):
+        a = _dequant(a, recipe_a[0], recipe_a[1], dt)
     if a.shape[0] == 0:
         return
     get_bg = lambda g: bq[g] if b_sf is None else _dequant((bq[g], b_sf[g]), recipe_b[0], recipe_b[1], dt)
@@ -142,7 +167,7 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(a: Any, b: Any, d: torch.Tensor, m_indi
                                          recipe_b: tuple[int, int] = (1, 32), use_psum_layout: bool = False, expected_m_for_psum_layout: int | None = None, **kwargs: Any) -> None:
     dt = torch.float32 if d.dtype == torch.float32 else torch.bfloat16
     bq, b_sf = b if isinstance(b, tuple) else (b, None)
-    _grouped_gemm_impl(_dequant(a, recipe_a[0], recipe_a[1], dt), bq, b_sf, d, m_indices, use_psum_layout, recipe_b, dt)
+    _grouped_gemm_impl(a, bq, b_sf, d, m_indices, use_psum_layout, recipe_b, dt, recipe_a)
 
 
 def transform_weights_for_mega_moe(src_l1: Any, src_l2: Any) -> tuple[Any, Any]:
@@ -158,7 +183,11 @@ def fp8_einsum(expr: str, a: Any, b: Any, d: Any, recipe: tuple[int, int, int] =
         blk = res.view(*res.shape[:-1], res.shape[-1] // gk, gk)
         sf_p2 = torch.exp2(torch.ceil(torch.log2(blk.abs().amax(dim=-1).clamp(min=1e-12) / 448.0)))
         out_q.copy_((blk / sf_p2.unsqueeze(-1)).reshape_as(res).to(out_q.dtype))
-        out_sf.copy_(transform_sf_into_required_layout(sf_p2, res.shape[0], res.shape[-1], recipe=recipe))
+        # `res` may be 3-D ("bhr,hdr->bhd"); the sf layout helper keys on (mn, k), so fold the
+        # leading dims into mn and un-flatten afterwards.
+        mn = int(res.numel() // res.shape[-1])
+        out_sf.copy_(transform_sf_into_required_layout(sf_p2.reshape(mn, -1), mn, int(res.shape[-1]), recipe=recipe)
+                     .reshape(*out_sf.shape))
     else:
         d.copy_(res.to(d.dtype))
 
