@@ -10,6 +10,7 @@ from typing import Any, Optional, Union
 
 import torch
 import torch.nn.functional as F
+from deepinfer.musa_ops.shims.deep_gemm_shim import ue8m0_lut
 
 QuantTensor = tuple[torch.Tensor, torch.Tensor]
 _DEFAULT_CLAMP = {("e4m3", False): 1e-4, ("e4m3", True): 448.0 * (2.0**-9), ("e2m1", False): 6.0 * (2.0**-126), ("e2m1", True): 6.0 * (2.0**-9)}
@@ -64,7 +65,7 @@ def _unpack_e2m1_x2(x: torch.Tensor) -> torch.Tensor:
 def _unpack_sf(sf: torch.Tensor, sf_block: tuple[int, int]) -> torch.Tensor:
     if sf.dtype in (torch.float32, torch.float8_e4m3fn): return sf.float()
     r, c = sf.shape
-    out = ((sf.contiguous().view(torch.uint8).to(torch.int32)) << 23).view(torch.float32)
+    out = ue8m0_lut(sf.device)[sf.contiguous().view(torch.uint8).long()]  # same bit trick, shared LUT (T13g)
     return out.view(r, c, _PACK).permute(0, 2, 1).reshape(r * _PACK, c) if sf_block[1] == 1 else out
 
 def _to_e2m1_bits(v: torch.Tensor) -> torch.Tensor:

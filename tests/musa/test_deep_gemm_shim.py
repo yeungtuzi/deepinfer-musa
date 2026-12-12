@@ -73,6 +73,101 @@ def test_fp8_gemm_nt_and_noncontiguous_sf(dev):
     assert _cos(out_nc, _cpu_fp8_ref(a, a_sf_nc, b, b_sf_nc, G)) >= 0.9995
 
 
+def _packed_codes(shape, codes, device, seed=0):
+    """Shape (..., n) int32 words, 4 ue8m0 bytes per word (little-endian, as on device)."""
+    g = torch.Generator().manual_seed(seed)
+    b = torch.randint(0, len(codes), (*shape, 4), generator=g, dtype=torch.int64)
+    lut = torch.tensor(codes, dtype=torch.int64)
+    b = lut[b].to(torch.uint8).reshape(*shape, 4)
+    # `uint8.view(int32)` on this MUSA build keeps the element shape (-> (..., n, 1)), so pack via a
+    # flattened (N, 4) reshape instead of `view` on the N-D tensor.
+    return b.reshape(-1, 4).view(torch.int32).reshape(shape).to(device)
+
+
+def test_unpack_sf_non_unit_last_stride(dev):
+    """T13g regression: a transposed (col-major) packed grid must unpack identically after materialization."""
+    w = torch.arange(16, dtype=torch.int32, device=dev).reshape(4, 4).mT  # (4,4) word grid -> (4,16) codes
+    assert w.stride(-1) != 1
+    out = dg._unpack_sf(w)
+    assert out.shape == (4, 16), out.shape
+    assert torch.equal(out, dg._unpack_sf(w.contiguous()))
+
+
+def test_unpack_sf_bit_exact_and_lut(dev):
+    """T13g: ue8m0 unpack == exact f32 bits `e << 23`, on both paths and on non-4-multiple shapes."""
+    codes = list(range(256))
+    # Packed int32 -> 4 bytes per word (device, the gate path).
+    words = _packed_codes((37, 5), codes, dev, seed=1)
+    out = dg._unpack_sf(words)
+    assert out.shape == (37, 20) and out.dtype == torch.float32 and out.device.type == "musa"
+    assert _u32_eq(out.reshape(-1), dg.ue8m0_lut(dev)[words.view(torch.uint8).reshape(-1).long()])
+    # uint8 / float8_e8m0fnu path: width not divisible by 4 (7, 13) and exponent 0xFF (= inf).
+    raw = torch.tensor([127, 0, 255, 254, 129, 1, 130, 64, 90, 100, 3, 5, 6], dtype=torch.uint8, device=dev)
+    for t in (raw, raw[:7]):
+        o8 = dg._unpack_sf(t)
+        assert o8.shape == t.shape
+        assert _u32_eq(o8.reshape(-1), dg.ue8m0_lut(dev)[t.long()])
+    assert torch.isinf(dg._unpack_sf(raw)[2]) and float(dg._unpack_sf(raw)[0]) == 1.0
+    # Non-contiguous slice of a uint8 grid must read the same as its contiguous copy.
+    nc = torch.tensor(codes * 2, dtype=torch.uint8, device=dev).reshape(32, 16)[:, ::2]
+    assert not nc.is_contiguous() and _u32_eq(dg._unpack_sf(nc), dg._unpack_sf(nc.contiguous()))
+    # float32 scales pass through untouched.
+    f = torch.rand(3, 5, device=dev)
+    assert torch.equal(dg._unpack_sf(f), f)
+
+
+def _u32_eq(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Bitwise compare via int64 difference (a float `!=` / u8-view diff both misreport on MUSA, §14.1)."""
+    if a.shape != b.shape:
+        return False
+    d = (a.view(torch.int32) - b.view(torch.int32)).to(torch.int64) & 0xFFFFFFFF
+    return int((d != 0).sum()) == 0
+
+
+def test_unpack_sf_matches_upstream_ue8m0_formula_and_bench(dev):
+    """T13g: == upstream `_ue8m0_to_fp32` formula for real ranges, and <= 50 ms at (24576, 40)."""
+    import statistics
+    import time
+
+    from deepinfer.hugging_face.weights import _ue8m0_to_fp32  # upstream helper (formula only, no device)
+
+    codes = [127 - 5 + i for i in range(11)]  # 2**[-5..5]: the exponent window fp8/fp4 blocks use
+    w = _packed_codes((24576, 40), codes, dev)
+    ref = _ue8m0_to_fp32(w.view(torch.uint8).view(*w.shape[:-1], w.shape[-1] * 4).view(torch.float8_e8m0fnu))
+    out = dg._unpack_sf(w)
+    assert out.shape == ref.shape == (24576, 160)
+    assert _u32_eq(out, ref.to(dev))
+
+    dg._unpack_sf(w)  # warm-up (LUT build + kernel autotune)
+    torch.musa.synchronize()
+    ts = []
+    for _ in range(5):
+        t0 = time.perf_counter()
+        dg._unpack_sf(w)
+        torch.musa.synchronize()
+        ts.append(time.perf_counter() - t0)
+    med_ms = statistics.median(ts) * 1e3
+    print(f"[T13g] _unpack_sf (24576, 40) median {med_ms:.3f} ms over 5 reps")
+    assert med_ms <= 50.0, f"_unpack_sf (24576,40) took {med_ms:.1f} ms > 50 ms budget"
+
+
+def test_unpack_sf_matches_true_package_layout(dev):
+    """T13g: per-element formula == real `tile_kernels.quant.common` (byte = e, f32 bits = e << 23)."""
+    from tile_kernels.quant import common as qcommon  # real pkg ships in the venv (T11a parity base)
+
+    cfg = qcommon.get_cast_output_config("e2m1", (1, 128), use_tma_aligned_col_major_sf=False,
+                                         round_sf=True, use_packed_ue8m0=True)
+    shape = qcommon.get_sf_shape((3 * 32, 8 * 128), cfg)  # sf grid, un-packed by `sf_block` (1, 128)
+    assert shape == (96, 8), shape
+    u8 = torch.arange(int(shape[0] * shape[1] // 4 * 4), dtype=torch.int32, device=dev).mul(4).remainder(256).to(torch.uint8)
+    words = u8.reshape(-1, 4).view(torch.int32).reshape(shape[0], shape[1] // 4)  # 4 codes per int32
+    got = dg._unpack_sf(words)
+    assert got.shape == shape
+    flat = u8.reshape(-1)
+    expect = (flat.to(torch.int64) << 23).to(torch.int32).view(torch.float32)  # T.reinterpret(sf << 23)
+    assert _u32_eq(got.reshape(-1), expect)
+
+
 def test_grouped_contiguous(dev):
     E, N, K, G = 3, 64, 64, 32
     psum = torch.tensor([3, 3, 8], dtype=torch.int32, device=dev)  # group 1 has 0 tokens

@@ -5,6 +5,7 @@ import logging
 from typing import Any
 import torch
 from deepinfer.platform import get_platform
+from deepinfer.musa_ops.shims.deep_gemm_shim import ue8m0_lut
 
 logger = logging.getLogger(__name__)
 
@@ -23,10 +24,11 @@ def unpack_ue8m0_sf(sf: torch.Tensor) -> torch.Tensor:
     """Unpack int32/e8m0/uint8 ue8m0 scales into float32 powers of two."""
     if sf.dtype == torch.float32:
         return sf
-    u8 = sf.contiguous().view(torch.uint8)
     if sf.dtype == torch.int32:
-        u8 = u8.view(*sf.shape[:-1], sf.shape[-1] * 4)
-    return torch.ldexp(torch.ones_like(u8, dtype=torch.float32), u8.to(torch.int32) - 127)
+        u8 = sf.contiguous().view(torch.uint8).view(*sf.shape[:-1], sf.shape[-1] * 4)
+    else:
+        u8 = sf.view(torch.uint8)
+    return ue8m0_lut(sf.device)[u8.long()]
 
 def _alloc_pinned(shape: Sequence[int], dtype: torch.dtype) -> tuple[torch.Tensor, int | None]:
     """Allocate host-pinned storage, and *prove* it is host storage.

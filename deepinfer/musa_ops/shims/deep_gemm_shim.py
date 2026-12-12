@@ -27,15 +27,41 @@ _MK_ALIGNMENT, _NUM_SMS, _PDL, _DETERMINISTIC = 128, None, False, False
 _FP4_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
 
+_UE8M0_LUT: dict[tuple, torch.Tensor] = {}
+
+
+def ue8m0_lut(device: torch.device | None = None) -> torch.Tensor:
+    """``2**(e-127)`` for all 256 ue8m0 codes, built as exact f32 bit patterns ``e << 23``.
+
+    ``ldexp`` and ``exp2`` on this MUSA build return a *wrong* value for some elements of large
+    host->device migrated tensors (observed 2**5 instead of 2**(-127) for e=0; self-consistent on
+    re-read, so it is not a race -- see docs/musa/T13_FIRST_RUN.md §14.1). Writing the f32 bits
+    directly is exact by construction: bit-identical to IEEE ``ldexp(1.0, e-127)`` incl. the 127
+    ue8m0 values below 2**-126, which live in the MUSA subnormal range.
+    """
+    dev = torch.device(device) if device is not None else None
+    key = str(dev)
+    tbl = _UE8M0_LUT.get(key)
+    if tbl is None:
+        tbl = (torch.arange(256, dtype=torch.int64) << 23).to(torch.int32).view(torch.float32)
+        tbl = tbl.to(dev) if dev is not None else tbl
+        _UE8M0_LUT[key] = tbl
+    return tbl
+
+
 def _unpack_sf(sf: torch.Tensor) -> torch.Tensor:
-    sf = sf.contiguous()  # non-contiguous slices silently misread on MUSA
+    """Unpack packed ue8m0 scales to f32 powers of two (T13g: LUT gather, no per-tensor op chain)."""
+    if sf.dtype not in (torch.int32, torch.uint8) and str(sf.dtype) != "torch.float8_e8m0fnu":
+        return sf.to(torch.float32)
+    if sf.stride(-1) != 1:
+        # Column-major (TMA-aligned) scale grids: a uint8 view of a non-unit last stride is a hard
+        # error here ("must be 1 to view Int as Byte", T13g gate), so materialize first.
+        sf = sf.contiguous()
     if sf.dtype == torch.int32:
-        u8 = sf.view(torch.uint8).view(*sf.shape[:-1], sf.shape[-1] * 4)
-        return torch.ldexp(torch.ones_like(u8, dtype=torch.float32), u8.to(torch.int32) - 127)
-    if sf.dtype == torch.uint8 or str(sf.dtype) == "torch.float8_e8m0fnu":
+        u8 = sf.view(torch.uint8).reshape(*sf.shape[:-1], sf.shape[-1] * 4)  # 4 ue8m0 bytes per int32, LE
+    else:
         u8 = sf.view(torch.uint8)
-        return torch.ldexp(torch.ones_like(u8, dtype=torch.float32), u8.to(torch.int32) - 127)
-    return sf.to(torch.float32)
+    return ue8m0_lut(sf.device)[u8.long()]
 
 
 def _infer_group(dim: int, sdim: int, blk: int | None) -> tuple[int, int]:

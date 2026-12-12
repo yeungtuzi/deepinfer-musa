@@ -553,3 +553,137 @@ _pickle.PicklingError: Can't pickle <class 'torch.FloatStorage'>: it's not the s
    张量过大导致的必然超时，可用 `MUSA_LAUNCH_BLOCKING=1` + 单层复现）。
 3. 清理：本轮结束按 §2.9 逐个核对 PID 后清掉 8 个孤儿（`spawn_main`×7 + `resource_tracker`×1，均 `PPID=1`）
    与 8 个 `core_*.mudmp`；每轮门禁前复核 8 卡占用均为 0.59 GiB。
+
+## 14. T13g：`deep_gemm_shim._unpack_sf` 向量化（ue8m0 解包）——2026-12-12
+
+### 14.1 先量再改：`_unpack_sf` 不是超时来源，`ldexp` 才是（前提被实测推翻）
+
+`scripts/probes/bench_unpack_sf.py`（104 行，dev `musa:0`，5 次中位，两次独立运行口径一致）：
+
+| 形状（int32 字数） | 旧实现 `ldexp` 链 | 新实现 LUT gather | 提速 | 位级一致 |
+|---|---|---|---|---|
+| `(1, 40)` | 0.241 / 0.235 ms | 0.117 / 0.118 ms | 1.9–2.1× | 是 |
+| `(24576, 40)` = `(24576, 160)` 字节 | 0.339 / 0.300 ms | 0.228 / 0.216 ms | 1.4–1.5× | 是 |
+| `(92160, 40)` | 1.022 / 1.020 ms | 0.558 / 0.549 ms | 1.8× | 是 |
+| `(1, 160)` | 0.222 / 0.212 ms | 0.110 / 0.112 ms | 2.0× | 是 |
+
+⇒ 题面预期"旧版在 24576 行上 >10 s"**不成立**：旧实现本身只有 0.34 ms。`_unpack_sf` 里既没有逐元素
+Python 循环，也没有"几千万次小算子"；`view(torch.uint8)` 在本构建上**保持元素形状**（`(1,5,4)` 的
+uint8 张量 `.view(int32)` 得 `(1,5,1)`，见 §14.3），所以每次调用只跑 3–4 个张量算子。
+
+真正的缺陷是**数值正确性**：同一进程内，`torch.ldexp` 对一部分元素返回错误值。
+
+| 观测（`musa:0`，两次独立运行） | 结果 |
+|---|---|
+| `ldexp(1.0f, e-127)`，e=0..255 全码域 | e=0 → **0.0**（应为 2⁻¹²⁷ = 5.877e-39）；e=2/3/4… → 逐级错 2 的幂（e=2 得 4.70e-38，应为 2.35e-38） |
+| `torch.exp2(e-127)`，同 256 码 | 正确 |
+| `pow(2.0, e-127)` 与 `exp2` | 一致（唯独 `ldexp` 偏） |
+| `ldexp` 在 4000 元素随机 ue8m0 网格（e ∈ [127-5, 127+5]） | 与 `exp2` **0 处不一致** |
+| `ldexp` 在 5000 元素 0..255 全码域网格 | **16 处错**，全部是 e=0（次正规数）元素 |
+| 从 host 迁移到设备的 (t,160) u8 张量再 `ldexp` | 另有少量元素得 2⁵ 而非 2⁻¹²⁷（与迁移/驻留方式相关，重读自洽，非竞态） |
+
+结论：本构建的 `ldexp` 在**次正规输出（e ≲ 1）**上不可靠，且与 host→device 迁移路径有关。
+ue8m0 的取值域是 [2⁻⁶, 2⁴]（fp8/fp4 每 32 元素的 block 幂），正常权重不会把 e=0 送进 `ldexp`；
+但一旦出现（如整块为 0 的 padding、`load_sf` 读到的空块），旧实现会**静默给出错 127 个 2 的幂的 scale**。
+
+修法：直接写 f32 位模式 `e << 23`（真包 `tile_kernels/quant/common.py:306` 的 `T.reinterpret(sf << 23)`
+语义），用 256 项 LUT gather 实现，绕开 `ldexp` 的缺陷；两个实现只在 e=0 处不同，实测全部 ≤ true-package 公式。
+
+### 14.2 向量化清单（`grep -n "for .* in range" deepinfer/musa_ops/shims/*.py deepinfer/musa_ops/shims/*/*.py deepinfer/model_executor/layers/tilelang_ops/musa/*.py`）
+
+已改（热路径，均是 ue8m0 解包，剩余元素级算子）：
+
+| 位置 | 改动 |
+|---|---|
+| `deep_gemm_shim.py:30 _unpack_sf` | int32/uint8/`float8_e8m0fnu` 三路统一走 `ue8m0_lut(device)[u8.long()]`；int32 路径不再先 `contiguous()`（gather 自带拷贝，算术保 stride） |
+| `deep_gemm_shim.py:33 ue8m0_lut`（新） | 256 项 `(arange(256) << 23).view(f32)` 按 device 缓存，fp8/fp4 反量化每次只多一次 gather |
+| `engram_buffer.py:22 unpack_ue8m0_sf` | 同一 LUT，去掉 `ldexp` |
+| `tile_kernels_shim.py:64 _unpack_sf` | 原 `(< u8) << 23` 位技巧改为共享 LUT（语义不变，一句） |
+
+未改（记录了理由）：
+
+| 位置 | 判断 |
+|---|---|
+| `deep_gemm_shim.py:245-246 _mega_moe` 的 `for t in range(T)` + `.item()` | 逐 token 逐 topk 的 Python 循环，**是热路径**，但只在 `bf16_mega_moe`/`fp8_fp4_mega_moe` 被调用时进入；T13f/T13g 门禁走的 `mlp.py` 走 `m_grouped_*_gemm_nt_contiguous`，不进这里。留下轮单独改（`index_add`/`scatter` 分组化） |
+| `deep_gemm_shim.py:174 _grouped_gemm_impl` 非 psum 分支的 `for g in range(E)` | 专家数级循环（每 rank 8–16），每次一次 GEMM，不是元素级；psum 分支已无循环 |
+| `engram_buffer.py:316-357` 的 `for r in range(enp)` | 跨 rank gloo 收发的 Collective 与 rank 级（≤8），不是元素级 |
+| `flash_mla_shim.py:132/169/191` 的 `for s in range(0, seq, _KV_CHUNK)` | 分块上限循环；本轮性能不在范围 |
+| `tile_kernels_shim.py:246 for lane in range(n_phys)` | 物理槽位数级循环 |
+| `tile_kernels_mhc_shim.py:17/197` | `repeat` 次数 / ngram 位序，均为个位数 |
+| `tilelang_ops/musa/core_ops.py:83-94` 三层循环 | 逐 query 段 + 逐 block + 逐 compress 元素的行拷贝，**元素级热路径**；但该文件是 T11c 的参考实现，未进入本轮门禁栈，留下轮 |
+
+### 14.3 过程中确认的两个 MUSA 张量语义（写测试时踩到）
+
+1. **`uint8 → int32` 的 `.view` 保持元素形状**：`torch.zeros(1,5,4, dtype=uint8).view(torch.int32)` 得
+   `(1,5,1)`（每个 uint8 元素单独当 4 字节整数读，多读的 3 字节来自邻居），而**不是** C 语义的
+   `(1,5,4)`→ 20 字节→ 5 个 int32。
+   ⇒ 打包必须 `u8.reshape(-1, 4).view(torch.int32).reshape(words_shape)`。`_unpack_sf` 反向的
+   `view(uint8).reshape(..., n*4)` 是 reshape 不是 view，故不受影响（旧实现同样依赖这一点）。
+2. **同值浮点比较会假阳性**：`a != b` 对逐字节相等的两个设备张量会报 1/256 个元素不等（码值 0，
+   两张量位模式完全相同 0x00000000）。⇒ 位级对拍一律走 `(a.view(int32) - b.view(int32)).to(int64) & 0xFFFFFFFF`；
+   对 u8 视图做 `max()`/减法也会因上条形状规则失效。
+
+### 14.4 测试
+
+`tests/musa/test_deep_gemm_shim.py` 新增 3 条（+68 行）：
+
+| 用例 | 断言 |
+|---|---|
+| `test_unpack_sf_bit_exact_and_lut` | int32 路径 `(37,5)` 与 uint8/`float8_e8m0fnu` 路径 `(7,)`/`(13,)`（非 4 倍数）位级等于 LUT；e=0xFF ⇒ inf；非连续切片与连续副本一致；float32 直通 |
+| `test_unpack_sf_matches_upstream_ue8m0_formula_and_bench` | 在 `(24576,40)`、exponent ∈ 2^[-5..5] 上与上游 `hugging_face/weights._ue8m0_to_fp32` **位级一致**；并断言 **中位耗时 ≤ 50 ms**（实测 0.033 ms） |
+| `test_unpack_sf_matches_true_package_layout` | 用真包 `quant.common.get_sf_shape` 建格 + 真包公式 `reinterpret(sf << 23)` 逐元素对拍 |
+
+`MUSA_VISIBLE_DEVICES=0,1 pytest tests/musa -q` ⇒ **81 passed**（T13f 基线 78 + 3），106 s。
+
+### 14.5 门禁结果：`_unpack_sf` 超时消除，门禁仍失败（断点前移到 `kv_ops._load`）
+
+门禁跑两次（`notes/t13d_status_t13g_*`、`t13g2`）：
+
+| 轮次 | 代码 | 结果 |
+|---|---|---|
+| `t13g`（19:37:52） | 第一版向量化 `_unpack_sf`（去掉 int32 路径的 `contiguous()`） | **新缺陷**：`deep_gemm_shim.py:56` → `self.stride(-1) must be 1 to view Int as Byte, but got 4096`，8/8 rank 同时抛，wall 120.7 s |
+| `t13g2`（19:43:05） | 加 `if sf.stride(-1) != 1: sf = sf.contiguous()` + 回归用例 | 8/8 rank 抛 `MUSA error: the launch timed out and was terminated`（rc=702），存活 **523.6 s**，gate 未超时（`timed_out=0`） |
+
+第一轮暴露的事实（与 §14.3 同族）：**TMA col-major（列优先）packed scale 网格在 MUSA 上不能直接
+`view(uint8)`** —— `(4, 4096)` 的列主序 int32 张量（`stride=(1,4)`）view 成 uint8 时硬报错，
+必须先 `contiguous()`。修后 `_unpack_sf` 再未出现在任何 rank 的栈里。
+
+` t13g2` 的新断点（8 个 rank 栈一致，栈顶 5 帧）：
+
+```
+RuntimeError: NonzeroOut MUDNN failed in: Run
+  attn.py:847            load_paged_kv_cache(
+  load_paged_kv_cache.py:107  load_kernel(load_segments, kv, kv_sf, cache_value, cache_sf)
+  tilelang_ops/musa/kv_ops.py:111  dst_valid = (dst_offsets.unsqueeze(1) + offsets.unsqueeze(0))[valid]
+RuntimeError: ... 随后 musaFree(rc=702) ×2 → Fatal Python error: Aborted
+```
+
+`[T13D] rank 0 EXIT code=1 wall=523.6s`；`VITALS_END pid=17869 VmRSS=41053516 kB VmHWM=101566600 kB`
+（≈39.2 GiB / 96.9 GiB 峰值），8 个 `core_*.mudmp` 于 19:51:53 生成。
+
+判据与结论（证据，不是裁决）：
+
+1. **T13g 的题面缺陷已消除**：`_unpack_sf` 在 4 形状上的耗时 0.11–0.56 ms（`scripts/probes/bench_unpack_sf.py`），
+   而 T13f 门禁在**同一个函数**上耗尽 521.8 s。函数从关键路径的 520 s 降到亚毫秒，且不再出现在栈里。
+2. **超时没有整体消失，只是换了触发点**：两次运行的存活时长几乎相同（521.8 s → 523.6 s），
+   且 profiling 前向本身极小（`model_runner.py:504` 报 `num_blocks=33`，`cache_engine` 40 层元数据在同一秒内建完），
+   一个 `(33, block_size)` 级布尔掩码索引不可能真跑 400 s ⇒ 更像**队列里已有未完成 kernel**（`NonzeroOut`
+   是队列中第一个报超时的调用），而不是该调用本身慢。
+3. 主机内存不是瓶颈：`free -g` ⇒ total 2267 GB / used 215 GB / available 1963 GB，swap 0。
+4. 下一个可查方向（未做）：`MUSA_LAUNCH_BLOCKING=1` + 单层前向，把"哪个 kernel 挂住"钉死；
+   或 `kv_ops._load`/`_gather_segments` 的 advanced-indexing（`data[exp_blk, safe_off]`）在 MUSA 上是否也是
+   逐元素路径。
+
+### 14.6 记账
+
+- 提交：见 §14.7；`tests/musa` **81 passed**（105 s）；`scripts/probes/bench_unpack_sf.py` 写死
+  `(24576,40) ≤ 50 ms` 预算（实测中位 0.029–0.037 ms，由 `test_unpack_sf_matches_upstream_ue8m0_formula_and_bench` 断言）。
+- 门禁前 8 卡占用复核：`guard_gpu.py --pick` ⇒ `0,1,2,3,4,5,6,7`（无卡被 >8 GiB 剔除）。
+- 门禁后清理（按 §2.9 / §2.10 在容器内核对后逐个 `kill`）：`t13g2` 的 8 个 `core_*.mudmp`（19:51:53）；
+  7 个孤儿 `spawn_main`（容器 PID 18952 / 18960 / 18968 / 18977 / 18985 / 18993 / 19010，均 `PPid=1`、
+  `etime=22:15`（= 19:42 起跑的 `t13g2` rank）、`cwd=/h/deepinfer-musa`、RSS 570–580 MB）；
+  探针临时脚本 `scripts/probes/_tmp_*.py`（9 个）。清理后复核：`ps ... spawn_main` ⇒ 0 行、
+  `guard_gpu.py --pick` ⇒ `0,1,2,3,4,5,6,7`（8 卡全可见）。
+- **未定案的旁证探针**：`notes/t13g_ep1.log`（EP=1 单卡跑同一入口）10 分钟内 RSS 停在 10.0 GB、
+  CPU 3.9%、无新日志 ⇒ 卡在 EP1 的权重驻留（268.9 GiB routed experts 落单卡），**对本问题不判据**，
+  不计入结论；下一轮若再用它需先给 EP1 的驻留策略。
