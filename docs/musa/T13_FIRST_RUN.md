@@ -92,3 +92,79 @@ dense 10.739）、host pinned 23.604 GiB。单卡实测 `allocated=45.361 GiB`�
 
 改动跨 14 个文件（含两个平台能力位的上游接线），未达"8/8 引擎构造成功"门禁，
 因此本报告只落盘、不 `git add`/`commit`，避免把半成品门禁记录成已完成项。
+
+## 9. T13b：dispatch/combine 的 `do_expand` 契约与 grouped GEMM 分段（2026-12-12）
+
+### 9.1 契约（上游出处）
+
+| 事实 | 出处 |
+|---|---|
+| dispatch 返回 `(x, idx, weights, handle)`，`do_expand=True` | `mlp.py:469-489`、`mlp.py:583` |
+| `d` 行数取自 `hidden_states.shape[0]`（即 dispatch 返回的展开行） | `mlp.py:417`、`mlp.py:447` |
+| `handle.psum_num_recv_tokens_per_expert` 直接喂给 grouped GEMM | `mlp.py:596`、`mlp.py:119-136` |
+| combine 的 `bias` 是共享专家输出，**每 token 一行** | `mlp.py:506`、`mlp.py:601-611` |
+| `use_psum_layout=True`，`expected_m_for_psum_layout=None` | `mlp.py:126,135` |
+
+三条结论：
+
+1. **`do_expand=True` 时 dispatch 每 `(token, topk)` 槽位一行**，即 `tokens × topk` 行，按本地专家分块。
+   实测：`1493×6` 槽位下 rank0 收到 5072 行（它自己的 52 个本地专家槽位），`psum[-1]=5072`。
+   `do_expand=False` 保持每 token 一行，仅在 token 的所有槽位属于同一 rank 时有定义。
+2. **`psum` 是"逐本地专家的原始计数再累计"**——即 `cumsum(bincount(slots, minlength=n_local))`，
+   末项等于本 rank 收到的行数。此前 `_counts()` 已预先 cumsum、`EPHandle` 又乘一次，得到
+   `[6,18,36,60]`（平方级），是 `a=(24576,5120)` vs `d=(5120,4608)` 的直接原因。
+3. **grouped GEMM 的 `d` 行数必须等于 `a` 的行数**；`use_psum_layout` 下第 `e` 段是
+   `d[psum[e-1]:psum[e]]`。`bf16_gemm_nt` 的 `d[start:end]` 是非连续行切片，`out=` 拒绝该布局，
+   旧回退分支只写第一维，才报 `expanded size (289) must match existing size (2384)`。
+
+### 9.2 修法（两个 shim）
+
+- `deep_ep_shim.py`：`do_expand` 透传到 `_dispatch`；EP=1 按 token 复制成槽位行，EP>1 先把槽位
+  发给持有该专家的 rank、再按本地专家重排；`psum` 改为收到的槽位逐专家计数；权重按槽位返回。
+- `deep_ep_shim.combine`：撤销展开。EP=1 本地按 token 求和；EP>1 用 `all_gather_into_tensor`
+  汇总各 rank 的 per-token 部分和（MUSA MCCL 不接受这条路径需要的非对称 all-to-all split）。
+- `deep_gemm_shim.bf16_gemm_nt`：非连续 `d` 走 `d.copy_(res)` 而不是 `out=` 回退。
+- `_gather_rows`：fp8 载荷/分块 scale 统一经 uint8 别名做行 gather（`IndexMusa` 无 Float8 内核），
+  这条坑在本轮又踩了两次（`_split` 与交换后重排）。
+
+### 9.3 测试（`tests/musa/test_ep_dispatch_contract.py`，121 行）
+
+`tokens=4, topk=6, hidden=8, experts=4`，EP=1 与 EP=2 双跑，EP=2 用真实 2 rank `mccl` 进程组：
+
+- EP=1 / EP=2：`do_expand=True` 行数 = 本 rank 拥有的槽位数，`psum` = 逐本地专家累计且末项行数吻合；
+- `do_expand=False` 回到每 token 一行；
+- grouped GEMM 分段与纯 torch 参考路由对拍 **cos = 0.999999**（阈值 0.9995）；
+- FP8 `(data, scales)` 元组在两个 rank 上同样按槽位路由；
+- combine 往返：EP=1 与 EP=2 都回到 `(tokens, hidden)`，且两个 rank 结果一致。
+
+`pytest tests/musa -q`：**71 passed**，2 项既有红（与本轮无关，见 9.5）。
+
+### 9.4 阶段 1（8 进程）结果
+
+推进：`plan_build → materialize → engram_preallocate → load_hf_checkpoint → KV-cache profiling 前向`，
+profiling 前向里的 **MoE 已跑通**（`routed_experts | 268.945 ms | 33.618 | 92160 | gpu_ep`，
+`notes/t13_rank0.log:87`）。断言 `a=(24576,5120)` vs `d=(5120,4608)` 与
+`expanded size (289) vs (2384)` 两个断点都不再出现。
+
+**引擎构造仍未完成**：断点后移到 engram 表读取，
+`engram.py:149 → engram_buffer.py:137 torch.index_select(_wu8, 0, _s, out=wst): IndexError`。
+表规模 `engram_rows=96002912`、`engram_table 23.604 GiB host_pinned`、2 层，而 hash 编号空间越界。
+该缺陷在 `musa_ops/shims/engram_buffer.py`，不在 T13b 允许改动的两个 shim 内，留待下一轮。
+
+### 9.5 剩余阻塞与既有红
+
+1. **engram hash 越界**（阻塞阶段 1，见 9.4）。
+2. `test_hybrid_weight_loader.py::test_real_load_2_layers_and_md5_verify`：
+   `hybrid_weight_loader.py:112` 的 `self.load_engram = bool(...)` 覆盖了 `:228` 的同名方法
+   → `TypeError: 'bool' object is not callable`（本轮未改该文件）。
+3. `test_tilelang_ops_musa.py::test_unavailable_stubs`：T13 第 12 项已给 `norm_tl` 补了真实实现，
+   该用例仍断言它是 stub → `TypeError`（用例过期）。
+4. 环境：8 卡全可见时 `pytest tests/musa` 会挂死（2 卡下 90 s 跑完）；本轮用 `MUSA_VISIBLE_DEVICES=0,1`。
+
+### 9.6 提交
+
+| commit | 内容 |
+|---|---|
+| `e85c431` | `T13(wip): 17 bridge/platform/shim fixes before EP8 forward` |
+| `ce131c8` | `T13b: fix dispatch do_expand/psum and grouped GEMM segmentation` |
+| `eddcd29` | `T13b: combine undoes do_expand; float8 row gather on every path` |
