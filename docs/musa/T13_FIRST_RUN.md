@@ -168,3 +168,70 @@ profiling 前向里的 **MoE 已跑通**（`routed_experts | 268.945 ms | 33.618
 | `e85c431` | `T13(wip): 17 bridge/platform/shim fixes before EP8 forward` |
 | `ce131c8` | `T13b: fix dispatch do_expand/psum and grouped GEMM segmentation` |
 | `eddcd29` | `T13b: combine undoes do_expand; float8 row gather on every path` |
+
+## 10. T13c：Engram 跨 rank 取行（hash → owner rank / local index）（2026-12-12）
+
+### 10.1 映射结论
+
+上游 `EngramBuffer.fetch(hashes)` 收的是**层内全局行号**，不是本 rank 分片内的行号：
+
+| 环节 | 事实 | 出处 |
+|---|---|---|
+| hash 值域 | 每个 n-gram 表 `remainder(hash, vocab_size)` 再加**互斥前缀和**偏移，得到 `[0, Σ vocab_sizes)` | `.venv/lib/python3.10/site-packages/tile_kernels/torch/engram.py:99-117`（`make_offsets`）；shim 侧 `deepinfer/musa_ops/shims/tile_kernels_mhc_shim.py:204`（`output = cat(parts,-1) + offsets`） |
+| 分片方式 | 全局行空间按 rank 切成**连续块**：`padded = ceil(n / lcm(256,enp)) * lcm`，`num_per_part = padded / enp`，`row_start = rank * num_per_part` | `deepinfer/model_executor/models/v4_modules/engram_parameters.py:27-31` |
+| 故映射 | `owner = hash // num_per_part`，`local = hash % num_per_part` | 同上 |
+| 跨 rank 归属 | 由 buffer 内部完成，调用方只把 hashes 交给 `fetch` | `engram.py:162-167`；`docs/musa/CONTRACT_SPEC.md:111` |
+| ENP | 本次门禁 `Engram 0/8`，即 `engram_parallel_size = 8` | `notes/t13_rank0.log:81` |
+
+`num_per_part` **已含 padding**（不是 `valid_rows`）。实测（`world_size=8`）：
+
+| 层 | 全局行数 | 每 rank 分片 | padded | padding 尾部 |
+|---|---|---|---|---|
+| L1 | 384006168 | 48000800 | 384006400 | 232 |
+| L14 | 384016682 | 48002112 | 384016896 | 214 |
+
+两表 `num_per_part` 之和 = 96002912，与门禁日志 `engram_rows=96002912` 一致（`t13_rank0.log:112`），说明 `write()` 拿到的是本地分片、而 `fetch()` 拿的是全局行号 —— 这就是原 `IndexError` 的成因。
+
+sf 表同构：上游用 `all_gather_into_tensor(sf, local_sf, group=engram_group)` 沿 rank 维拼表（`engram.py:96-99`），行序与权重一致；shim 在 `write()` 里按同一 rank 连续块切回本地分片（`_shard_sf`）。
+
+### 10.2 实现（`deepinfer/musa_ops/shims/engram_buffer.py`）
+
+- `write()` 记录 `global_rows` / `padded_rows_per_layer` / `engram_world_size`；加载器 world size 与 engram 组不一致时直接 `ValueError`，避免映射静默错位。
+- `_map_global_rows()`：`owner` 与 `local` 分开计算并**同时返回 owner**。凡是 padding 尾部或 `-1`（image token mask）都进 `valid` 掩码，成行零填（sf 填 127），保留 T9b 语义。`hash >= padded` 抛 `IndexError`，不做静默 clamp。
+- `_exchange_table()`：本地命中照旧 `index_select` 到 pinned 暂存区；远程行按 `owner` 分组做稠密 `all_gather` 取回，再写回对应行位。
+  - **不能用 `all_to_all`**：上游 worker 组是 `gloo`（`worker/base.py:334`），gloo 无 `alltoall`。
+  - **不能用原组**：`PLATFORM.distributed_backend` 在 MUSA 上是 `mccl`（`platforms/musa.py:48`），MCCL 无 CPU 后端，CPU/pinned 张量一律报 `No backend type associated with device type cpu`。故 `cpu_group()` 建一个同 rank 集合的 **gloo 孪生组**，交换全部走它。
+  - 三次 `all_gather`（需求计数 → 行请求 → 行字节），字节通道按全局最大请求量补齐长度。
+- 保留 `_warned_tma`（行主序 sf 回退）。
+
+### 10.3 测试
+
+新增 `tests/musa/test_engram_cross_rank.py`（合成表，每 rank 4096 行 × 64 列 × 2 层 + sf），真实 2 rank 进程组，覆盖 local / remote / mixed 三类 hash，与纯 CPU 参考**逐字节**比对；越界 hash 断言抛 `IndexError`。
+
+```
+MUSA_VISIBLE_DEVICES=0,1 pytest tests/musa -q
+75 passed, 16 warnings in 85.68s
+```
+
+两个既有红转绿：`test_hybrid_weight_loader.py::test_real_load_2_layers_and_md5_verify`（`self.load_engram` 覆盖同名方法 → 改名 `load_engram_enabled`）、`test_tilelang_ops_musa.py::test_unavailable_stubs`（`norm_tl` 与 `expand_swa_index_tl` 均已有真实现，改断言 `fused_sample_tl` / `gather_input_ids_zos_tl`）。
+
+跨 rank 语义另在 **MCCL 真实后端**下验证（`notes/.t13c_mccltest*.py`），并在 3 rank 非均匀行数下验证（`notes/.t13c_skew*.py`，`codes [0,0,0]`）。
+
+### 10.4 门禁结果：未通过（同一步骤连续 3 次失败，已停手）
+
+| 尝试 | 时间 | 结果 |
+|---|---|---|
+| 1 | 14:43 | `No backend type associated with device type cpu` —— 交换跑在 MCCL 组上（`t13c_attempt1.log`） |
+| 2 | 14:58 | `Expected all tensors to be on the same device ... index is on cpu, different from other tensors on musa:0` —— 权重 `write()` 收到的是 GPU 张量（`t13c_attempt2.log`） |
+| 3 | 15:05 | 8 rank 中 5 个早死，存活 3 个停在 gloo 集体调用（`Connection reset by peer`），进程挂死 25 min 未退出；5 张卡各占 73208 MiB、GPU 0%（`t13c_attempt3_hang.log`） |
+
+前两次失败已修；第 3 次的**首个**异常是 gloo `Read error ... Connection reset by peer`，即先有 rank 异常退出、其余 rank 在孪生组上等同步。日志未打印死亡 rank 的 Python 栈，根因尚未定位。
+
+阶段 2 未执行（构造未通过）。
+
+### 10.5 未决事项
+
+1. 卡 1/2/5/6/7 仍被尝试 3 的 5 个已死 rank 占着 73208 MiB（宿主 PID 见下），需要释放后才能重跑 8 卡门禁。
+2. 待补充：死亡 rank 的栈（当前日志不包含），以及孪生组在接受 `nccl`/`mccl` 组 rank 集合时的匹配情况。
+
+宿主 PID（已核对均为本次运行的 python）：`49427 49428 49431 49432 49433 52431 52439 52468 52477 52487`，父进程 `49421`，外层轮询 `48151`。
