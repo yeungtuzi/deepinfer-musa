@@ -22,6 +22,7 @@ __all__ = ["install", "installed"]
 
 _LOG = logging.getLogger(__name__)
 _INSTALLED: list[str] = []
+_TENSOR_CUDA_PATCHED = False
 _lock, _sync_debug_mode, _stream_warned = threading.Lock(), "warn", False
 
 class _PinnedPtr:
@@ -56,10 +57,22 @@ class _CudartProxy:
         if name == "cudaHostUnregister":
             from deepinfer.platform import get_platform
             return lambda ptr: 0 if get_platform().unpin_host_memory(int(ptr)) else 1
+        if name == "cudaMemGetInfo":
+            def cudaMemGetInfo(device: object = None) -> tuple[int, int]:
+                """torch 2.9 `memory.mem_get_info` calls `cudart().cudaMemGetInfo(device_idx)` and
+                expects `(free, total)` back."""
+                import torch
+
+                free, total = torch.musa.mem_get_info()
+                return int(free), int(total)
+            return cudaMemGetInfo
         raise AttributeError(f"not supported on MUSA: {name}")
 
 def _cudart_proxy():
-    return _CudartProxy()
+    proxy = _CudartProxy()
+    # `cudart().cudaMemGetInfo()` is how the runtime sizes the KV-cache pool; torch.musa exposes
+    # the same query, so route it instead of raising (first hit: cache_engine sizing after load).
+    return proxy
 
 def _sync_mode(record: bool):  # process-level bool/str stub (utils.py:87,108,119-123)
     def _fn(mode="warn"):
@@ -172,6 +185,33 @@ def _patch_device_context() -> bool:
     return True
 
 
+def _patch_tensor_cuda_method() -> bool:
+    """`Tensor.cuda()` / `nn.Module.cuda()` take no `device=` kwarg, so the module-level factory
+    wrapper cannot reach them; without this every `.cuda()` raises
+    "PyTorch is not linked with support for cuda devices" (first hit in the EP8 bring-up:
+    `parallel_state.py:187 dist.all_reduce(torch.zeros(1).cuda())`)."""
+    global _TENSOR_CUDA_PATCHED
+    if _TENSOR_CUDA_PATCHED:
+        return False
+    import torch
+    import torch.nn as nn
+
+    def index_of(device: object) -> int:
+        return torch.musa.current_device() if device is None else int(cuda_device(device).index)
+
+    def tensor_cuda(self: torch.Tensor, device: object = None, non_blocking: bool = False) -> torch.Tensor:
+        return self.to(torch.device("musa", index_of(device)), non_blocking=non_blocking)
+
+    def module_cuda(self: nn.Module, device: object = None) -> nn.Module:
+        target = torch.device("musa", index_of(device))
+        return self._apply(lambda t: t.to(target))
+
+    torch.Tensor.cuda = tensor_cuda
+    nn.Module.cuda = module_cuda
+    _TENSOR_CUDA_PATCHED = True
+    return True
+
+
 class _MusaDeviceGuard:
     """`torch.device("cuda")` stand-in that binds the MUSA context manager (T12a).
 
@@ -239,7 +279,20 @@ class _MusaDeviceContext:
 
 
 _TORCH_MODULE = None
-_DEBUG = bool(__import__("os").environ.get("DEEPINFER_BRIDGE_DEBUG"))
+
+
+def cuda_device(device: object = None) -> torch.device:
+    """Resolve `device` (None / "cuda[:i]" / cuda `torch.device`) onto MUSA; other devices pass through."""
+    torch = _TORCH  # module level, not the (rebound) sys.modules entry
+
+    if device is None:
+        return torch.device("musa", torch.musa.current_device())
+    if isinstance(device, str) and device.split(":", 1)[0] == "cuda":
+        index = device.partition(":")[2]
+        return torch.device("musa", int(index) if index else torch.musa.current_device())
+    if isinstance(device, torch.device) and device.type == "cuda":
+        return torch.device("musa", device.index)
+    return device
 
 
 class _MusaTorchModule(types.ModuleType):
@@ -247,15 +300,15 @@ class _MusaTorchModule(types.ModuleType):
 
     The runtime writes `device="cuda"` at ~450 allocation sites; on a MUSA build that string reaches
     C10 as a CUDA device, which has no kernels. Rewriting those sites is the porting work this bridge
-    stands in for, so the rewrite happens once at the module boundary: torch.arange (whose NumPy-factory
-    path is special-cased in C), set_default_device and the torch.musa namespace stay untouched.
+    stands in for, so the rewrite happens once at the module boundary: set_default_device and the
+    torch.musa namespace stay untouched.
     """
 
     _CACHE: dict[str, object] = {}
 
     def __getattribute__(self, name: str) -> object:
         value = types.ModuleType.__getattribute__(self, name)
-        if name.startswith("_") or name in ("arange", "device", "musa", "nn", "autograd", "set_default_device"):
+        if name.startswith("_") or name in ("device", "musa", "nn", "autograd", "set_default_device"):
             return value
         # Only factories that take a `device` kwarg: classes (Tensor, dtype objects, ...), namespaces
         # and non-device functions must stay the exact objects third-party code type-checks against.
@@ -290,14 +343,12 @@ def _cuda_default_wrapper(fn: object) -> object:
 
     def wrapper(*args: object, **kwargs: object) -> object:
         device = kwargs.get("device")
-        if isinstance(device, str) and device.split(":", 1)[0] == "cuda":
+        # Both spellings reach C10 verbatim and a MUSA build has no CUDA kernels: the string form
+        # from ~450 `device="cuda"` sites and `torch.device("cuda")` from `vision_encoder/vit.py:82`.
+        if (isinstance(device, str) and device.split(":", 1)[0] == "cuda") or (
+            isinstance(device, _TORCH.device) and device.type == "cuda"
+        ):
             kwargs["device"] = cuda_device(device)
-        elif isinstance(device, _TORCH.device) and device.type == "cuda":
-            kwargs["device"] = cuda_device(device)
-        if _DEBUG:
-            print(f"[bridge] {getattr(fn, '__name__', fn)}(device={kwargs.get('device')!r})", flush=True)
-        if _DEBUG:
-            print(f"[bridge] {getattr(fn, '__name__', fn)} device={kwargs.get('device')!r}", flush=True)
         return fn(*args, **kwargs)
 
     wrapper.__deepinfer_cuda_defaults__ = True
@@ -321,19 +372,6 @@ def install_cuda_defaults() -> bool:
     return True
 
 
-def cuda_device(device: object = None) -> torch.device:
-    """Resolve `device` (None / "cuda[:i]" / cuda `torch.device`) onto MUSA; other devices pass through."""
-    torch = _TORCH  # module level, not the (rebound) sys.modules entry
-
-    if device is None:
-        return torch.device("musa", torch.musa.current_device())
-    if isinstance(device, str) and device.split(":", 1)[0] == "cuda":
-        index = device.partition(":")[2]
-        return torch.device("musa", int(index) if index else torch.musa.current_device())
-    if isinstance(device, torch.device) and device.type == "cuda":
-        return torch.device("musa", device.index)
-    return device
-
 
 def is_available() -> bool:
     import torch
@@ -356,7 +394,47 @@ def current_device() -> int:
 def set_device(device: object) -> None:
     import torch
 
-    torch.musa.set_device(device)
+    torch.musa.set_device(cuda_device(device))
+
+
+def _patch_device_properties() -> bool:
+    """`torch.cuda.get_device_properties(dev)` reads CUDA capabilities; on MUSA return torch.musa's."""
+    import torch
+
+    if getattr(torch.cuda.get_device_properties, "__deepinfer_bridge__", None):
+        return False
+
+    def get_device_properties(device: object = None):
+        if device is None:
+            index = torch.musa.current_device()
+        elif isinstance(device, int):
+            index = device
+        else:
+            resolved = cuda_device(device)
+            index = resolved.index if getattr(resolved, "index", None) is not None else torch.musa.current_device()
+        return torch.musa.get_device_properties(index)
+
+    get_device_properties.__deepinfer_bridge__ = "get_device_properties"  # type: ignore[attr-defined]
+    torch.cuda.get_device_properties = get_device_properties
+    torch.cuda._get_device_properties = get_device_properties
+    return True
+
+
+def _patch_cuda_memory() -> bool:
+    """`torch.cuda.memory.mem_get_info()` shells out to `cudart()`; point it at `torch.musa`."""
+    import torch
+    from torch.cuda import memory as cuda_memory
+
+    if getattr(cuda_memory.mem_get_info, "__deepinfer_bridge__", None):
+        return False
+
+    def mem_get_info(device: object = None):
+        free, total = torch.musa.mem_get_info(torch.device(device) if device is not None else torch.musa.current_device())
+        return int(free), int(total)
+
+    mem_get_info.__deepinfer_bridge__ = "mem_get_info"  # type: ignore[attr-defined]
+    cuda_memory.mem_get_info = mem_get_info
+    return True
 
 
 def _patch_c_private() -> list[str]:
@@ -370,11 +448,39 @@ def _patch_c_private() -> list[str]:
     def reset_peak_memory_stats(device: object = None) -> None:
         torch.musa.reset_peak_memory_stats(device)
 
+    def set_allocator_settings(settings: str) -> None:
+        """`worker/base.py:177` only tunes the allocator; the MUSA allocator (eager, T13) has no switch."""
+        _LOG.debug("ignoring allocator settings on MUSA: %s", settings)
+
+    original_construct_storage = torch._C._construct_storage_from_data_pointer
+
+    def construct_storage_from_data_pointer(ptr: int, device: object = None, nbytes: int = 0):
+        """`engram.py:202` wraps *host-pinned* Engram rows as a CUDA-tagged view before the DeepEP write.
+
+        MUSA's `_construct_storage_from_data_pointer` rejects a host pointer tagged `musa`
+        ("MUSA error: invalid argument"), so the tag stays `cpu`: the host pointer really is host
+        memory, and `engram_buffer._pin_and_append` only reads it (`src.detach()` / `is_pinned()`).
+        """
+        if (isinstance(device, _TORCH.device) and device.type in ("cuda", "musa")) or (
+            isinstance(device, str) and device.split(":", 1)[0] in ("cuda", "musa")
+        ):
+            device = _TORCH.device("cpu")
+        if device.type == "cpu": return original_construct_storage(ptr, device, nbytes)
+        raise RuntimeError(
+            "torch._C._construct_storage_from_data_pointer: MUSA cannot tag a host pointer as device "
+            f"memory (ptr={ptr:#x}, nbytes={nbytes}); engram rows are host-pinned and must be wrapped "
+            "without this call (see deepinfer/musa_ops/engram_pin.py)"
+        )
+
+    torch._C._construct_storage_from_data_pointer = construct_storage_from_data_pointer
+    done.append("_construct_storage_from_data_pointer")
+
     for name, fn in (
         ("_cuda_getDevice", current_device),
         ("_cuda_setDevice", set_device),
         ("_cuda_synchronize", synchronize),
         ("_cuda_resetPeakMemoryStats", reset_peak_memory_stats),
+        ("_accelerator_setAllocatorSettings", set_allocator_settings),
     ):
         setattr(torch._C, name, fn)  # the C extension module allows attribute assignment
         done.append(name)
@@ -406,11 +512,15 @@ def install() -> list[str]:
             device=_MusaDeviceGuard,
         )
         _patch_c_private()
+        _patch_cuda_memory()
+        _patch_device_properties()
         _fix_cuda_factory_defaults()
         _patch_device_context()
         install_cuda_defaults()
         _patch_new()
         _patch_stream()
+        if _patch_tensor_cuda_method():
+            patched.extend(["Tensor.cuda", "Module.cuda"])
         patched.extend(["Event", "Stream", "Stream.cuda_stream", "current_stream"])
         _INSTALLED = patched
         _LOG.debug("torch.cuda bridge installed: %s", patched)

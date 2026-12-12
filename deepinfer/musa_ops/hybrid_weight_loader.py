@@ -110,6 +110,10 @@ class MusaHybridWeightLoader:
         self.gpu_budget_gib = float(gpu_budget_gib) if gpu_budget_gib is not None else (float(eb) if eb else DEFAULT_GPU_BUDGET_GIB)
         self.debug_layers = int(debug_layers) if debug_layers is not None else (int(ed) if ed else None)
         self.load_engram = bool(load_engram)
+        self.gpu_tensors: dict[str, Any] | None = None
+        self.engram_result: Any = None; self.engram_buffer: Any = None
+        self.gpu_bytes = 0; self.gpu_elapsed_s = 0.0; self.engram_elapsed_s = 0.0; self.mem_before = (0, 0)
+        self._specs: dict[str, Any] | None = None; self._shard_handles: dict[str, Any] = {}
 
     def plan(self) -> LoadPlan:
         wm = json.loads((self.model_dir / "model.safetensors.index.json").read_text())["weight_map"]
@@ -161,40 +165,105 @@ class MusaHybridWeightLoader:
         if self.device is not None: return self.device
         return torch.device("musa", torch.musa.current_device()) if hasattr(torch, "musa") and torch.musa.is_available() else torch.device("cpu")
 
-    def load(self, plan: LoadPlan | None = None) -> dict[str, Any]:
+    def read_one(self, name: str) -> torch.Tensor:
+        """Read one tensor for a caller that copies it away immediately (no residency).
+
+        Expert weights are *moved* by `_load_expert_params` into the runtime 3D parameter, so the
+        packed copy must not also stay resident: keeping both is what pushed a 74.0 GiB plan to the
+        79.91 GiB card limit (docs/musa/T13_FIRST_RUN.md).
+
+        Handles are cached: `_load_expert_params` asks for ~13k tensors, and reopening the shard
+        file per tensor dominated the phase (12+ min without this cache)."""
         from safetensors import safe_open
-        plan = plan or self.plan(); self.check_budget(plan)
+        spec = self._spec_index().get(name)
+        if spec is None:
+            raise KeyError(f"{name}: not in the residency plan")
+        handle = self._shard_handles.get(spec.shard)
+        if handle is None:
+            handle = self._shard_handles[spec.shard] = safe_open(str(self.model_dir / spec.shard), framework="pt", device="cpu")
+        return handle.get_tensor(name).to(device=self._resolve_device())
+
+    def _spec_index(self) -> dict[str, Any]:
+        if self._specs is None:
+            self._specs = {sp.name: sp for sp in self.plan().specs}
+        return self._specs
+
+    def close_handles(self) -> None:
+        for h in self._shard_handles.values():
+            try: h.__exit__(None, None, None)
+            except Exception: pass
+        self._shard_handles.clear()
+
+    def load_gpu(self, plan: LoadPlan | None = None, only: set[str] | None = None) -> dict[str, Any]:
+        """Stream this rank's GPU-resident tensors (idempotent; first call does the work).
+
+        `only` restricts the pass to the named tensors, so the reader seam pays for exactly the
+        tensors upstream asks for instead of materialising the whole plan up front (the 74.84 GiB
+        OOM in docs/musa/T13_FIRST_RUN.md)."""
+        plan = plan or self.plan()
+        if self.gpu_tensors is not None and (only is None or only <= self.gpu_tensors.keys()): return self.gpu_tensors
+        from safetensors import safe_open
+        self.check_budget(plan)
         dev = self._resolve_device(); is_musa = dev.type == "musa"
-        mem_before = torch.musa.mem_get_info(dev) if is_musa else (0, 0)
+        self.mem_before = torch.musa.mem_get_info(dev) if is_musa else (0, 0); self.mem_after = self.mem_before
         by_shard: dict[str, list[TensorSpec]] = defaultdict(list)
         for sp in plan.specs:
-            if sp.residency in ("gpu_expert", "gpu_dense"): by_shard[sp.shard].append(sp)
-        t0, gpu_tensors, loaded_b, loaded_c = time.perf_counter(), {}, 0, defaultdict(int)
+            if sp.residency in ("gpu_expert", "gpu_dense") and (only is None or sp.name in only): by_shard[sp.shard].append(sp)
+        t0, loaded_b, loaded_c = time.perf_counter(), 0, defaultdict(int)
+        gpu_tensors = {} if self.gpu_tensors is None else self.gpu_tensors
+        if self.gpu_tensors is not None: loaded_b = self.gpu_bytes
         for shard, specs in sorted(by_shard.items()):
             with safe_open(str(self.model_dir / shard), framework="pt", device="cpu") as f:
                 for sp in specs:
                     t_cpu = f.get_tensor(sp.name)
                     gpu_tensors[sp.name] = t_cpu.to(device=dev); del t_cpu
                     loaded_b += sp.nbytes; loaded_c[sp.category] += sp.nbytes
-            self.check_budget(plan, max(loaded_b, torch.musa.memory_allocated(dev) if is_musa else loaded_b), dict(loaded_c))
+            live = int(torch.musa.memory_allocated(dev)) if is_musa else loaded_b
+            self.check_budget(plan, max(loaded_b, live), dict(loaded_c))
         if is_musa: torch.musa.synchronize(dev)
-        gpu_dt = time.perf_counter() - t0
-        eng_res = eng_buf = None; eng_dt = 0.0
-        if self.load_engram and plan.engram_layers:
-            t1 = time.perf_counter()
-            eng_res = load_engram_shards(self.model_dir, layers=plan.engram_layers, world_size=self.world_size, rank=self.rank, pack_sf=True, dry_run=False)
-            eng_buf = HostEngramBuffer(device=dev); eng_buf.write(eng_res["weights"], sfs=eng_res["sfs"])
-            eng_dt = time.perf_counter() - t1
-        mem_after = torch.musa.mem_get_info(dev) if is_musa else (0, 0)
-        stats = {
-            "device": str(dev), "gpu_tensors": len(gpu_tensors), "gpu_bytes": loaded_b,
-            "gpu_alloc_bytes": int(torch.musa.memory_allocated(dev)) if is_musa else loaded_b,
+        self.gpu_tensors, self.gpu_bytes, self.gpu_elapsed_s = gpu_tensors, loaded_b, time.perf_counter() - t0
+        self.mem_after = torch.musa.mem_get_info(dev) if is_musa else (0, 0)
+        return gpu_tensors
+
+    def load_engram(self, plan: LoadPlan | None = None) -> tuple[Any, Any]:
+        """Stream the local row range of the Engram table into host pinned memory (idempotent)."""
+        plan = plan or self.plan()
+        if self.engram_result is not None: return self.engram_result, self.engram_buffer
+        if not (self.load_engram and plan.engram_layers): return None, None
+        t1 = time.perf_counter()
+        res = load_engram_shards(self.model_dir, layers=plan.engram_layers, world_size=self.world_size, rank=self.rank, pack_sf=True, dry_run=False)
+        self.engram_buffer = HostEngramBuffer(device=self._resolve_device()); self.engram_buffer.write(res["weights"], sfs=res["sfs"])
+        self.engram_result, self.engram_elapsed_s = res, time.perf_counter() - t1
+        return self.engram_result, self.engram_buffer
+
+    def engram_block(self, name: str) -> torch.Tensor:
+        """Host-pinned FP8 rows of one Engram table in local row order (see `engram_loader.world_of`)."""
+        res, buf = self.load_engram()
+        if res is None: raise RuntimeError(f"{name}: Engram residency was not planned")
+        lid = int(name.removeprefix("model.").split(".")[1])
+        idx = [i for i, s in enumerate(res["specs"]) if s["layer_id"] == lid]
+        if not idx: raise KeyError(f"{name}: no Engram table for layer {lid} in this residency plan")
+        return buf._weights[idx[0]]
+
+    def stats(self) -> dict[str, Any]:
+        """Residency counters for this rank (valid after `load()` / the reader's first `read`)."""
+        dev = self._resolve_device(); is_musa = dev.type == "musa"
+        mem_after, mem_before = self.mem_after, self.mem_before
+        gpu_dt, eng_dt = self.gpu_elapsed_s, self.engram_elapsed_s
+        return {
+            "device": str(dev), "gpu_tensors": len(self.gpu_tensors or {}), "gpu_bytes": self.gpu_bytes,
+            "gpu_alloc_bytes": int(torch.musa.memory_allocated(dev)) if is_musa else self.gpu_bytes,
             "mem_free_before_gib": mem_before[0] / _GIB, "mem_free_after_gib": mem_after[0] / _GIB,
             "mem_used_delta_gib": (mem_before[0] - mem_after[0]) / _GIB, "gpu_elapsed_s": gpu_dt,
             "engram_elapsed_s": eng_dt, "total_elapsed_s": gpu_dt + eng_dt,
             "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0,
         }
-        return {"plan": plan, "gpu_tensors": gpu_tensors, "dense_meta": plan.dense_meta, "engram_buffer": eng_buf, "engram_result": eng_res, "stats": stats}
+
+    def load(self, plan: LoadPlan | None = None) -> dict[str, Any]:
+        plan = plan or self.plan()
+        gpu_tensors = self.load_gpu(plan)
+        self.load_engram(plan)
+        return {"plan": plan, "gpu_tensors": gpu_tensors, "dense_meta": plan.dense_meta, "engram_buffer": self.engram_buffer, "engram_result": self.engram_result, "stats": self.stats()}
 
     def verify_samples(self, gpu_tensors: dict[str, torch.Tensor], plan: LoadPlan, n_samples: int = 8) -> list[dict[str, Any]]:
         spec_map = {sp.name: sp for sp in plan.specs if sp.residency in ("gpu_expert", "gpu_dense")}
@@ -217,10 +286,15 @@ class MusaHybridWeightLoader:
         return out
 
 def load_hf_checkpoint_musa(gpt: Any, *, hf_dir: Path, hf_coverage: Any) -> None:
-    """MUSA checkpoint loading hook called from model_loader.load_hf_checkpoint."""
+    """MUSA checkpoint loading hook called from model_loader.load_hf_checkpoint.
+
+    Budget/ledger stay here; the tensor writes stay upstream (`load_covered_params`), whose
+    reader seam is redirected to `MusaHybridWeightLoader` by `hf_reader_musa.musa_tensor_reader`.
+    """
     from deepinfer.hugging_face import load_covered_params, model_params, validate_hf_shapes
     from deepinfer.model_executor.model_loader import checkpoint_load_watchdog
     from deepinfer.model_executor.parallel_utils.parallel_state import PG
+    from deepinfer.musa_ops.hf_reader_musa import musa_tensor_reader
     ep_g = PG.expert_parallel_group()
     loader = MusaHybridWeightLoader(hf_dir, ep_g.size() if ep_g else 1, ep_g.rank() if ep_g else 0)
     plan = loader.plan(); loader.check_budget(plan)
@@ -228,7 +302,14 @@ def load_hf_checkpoint_musa(gpt: Any, *, hf_dir: Path, hf_coverage: Any) -> None
     params = model_params(gpt); missing = sorted(set(params) - hf_coverage.model_names())
     if missing: raise RuntimeError(f"HF checkpoint {hf_dir} missing {len(missing)} params: {missing}")
     validate_hf_shapes(params, hf_coverage, hf_dir=hf_dir)
-    with checkpoint_load_watchdog(): load_covered_params(gpt, hf_coverage, hf_dir=hf_dir)
+    t0 = time.perf_counter()
+    with musa_tensor_reader(hf_dir, hf_coverage.weight_map, hybrid=loader) as reader_cls, checkpoint_load_watchdog():
+        stats = load_covered_params(gpt, hf_coverage, hf_dir=hf_dir)
+        reader = reader_cls.last
+    st = loader.stats(); hits = reader.hits if reader is not None else {}
+    logger.info("MUSA HF load done in %.2fs: %s, gpu_tensors=%d gpu=%.3f GiB gpu_t=%.2fs engram_t=%.2fs hits=%s",
+                time.perf_counter() - t0, stats, st["gpu_tensors"], st["gpu_bytes"] / _GIB, st["gpu_elapsed_s"],
+                st["engram_elapsed_s"], hits)
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="EP8 hybrid weight residency loader for MUSA.")

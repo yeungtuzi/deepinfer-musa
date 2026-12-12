@@ -197,6 +197,13 @@ class EngramRuntime:
         def cuda_view_for_write(p: torch.Tensor) -> torch.Tensor:
             if not PLATFORM.is_gpu or p.device.type != "cpu":
                 return p
+            if PLATFORM.name == "musa":
+                # MUSA has no way to tag a host pointer as device memory
+                # (`_construct_storage_from_data_pointer` -> "MUSA error: invalid argument").
+                # The rows stay host-pinned; `engram_buffer._pin_and_append` accepts a plain
+                # CPU tensor (it only reads `detach()` / `is_pinned()`). See docs/musa/T13_FIRST_RUN.md.
+                assert p.is_contiguous()
+                return p
             assert p.is_contiguous()
             device = torch.device("cuda", torch.cuda.current_device())
             storage = torch._C._construct_storage_from_data_pointer(p.data_ptr(), device, p.nbytes)

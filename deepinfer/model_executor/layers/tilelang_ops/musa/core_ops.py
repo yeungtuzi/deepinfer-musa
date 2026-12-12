@@ -250,3 +250,223 @@ def convert_kv_index_tl(s: int, k: int, n: int, block_size: int) -> Any:
         topk_idxs.copy_(torch.where(valid, phys_idx, -1).to(torch.int32))
 
     return _convert
+
+
+# ---------------------------------------------------------------------------
+# norm (RMSNorm + optional residual add + optional fp8 quant, musa reference)
+# ---------------------------------------------------------------------------
+
+from ..common import FLOAT8E4M3_MAX, FP8_AMAX_MARGIN
+
+
+def _ue8m0_exp_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Mirror of cuda/quant.py ``ue8m0_exp_scale``: round a positive float up to a power of
+    two and return ``-ceil(log2(scale))``, the power-of-two exponent of the quant multiplier."""
+    return -(((scale.view(torch.int32) - 1) >> 23) + 1 - 127)
+
+
+def _unsupported(msg: str) -> Any:
+    # ops.py is still mid-import while it loads this module, so import the error lazily
+    from ..ops import KernelUnavailableError
+
+    raise KernelUnavailableError(f"norm_tl (musa): {msg}")
+
+
+def _sf_group_max(amax: torch.Tensor, sf: torch.Tensor, col_major: bool) -> None:
+    """Write the sf byte of every channel group into the mT byte view of an int32 sf storage.
+
+    cuda/norm.py:309-315 and :324 store group j as byte [j // 4, j % 4] of a (b, m, packs, 4)
+    view. Viewed as a flat byte array of E_elem elements with 4 bytes each:
+    - row-major: element (pack p, row i) is e = i * packs + p;
+    - col-major: element (pack p, row i) is e = p * rows + i (int32 mT == one M step per element).
+    So group j of row i sits at byte 4 * e(p = j // 4, i) + j % 4 for both layouts.
+    """
+    if amax.ndim == 4:  # padded [b, rows, groups, npc]
+        rows, d_scale = amax.shape[1], amax.shape[2] * amax.shape[3]
+    elif amax.ndim == 3:
+        rows, d_scale = amax.shape[1], amax.shape[2]
+    else:
+        rows, d_scale = amax.shape
+    amax = amax.reshape(sf.shape[0], rows, -1)[:, :, :d_scale].to(torch.uint8)
+    nb, packs = sf.shape[0], -(-d_scale // 4)
+    flat = sf.view(torch.uint8).reshape(nb, -1)
+    n_elem = flat.shape[1] // 4
+    if col_major and n_elem != packs * rows:
+        _unsupported(f"col-major packed sf exposes {n_elem} elements for {packs} packs x {rows}")
+    dev = sf.device
+    j = torch.arange(d_scale, device=dev)
+    i = torch.arange(rows, device=dev)[:, None]
+    e = (i * packs + (j // 4)[None, :]) if not col_major else ((j // 4)[None, :] * rows + i)
+    idx = (torch.arange(nb, device=dev)[:, None, None] * flat.shape[1]  # (nb, rows, d_scale) bytes
+           + 4 * e[None] + (j % 4)[None, None, :])
+    flat.reshape(-1)[idx.reshape(-1)] = amax.reshape(-1)
+
+
+def _sf_float_major(sf_float: torch.Tensor, sf: torch.Tensor, m: int,
+                    sf_values: torch.Tensor) -> None:
+    """Write float32 col-major sf: element (i, j) of the mT view is storage element i * m_pad + j.
+
+    For m_pad == m the row-major store puts the values in the exposed bytes (norm.py:60-62); with
+    padding only element 0 of a row is exposed, so the transposed result is written back via
+    row-major so the visible bytes still carry the real per-group values.
+    """
+    b, d_scale = sf_float.shape[0], sf_float.shape[2]
+    row_major = sf.detach().mT if sf.stride(-1) != 1 else sf
+    m_pad = row_major.numel() // (b * d_scale)
+    if m_pad == m:
+        row_major.copy_(sf_float.reshape(b, m, d_scale).transpose(1, 2))
+        return
+    keep = sf_values.detach().mT if sf_values.stride(-1) != 1 else sf_values
+    if keep.numel() != b * d_scale * m:
+        _unsupported("col-major float32 sf view does not cover every group")
+    keep.copy_(row_major.reshape(b, d_scale, m_pad)[:, :, :m])
+
+
+def _shared_sf_rows(block_m: int, num_blocks: int, align: int = 128) -> torch.Tensor:
+    """Token row -> shared_l1_acts_sf row (UTCCP 128x4 transpose inside each padded block)."""
+    per_block = (block_m + align - 1) // align * align
+    t = torch.arange(num_blocks * block_m)
+    i = t % block_m
+    return t // block_m * per_block + i // align * align + i % 32 * 4 + i % align // 32
+
+
+def norm_tl(
+    d: int,
+    dtype: Any,
+    return_dtype: Any,
+    reduce_dtype: Any,
+    has_residual: bool,
+    eps: float,
+    out_scale: float,
+    do_fp8_cast: bool,
+    num_per_channels: int,
+    use_tma_aligned_col_major_sf: bool,
+    round_sf: bool,
+    use_packed_ue8m0: bool,
+    return_origin_out: bool,
+    xdim: int,
+    shared_sf_block_m: int,
+    x_stride_s: int,
+    y_stride_s: int,
+    residual_stride_s: int,
+    residual_out_stride_s: int,
+    y_origin_stride_s: int,
+    sf_stride_s: int,
+) -> Any:
+    """RMSNorm forward with optional fused residual add and fp8 e4m3 per-``num_per_channels``
+    quant. Same call contract and output slots as ``tilelang_ops/cuda/norm.py``: the returned
+    callable takes ``(x, y, w, residual, residual_out, sf, shared_sf, y_origin)`` and writes
+    only the enabled outputs in place (``reduce_dtype`` is float32 in every caller)."""
+    del dtype, return_dtype, reduce_dtype, y_stride_s, residual_stride_s
+    del residual_out_stride_s, y_origin_stride_s
+    assert xdim in (2, 3)
+    assert not use_packed_ue8m0 or round_sf
+    assert shared_sf_block_m == 0 or (do_fp8_cast and round_sf and num_per_channels == 32)
+    if do_fp8_cast:
+        assert num_per_channels != 0, "norm_tl (musa): num_per_channels is 0 while casting fp8"
+        assert d % num_per_channels == 0
+        d_scale = d // num_per_channels
+
+    def _norm(
+        x: torch.Tensor,
+        y: torch.Tensor,
+        w: torch.Tensor,
+        residual: torch.Tensor,
+        residual_out: torch.Tensor,
+        sf: torch.Tensor,
+        shared_sf: torch.Tensor,
+        y_origin: torch.Tensor,
+    ) -> None:
+        if xdim == 3:
+            b, m = x.shape[0], x.shape[1]
+        else:
+            # 2D x reaches the kernel as the dispatcher's view(1, *shape), i.e. (1, m, d)
+            b, m = 1, x.shape[-2]
+        # x/y/... strided views: read into a dense [b, m, d] fp32 buffer (torch honours the
+        # stride tuple, so x_stride_s / residual_stride_s are not needed here)
+        xs = x if xdim == 3 else x.unsqueeze(0)
+        xs = xs.reshape(b, m, d)  # (b, m, d) view handles both layouts and non-contiguous strides
+        xf = xs.to(torch.float32)
+        if has_residual:
+            rs = (residual if xdim == 3 else residual.unsqueeze(0)).reshape(b, m, d)
+            # residual add in the input dtype, then convert, matching the CUDA order
+            summed = xs + rs
+            xf = summed.to(torch.float32)
+            residual_out.reshape(b, m, d).copy_(summed)
+        rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+        normed = (xf * rstd) * (w.to(torch.float32) * out_scale)
+        # CUDA stores the normed row through the input dtype before casting to fp32
+        y_val = normed  # CUDA keeps fp32 here (cuda/norm.py:261-263); only the fp8 path narrows
+        if not do_fp8_cast:
+            y.reshape(b, m, d).copy_(y_val.to(y.dtype))
+        if return_origin_out:
+            y_origin.reshape(b, m, d).copy_(y_val.to(y_origin.dtype))
+
+        if do_fp8_cast:
+            groups = y_val.reshape(b, m, d_scale, num_per_channels)
+            amax = groups.abs().amax(dim=-1).clamp_min(FP8_AMAX_MARGIN)
+            if round_sf:
+                exp_scale = _ue8m0_exp_scale(amax / FLOAT8E4M3_MAX)
+                scale = ((exp_scale + 127) << 23).view(torch.float32)
+                sf_uint8 = (-exp_scale + 127).to(torch.uint8)
+                if not use_packed_ue8m0:
+                    sf_float = ((-exp_scale + 127) << 23).view(torch.float32)
+            else:
+                scale = FLOAT8E4M3_MAX / amax
+                sf_float = amax / FLOAT8E4M3_MAX
+            q = (groups * scale.unsqueeze(-1)).clamp(-FLOAT8E4M3_MAX, FLOAT8E4M3_MAX)
+            y.reshape(b, m, d).copy_(q.reshape(b, m, d).to(torch.float8_e4m3fn))
+            # sf writes follow the per-layout dispatch of the CUDA epilogue
+            if use_tma_aligned_col_major_sf and not use_packed_ue8m0:
+                # float32 int32-storage col-major (b, d_scale, m_pad): byte 3 of element (i, j) is
+                # group j with M offset i * m_pad (cuda/norm.py:313); verified in-container with
+                # the dispatcher's own _alloc_fp8_sf layout
+                _sf_float_major(sf_float, sf, m, sf)
+            elif use_packed_ue8m0:
+                _sf_group_max(sf_uint8, sf, use_tma_aligned_col_major_sf)
+            elif not use_tma_aligned_col_major_sf:
+                sf.view(b, m, d_scale).copy_(sf_float)
+
+            if shared_sf_block_m > 0:
+                num_blocks = (m + shared_sf_block_m - 1) // shared_sf_block_m
+                rows = _shared_sf_rows(shared_sf_block_m, num_blocks).to(xs.device)
+                rows = rows[rows < m]
+                sf_bytes = sf_uint8.reshape(m, d_scale)
+                nb, d_128 = shared_sf.shape[0], d // 128
+                src = sf_bytes[rows].reshape(-1, d_128, 4)
+                dst = shared_sf.view(nb, d_128, 4)
+                dst.index_copy_(0, rows, src)
+
+    return _norm
+
+
+norm_tl.pass_configs = {}  # type: ignore[attr-defined]
+
+def expand_swa_index_tl(width: int) -> Any:
+    """MUSA reference for `expand_swa_index_tl` (cuda/swa_index.py:7).
+
+    Two KV segments per token are expanded into a dense prefill SWA index row:
+    `col < len1` -> `offset1 + col`, `col < len1+len2` -> `offset2 - len1 + col`, else -1.
+    Same math as the dispatcher's own torch path (`tilelang_ops/swa_index.py:15-25`), applied
+    per row and clipped to `width`.
+    """
+    assert width > 0
+
+    def _expand_swa_index(pivots: torch.Tensor, output: torch.Tensor) -> None:
+        assert pivots.is_contiguous() and output.is_contiguous()
+        assert pivots.dtype == torch.int32 and output.dtype == torch.int32
+        assert pivots.dim() == 2 and pivots.shape[1] == 4, tuple(pivots.shape)
+        assert output.shape == (pivots.shape[0], width), (tuple(output.shape), width)
+        arange = torch.arange(width, dtype=torch.int32, device=pivots.device).unsqueeze(0)
+        len1 = pivots[:, 1].unsqueeze(1)
+        out = torch.full((pivots.shape[0], width), -1, dtype=torch.int32, device=pivots.device)
+        out = torch.where(arange < len1, pivots[:, 0].unsqueeze(1) + arange, out)
+        out = torch.where((arange >= len1) & (arange < len1 + pivots[:, 3].unsqueeze(1)),
+                          (pivots[:, 2] - pivots[:, 1]).unsqueeze(1) + arange, out)
+        output.copy_(out)
+
+    return _expand_swa_index
+
+
+expand_swa_index_tl.pass_configs = {}  # type: ignore[attr-defined]
+

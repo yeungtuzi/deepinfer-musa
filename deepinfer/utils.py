@@ -141,14 +141,21 @@ def allow_cuda_sync() -> AbstractContextManager[None]:
 
 
 def bind_cpu(local_rank: int) -> None:
+    # The per-card window is derived from the host physical count, which can be wider than the
+    # CPU set this process may use (container cpuset: ids 0..254 here, 16-per-card windows reach
+    # id 127 for rank 7 under a 238-CPU view) -> clamp to the actually allowed CPUs.
     phy_cpus = psutil.cpu_count(logical=False)
     ngpus = get_actual_num_gpus()
     num_cpus_per_gpu = phy_cpus // ngpus
-    bind_cpus = list(range(local_rank * num_cpus_per_gpu, (local_rank + 1) * num_cpus_per_gpu))
+    allowed = sorted(os.sched_getaffinity(0))
+    bind_cpus = [c for c in range(local_rank * num_cpus_per_gpu, (local_rank + 1) * num_cpus_per_gpu) if c in set(allowed)]
     logger.info(f"bind_cpu gpu_id: {local_rank}, cpus: {bind_cpus}.")
     import deep_cluster.topology
 
-    deep_cluster.topology.set_cpu_affinity(bind_cpus)
+    if bind_cpus:
+        deep_cluster.topology.set_cpu_affinity(bind_cpus)
+    else:
+        logger.warning(f"bind_cpu gpu_id: {local_rank}: window outside the allowed CPU set {allowed[:3]}..{allowed[-1:]} ; keep default affinity")
 
 
 def get_idle_cpus(local_rank: int) -> list[int]:

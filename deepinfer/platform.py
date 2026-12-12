@@ -36,6 +36,15 @@ class Platform:
     def is_npu(self) -> bool:
         return self.enum is PlatformEnum.NPU
 
+    # Whether `deep_gemm.mega_mhc` (post + pre + RMSNorm + FP8 cast in one kernel) exists for this
+    # backend. False makes hyper-connections use the unfused `hc_post` / `_hc_pre` path, which is
+    # numerically the same composition the fused kernel performs.
+    fused_mega_mhc: bool = True
+
+    # Whether `deep_gemm.{fp8_fp4,bf16}_mega_moe` (EP dispatch + grouped MoE + combine in one
+    # kernel) exists for this backend. False makes the MoE use the unfused grouped-GEMM path.
+    fused_mega_moe: bool = True
+
     def pin_host_memory(self, tensor: torch.Tensor) -> None:
         """Pin host memory so async H2D/D2H copies can use the DMA fast path.
 

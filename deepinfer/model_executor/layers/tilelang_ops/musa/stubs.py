@@ -27,7 +27,6 @@ _STUB_NAMES = (
     "replace_input_embeds_tl",
     "rgb_pad_to_patches_tl",
     "batch_downsample_tl",
-    "norm_tl",
     "detect_outlier_and_abort_tl",
     "prepare_cp_mirror_tl",
     "yoco_cp_boundary_fused_tl",
@@ -46,7 +45,6 @@ _STUB_NAMES = (
     "store_mtp_info_tl",
     "apply_token_bitmask_by_step_inplace_tl",
     "sum_smaller_probs_tl",
-    "expand_swa_index_tl",
 )
 
 for _n in _STUB_NAMES:

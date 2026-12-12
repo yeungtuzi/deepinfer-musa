@@ -182,7 +182,8 @@ class DeepseekMoE(nn.Module):
         assert self.mma_type in ("fp8xfp4", "fp8xfp8", "bf16xbf16")
 
         self.use_mega_moe = (
-            (PLATFORM.is_gpu or self.mma_type == "fp8xfp4")
+            getattr(PLATFORM, "fused_mega_moe", True)
+            and (PLATFORM.is_gpu or self.mma_type == "fp8xfp4")
             and self.mma_type in ("fp8xfp4", "fp8xfp8", "bf16xbf16")
             and PG.is_within_nvl_domain(PG.expert_parallel_group())
         )

@@ -48,7 +48,19 @@ def physical_device_count(*, _root: Path = Path("/")) -> int:
         return ascend.physical_device_count(_root=_root)
     if kind == "nvidia":
         return nvidia.physical_device_count(_root=_root)
+    if kind == "musa":
+        return musa_visible_count()
     return 0
+
+
+def musa_visible_count() -> int:
+    """Visible MTT cards renumbered from 0; torch.musa.device_count() already honours MUSA_VISIBLE_DEVICES."""
+    try:
+        import torch
+
+        return int(torch.musa.device_count()) if torch.musa.is_available() else 0
+    except Exception:
+        return 0
 
 
 @functools.cache
