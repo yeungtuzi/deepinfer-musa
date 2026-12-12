@@ -52,8 +52,11 @@ def _run_child(rank, world, port):
         lo, hi = rank * PER, (rank + 1) * PER
         buf = HostEngramBuffer(group=dist.group.WORLD)
         buf.padded_rows_per_layer = [PADDED] * LAYERS
-        buf.write([w[lid, lo:hi].contiguous() for lid in range(LAYERS)],
-                  sfs=[sf[lid, lo:hi].contiguous() for lid in range(LAYERS)])
+        # T13f: `gather_sf` now hands `write` this rank's own sf rows (host), not an all-gathered
+        # table; `write`/`fetch` must take both shapes. Alternate the two per test run.
+        sfs = ([sf[lid, lo:hi].contiguous() for lid in range(LAYERS)] if os.environ.get("T13C_SF", "local") == "local"
+               else [sf[lid].contiguous() for lid in range(LAYERS)])
+        buf.write([w[lid, lo:hi].contiguous() for lid in range(LAYERS)], sfs=sfs)
 
         # Local-only, remote-only and mixed hashes; identical on every rank (collective fetch).
         local_rows = [rank * PER + 1, rank * PER + PER - 1]
@@ -92,12 +95,97 @@ def _run_child(rank, world, port):
         dist.destroy_process_group()
 
 
+def _run_sf_device_child(rank, world, port):
+    """T13f: a device-resident sf handed to `write` must land on host and still fetch correctly.
+
+    Reproduces the production split exactly: weights and index on host, sf coming back from an
+    `all_gather_into_tensor` on the MCCL `engram_group`, i.e. on `musa:rank`. Before the fix the
+    hook mixed a pinned `index_select(out=)` with a device sf and MUSA raised
+    `Index should be on GPU device` (docs/musa/T13_FIRST_RUN.md, T13f).
+    """
+    cards = [c for c in (os.environ.get("MUSA_VISIBLE_DEVICES") or "").replace(" ", ",").split(",") if c]
+    if len(cards) >= world:
+        os.environ["MUSA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"] = cards[rank]
+    import torch.distributed as dist
+    from deepinfer.musa_ops.shims.engram_buffer import HostEngramBuffer
+
+    init = {"init_method": f"tcp://127.0.0.1:{port}", "rank": rank, "world_size": world,
+            "timeout": __import__("datetime").timedelta(seconds=120)}
+    dist.init_process_group("gloo", **init)
+    try:
+        w, sf = _make_tables()
+        lo, hi = rank * PER, (rank + 1) * PER
+        # Stand-in for `gather_sf`'s all-gather: the full table, materialised on this rank's device.
+        sf_dev = sf.to("musa", non_blocking=False)
+        assert sf_dev.device.type == "musa"
+        buf = HostEngramBuffer(group=dist.group.WORLD)
+        buf.padded_rows_per_layer = [PADDED] * LAYERS
+        buf.write([w[lid, lo:hi].contiguous() for lid in range(LAYERS)], sfs=[sf_dev[lid] for lid in range(LAYERS)])
+        # `write` must have landed every stored sf row on the host.
+        assert all(t.device.type == "cpu" for t in buf._sfs_u8), [str(t.device) for t in buf._sfs_u8]
+
+        local_rows = [rank * PER + 1, rank * PER + PER - 1]
+        remote_rows = [(1 - rank) * PER + 0, (1 - rank) * PER + PER // 3]
+        cases = {"local": [local_rows] * LAYERS, "remote": [remote_rows] * LAYERS,
+                 "mixed": [[local_rows[0], remote_rows[0], remote_rows[1], PADDED - 1]] * LAYERS}
+        for name, hashes in cases.items():
+            hooks = buf.fetch(torch.tensor(hashes, dtype=torch.int32))
+            ref = _cpu_reference(w, sf, hashes)
+            for lid, h in enumerate(hooks):
+                emb, sfc = h()
+                rw, rsf = ref[lid]
+                assert torch.equal(emb.cpu().view(torch.uint8), rw.view(torch.uint8)), f"{name} L{lid}: weight rows differ"
+                assert torch.equal(sfc.cpu().view(torch.uint8), rsf.view(torch.uint8)), f"{name} L{lid}: sf rows differ"
+        print(f"CHILD_OK_SF_DEVICE rank={rank}")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_alloc_pinned_never_returns_a_device_tensor():
+    """T13f: `pin_memory=True` can hand back `musa:N` on this build; staging must stay on host.
+
+    The gate runs hit exactly that: an 11.45 GiB "pinned" table came back as `musa:0`, which is
+    what made `fetch()` fail with `Index should be on GPU device`.
+    """
+    from deepinfer.musa_ops.shims.engram_buffer import _alloc_pinned
+
+    for shape, dtype in (((64, 256), torch.float8_e4m3fn), ((64, 8), torch.int32), ((4, 3), torch.uint8)):
+        t, _ptr = _alloc_pinned(shape, dtype)
+        assert t.device.type == "cpu", f"{shape}: staging landed on {t.device}"
+        assert tuple(t.shape) == shape and t.dtype == dtype
+
+
+def test_pack_sf_host_matches_upstream_formula_and_stays_on_host():
+    """T13f: the host packer must equal upstream `_pack_ue8m0_to_int` and never return a device tensor."""
+    from deepinfer.musa_ops.shims.engram_buffer import pack_sf_host
+
+    g = torch.Generator().manual_seed(7)
+    sf = torch.ldexp(torch.ones(16, 8, dtype=torch.float32), torch.randint(-6, 7, (16, 8), generator=g))
+    want = torch.floor_divide(sf.contiguous().view(torch.int32), 1 << 23).to(torch.uint8).view(torch.int32)
+    got = pack_sf_host(sf)
+    assert got.device.type == "cpu" and got.dtype == torch.int32
+    assert torch.equal(got, want)
+
+
 def test_cross_rank_fetch_local_remote_mixed():
-    import subprocess
     import torch.multiprocessing as mp
     port = 29650 + (os.getpid() % 40)
     ctx = mp.get_context("spawn")
     procs = [ctx.Process(target=_run_child, args=(r, ENP, port)) for r in range(ENP)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(300)
+    codes = [p.exitcode for p in procs]
+    assert codes == [0] * ENP, f"child exit codes {codes}"
+
+
+def test_cross_rank_fetch_device_sf_shard():
+    """T13f: device-side sf shard is coerced to host and fetches stay bit-exact."""
+    import torch.multiprocessing as mp
+    port = 29690 + (os.getpid() % 40)
+    ctx = mp.get_context("spawn")
+    procs = [ctx.Process(target=_run_sf_device_child, args=(r, ENP, port)) for r in range(ENP)]
     for p in procs:
         p.start()
     for p in procs:

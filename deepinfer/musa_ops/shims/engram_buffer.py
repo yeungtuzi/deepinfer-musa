@@ -29,14 +29,29 @@ def unpack_ue8m0_sf(sf: torch.Tensor) -> torch.Tensor:
     return torch.ldexp(torch.ones_like(u8, dtype=torch.float32), u8.to(torch.int32) - 127)
 
 def _alloc_pinned(shape: Sequence[int], dtype: torch.dtype) -> tuple[torch.Tensor, int | None]:
+    """Allocate host-pinned storage, and *prove* it is host storage.
+
+    `torch.empty(..., pin_memory=True)` is not reliable on this MUSA build: once the device
+    context is active it can hand back a `musa:N` tensor (T13f gate runs: `raw=musa:0` for a
+    11.45 GiB request, and `OutOfMemoryError` once the card filled up). A device-resident "pinned"
+    table is exactly what later makes `fetch()` fail with `Index should be on GPU device`, so the
+    placement is asserted here rather than trusted.
+    """
     nbytes = dtype.itemsize
     for d in shape:
         nbytes *= int(d)
     try:
-        return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True).view(dtype).view(*shape), None
+        raw = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+        if raw.device.type == "cpu":
+            return raw.view(dtype).view(*shape), None
+        # Pinned allocation landed on the device: drop it and take the host path below.
+        del raw
     except Exception:
-        t = torch.empty(tuple(shape), dtype=dtype, device="cpu")
-        return t, (t.data_ptr() if get_platform().pin_host_memory(t) else None)
+        pass
+    t = torch.empty(tuple(shape), dtype=dtype, device="cpu")
+    pinned = bool(get_platform().pin_host_memory(t))
+    assert t.device.type == "cpu", f"host staging landed on {t.device}"
+    return t, (t.data_ptr() if pinned else None)
 
 _CPU_GROUP: dict[str, Any] = {}
 
@@ -62,6 +77,55 @@ def cpu_group(group: Any) -> Any:
     twin = dist.new_group(ranks=list(ranks), backend="gloo")
     _CPU_GROUP[key] = twin
     return twin
+
+
+def pack_sf_host(sf: torch.Tensor) -> torch.Tensor:
+    """Pack an Engram scale table into pinned host `int32` on the *host* side (T13f).
+
+    Upstream `NgramEmbedding.gather_sf` (`engram.py:96-99`) packs with
+    `_pack_ue8m0_to_int` and then `all_gather_into_tensor`s over `engram_group`, which is an
+    MCCL group: the all-gather needs device tensors, so the upshot is a `sf` table living on
+    `musa:0` while the weight rows stay in host memory. `fetch()` then mixes a host
+    `index_select(out=pinned)` with a device `sf`, which MUSA rejects with
+    `Index should be on GPU device` (docs/musa/T13_FIRST_RUN.md, T13f).
+    This is `_pack_ue8m0_to_int`'s arithmetic (`engram.py:27-32`) with the same lossless
+    fp32->ue8m0 restriction, run on the pinned host buffer instead.
+    """
+    # `.to("cpu")` first, then pack: packing a device tensor would leave the result on the device
+    # (T13f: that is exactly the placement the fetch path cannot consume).
+    x = sf.detach().to(device="cpu", dtype=torch.float32)
+    assert x.dtype == torch.float32 and x.size(-1) % 4 == 0, f"unexpected engram sf {x.dtype} {tuple(x.shape)}"
+    xi = torch.floor_divide(x.contiguous().view(torch.int32), 1 << 23).to(torch.uint8)
+    assert bool((x.contiguous().view(torch.int32) >= 0).all()) and bool((x.contiguous().view(torch.int32) & 0x7FFFFF == 0).all()), "engram sf is not a power of two"
+    return xi.view(torch.int32)
+
+
+def _gather_sf_host(self: Any) -> torch.Tensor:
+    """Host-resident replacement for `NgramEmbedding.gather_sf` (monkey-patched, upstream untouched).
+
+    Returns this rank's packed sf shard in host memory instead of an all-gathered device table.
+    `HostEngramBuffer.write` stores it with the same per-rank row layout as the weights, and
+    `fetch` pulls remote sf rows through the same cross-rank exchange as the weight rows.
+    """
+    assert self.sf is not None, "gather_sf called after release_storage()"
+    return pack_sf_host(self.sf)
+
+
+def patch_engram_sf_host() -> None:
+    """Install `_gather_sf_host` over `NgramEmbedding.gather_sf`; idempotent. Returns None.
+
+    The upstream method is kept on the class as `_upstream_gather_sf` so the original contract
+    (and its device placement) is still reachable for comparison and for rollback.
+    """
+    from deepinfer.model_executor.models.v4_modules import engram as _engram
+
+    cls = _engram.NgramEmbedding
+    if getattr(cls, "_t13f_sf_host", False):
+        return
+    cls._upstream_gather_sf = cls.gather_sf
+    cls.gather_sf = _gather_sf_host
+    cls._t13f_sf_host = True
+    logger.info("T13f: NgramEmbedding.gather_sf -> host-resident per-rank sf shard")
 
 
 class HostEngramBuffer:
@@ -117,6 +181,7 @@ class HostEngramBuffer:
             pin.view(torch.uint8).view(-1).copy_(cpu.contiguous().view(torch.uint8).view(-1))
             if ptr is not None:
                 self._plat_pinned_ptrs.append(ptr)
+        assert pin.device.type == "cpu", f"engram staging row buffer landed on {pin.device}"
         dst_list.append(pin); u8_list.append(pin.view(torch.uint8).view(pin.shape[0], -1))
         return pin
 
@@ -134,11 +199,17 @@ class HostEngramBuffer:
             assert len(sfs) == len(weights)
             self._sfs, self._sfs_u8, self.sf_shapes = [], [], []
             for lid, sf in enumerate(sfs):
-                # Upstream builds the sf table by `all_gather_into_tensor` over `engram_group`
-                # (engram.py:96-99), i.e. rows concatenated by rank -- the exact global row order
-                # the weights use. Project this rank's slice out of it so that `local index` means
-                # the same thing for weights and scales.
+                # Two shapes arrive here:
+                #  - upstream `gather_sf` (engram.py:96-99) all-gathers over `engram_group`, giving a
+                #    device table of `enp * n_local` rows whose concatenation order is the same global
+                #    row order the weights use -> project this rank's slice back out;
+                #  - the T13f host shim returns only this rank's `n_local` rows, already on the host
+                #    (or on a device, in which case it is copied down here): no slicing needed.
                 sf = self._shard_sf(sf, lid)
+                # Every branch below must end on the host: `fetch` does a pinned `index_select(out=)`
+                # and MUSA refuses to mix that with a device index or a device source.
+                if sf.device.type != "cpu":
+                    sf = sf.to("cpu", non_blocking=False)
                 if sf.dtype != torch.int32 and sf.shape[-1] * sf.element_size() % 4 == 0:
                     sf = pack_ue8m0_sf(sf)
                 psf = self._pin_and_append(sf, self._sfs, self._sfs_u8)
@@ -305,6 +376,14 @@ class HostEngramBuffer:
             local, valid, owner = self._map_global_rows(flat, lid)
             wu8, sfu8 = self._weights_u8[lid], (self._sfs_u8[lid] if self._sfs_u8 is not None else None)
             sfc = self.sf_shapes[lid][-1] if self._sfs_u8 is not None else 0
+            # T13f: the hook copies into pinned host staging and then does one H2D; a device-side
+            # source or index cannot be mixed with that (`Index should be on GPU device`). Say so
+            # here instead of letting MUSA report it mid-collective.
+            for _name, _t in (("weight rows", wu8), ("sf rows", sfu8), ("index", local)):
+                if _t is not None and _t.device.type != "cpu":
+                    raise RuntimeError(
+                        f"engram layer {lid}: {_name} is on {_t.device}, but the host staging path "
+                        "requires host-resident rows and a CPU index (see engram_buffer.patch_engram_sf_host)")
             # Remote rows are fetched as raw bytes for each table, in flag order.
             w_rm = self._exchange_table(wu8, local, valid, owner, lid)
             sf_rm = self._exchange_table(sfu8, local, valid, owner, lid) if sfu8 is not None else None

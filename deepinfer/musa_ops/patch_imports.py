@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import builtins
 import importlib
+import importlib.machinery
 import importlib.util
 import logging
 import sys
@@ -41,6 +42,55 @@ def _import(name, globals=None, locals=None, fromlist=(), level=0):  # noqa: A00
     if key not in _SHIMS:
         return _SAVED.get(key, _IMPORT(name, globals, locals, fromlist, level))
     return sys.modules[key]
+
+
+_ENGRAM_HOOKED = False
+
+
+def _defer_engram_sf_patch() -> None:
+    """Install the T13f sf host patch the first time the real `engram` module finishes importing.
+
+    `EngramRuntime.initialize` calls `NgramEmbedding.gather_sf()` *before* `buffer.write()`
+    (engram.py:212-217), so the patch has to exist by then; and importing the model package from
+    here is not acceptable (see the call site). A `meta_path` finder that reports nothing replaces
+    the `engram` module's loader, so the patch runs right after that module executes.
+    """
+    global _ENGRAM_HOOKED
+    target = "deepinfer.model_executor.models.v4_modules.engram"
+    if _ENGRAM_HOOKED:
+        return
+
+    class _EngramSfPatchFinder:
+        """One-shot import hook: patch `NgramEmbedding` as soon as `engram` is importable."""
+
+        def find_spec(self, fullname, path, target=None):
+            if fullname != _ENGRAM_MODULE:
+                return None
+            spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+            if spec is None or spec.loader is None:
+                return None
+            inner = spec.loader
+
+            class _Loader:
+                def create_module(self, spec_):
+                    return inner.create_module(spec_)
+
+                def exec_module(self, module):
+                    inner.exec_module(module)
+                    importlib.import_module("deepinfer.musa_ops.shims.engram_buffer").patch_engram_sf_host()
+                    _drop()
+
+            spec.loader = _Loader()
+            return spec
+
+    def _drop() -> None:
+        global _ENGRAM_HOOKED
+        sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _EngramSfPatchFinder)]
+        _ENGRAM_HOOKED = True
+
+    _ENGRAM_MODULE = target
+    sys.meta_path.insert(0, _EngramSfPatchFinder())
+    _ENGRAM_HOOKED = True
 
 
 def _arm() -> None:
@@ -130,6 +180,16 @@ def install_shims(*, force: bool = False) -> dict[str, str]:
         HostEngramBuffer = importlib.import_module("deepinfer.musa_ops.shims.engram_buffer").HostEngramBuffer
 
         patch_attr("deep_ep.EngramBuffer", HostEngramBuffer)
+        # T13f: keep the sf table host-resident on the same per-rank shard layout as the weights.
+        # Upstream `gather_sf` (engram.py:96-101) all-gathers over the MCCL `engram_group`, which
+        # leaves the sf table on the device while the weights are in host memory; `fetch` then
+        # fails with "Index should be on GPU device" (docs/musa/T13_FIRST_RUN.md, T13f).
+        #
+        # Installed *when engram.py is imported*, never by importing it here: `EngramRuntime.initialize`
+        # calls `gather_sf()` before `write()`, and importing the model package during shim install
+        # also leaves `torch.save` unusable in this process ("Can't pickle <class 'torch.FloatStorage'>",
+        # pre-existing on HEAD and unrelated to Engram). The hook fires ahead of the first `gather_sf`.
+        _defer_engram_sf_patch()
     except ImportError:
         logger.info("patch_imports: T9b engram_buffer absent, keeping the placeholder EngramBuffer")
     try:  # T11a force-overrides tile_kernels.{quant,moe,transform,config} even when real pkg exists

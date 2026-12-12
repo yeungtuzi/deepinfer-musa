@@ -440,3 +440,116 @@ padded_bytes = torch.zeros(int(room_t.item()), dtype=torch.uint8)
 3. 门禁脚本建议加一条 preflight：`SIGABRT` 后 `core_*.mudmp` 与 `spawn_main` 孤儿会立刻占卡，
    下一次启动前先跑 `t13d_memcheck.py` 并要求 8 卡 `<1 GiB`，否则直接失败退出
    （本轮 run 3 就是因为卡 1–7 仍占 72.60 GiB 而以 `need 8 visible cards, got 1 (0)` 退出）。
+
+## 13. T13f：Engram sf 设备错配（`Index should be on GPU device`）（2026-12-12）
+
+### 13.1 诊断：症状链有三层，前两层掩盖了第三层
+
+§12.4 的现场结论（`_s=cpu _wu8=cpu st=cpu _sfu8=musa:0`）只描述了**第一层**。本轮按"一次只改一个可失败因素"
+逐层推进，每层都用显式断言把下一层照出来，最终定位到根因在第 **3** 层：
+
+| 层 | 现象 | 归因 |
+|---|---|---|
+| 1 | `sf rows is on musa:0` | 上游 `gather_sf()`（`engram.py:96-101`）用 `all_gather_into_tensor` 过 MCCL 组，sf 必然回到设备 |
+| 2 | 修掉 1 后：`weight rows is on musa:0` | `_pin_and_append` 的"pin"表落到了设备上 |
+| 3 | **根因** | `torch.empty(..., pin_memory=True)` 在本 MUSA 构建上**返回 `musa:N` 张量** |
+
+层 3 的直接证据（`t13f5` 运行期插桩，已回滚）：
+
+```
+T13F_DIAG alloc-pinned: nbytes=12288204800 raw=musa:0 out=musa:0
+T13F_DIAG alloc-fallback: nbytes=12288540672 exc=OutOfMemoryError: MUSA out of memory ...
+    GPU 0 has a total capacity of 79.91 GiB of which 2.73 GiB is free
+```
+
+即 11.45 GiB 的 Engram 表请求，`pin_memory=True` 把它分配到了卡上；卡满之后同一 API 抛 `OutOfMemoryError`，
+落进 `except` 分支才回到 CPU。**同一进程里同形状的裸测却返回 `cpu`**（§13.4 测试），所以这是上下文相关的
+分配器行为，不能靠"启动时测一次"判定。
+
+层的顺序解释了为什么此前两次补救都没打中：把 sf 搬 CPU（层 1）之后，权重表仍然是设备张量（层 2），
+而层 2 的权重表同样来自 `pin_memory=True`（层 3）。
+
+### 13.2 方案：C（sf 与权重同路，per-rank 主机驻留）
+
+未改上游 `engram.py`；全部改动在替身层。
+
+1. **shim 的 sf 打包器**（`shims/engram_buffer.py:pack_sf_host`）：复刻 `_pack_ue8m0_to_int`
+   （`engram.py:27-32`）的算术，但**先 `.to("cpu")` 再打包**，保证结果在主机上。
+2. **`gather_sf` monkey-patch**（`:patch_engram_sf_host`）：把 `NgramEmbedding.gather_sf` 换成
+   "返回本 rank 的 local sf（主机）"，不做跨 rank all-gather；上游原方法保留为 `_upstream_gather_sf`。
+3. **安装时机**：`EngramRuntime.initialize` 先调 `gather_sf()`（`engram.py:216`）再调 `write()`（`:217`），
+   所以 patch 必须早于前者。用 `sys.meta_path` 一次性 hook 在 `v4_modules.engram` 模块执行完时安装
+   （`patch_imports._defer_engram_sf_patch`），**不在 shim 安装期 import 模型包**（原因见 §13.5）。
+4. **`write()`**：`_shard_sf` 同时接受"全局 all-gather 表"与"本 rank local 表"两种形状；
+   之后**强制**落到 CPU（`sf.to("cpu")` 非阻塞关闭），再交给 `_pin_and_append`。
+5. **`_alloc_pinned`**：pin 分配若返回设备张量则丢弃并改走 `torch.empty(device="cpu")` + `musaHostRegister`，
+   末尾 `assert t.device.type == "cpu"`。`_pin_and_append` 同样断言。
+6. **`fetch()` 前置守卫**：权重行 / sf 行 / 索引任一不在 CPU 即抛
+   `RuntimeError: engram layer N: <which> is on <dev>, but the host staging path requires ...`，
+   不让 MUSA 在集合通信中途报不透明错误。
+
+**跨 rank 语义**：sf 与权重使用同一 `(owner_rank, local_index)` 分片布局（`engram_parameters.py:27-31`），
+远程命中走**已有的** `_exchange_table` gloo 通路，sf 行与权重行各走一次同一路径，因此 `fetch` 的返回值
+布局不变。越界仍在 `_map_global_rows` 抛 `IndexError`，未静默截断。
+
+### 13.3 测试
+
+`tests/musa/test_engram_cross_rank.py`（2-rank 真实进程组，逐字节对 CPU 参考）：
+
+| 用例 | 覆盖 |
+|---|---|
+| `test_cross_rank_fetch_local_remote_mixed` | local / remote / mixed 三类 hash，权重行 + sf 行逐字节等于全局表 `index_select` |
+| `test_cross_rank_fetch_device_sf_shard` | **本 bug 的回归**：sf 以 `musa:rank` 传入 `write`，断言落 CPU 且三组 hash 逐字节一致 |
+| `test_alloc_pinned_never_returns_a_device_tensor` | 层 3 回归：三种形状/dtype 的 staging 都必须在 CPU |
+| `test_pack_sf_host_matches_upstream_formula_and_stays_on_host` | 打包结果等于上游公式，且恒在 CPU |
+
+`test_engram_cross_rank.py` 的 `local` / 全表两种 sf 形状由 `T13C_SF=local|full` 切换，两种都跑过。
+
+结果：`MUSA_VISIBLE_DEVICES=0,1 pytest tests/musa -q` ⇒ **78 passed**；`bash scripts/gates/p0.sh` ⇒ **P0 GATE: PASS**。
+
+注意：门禁轮次结束后若未清孤儿/`core_*.mudmp`，整套件会偶发 1–3 个 `test_ep_dispatch_contract` 失败
+（2-rank MCCL 用例，卡被残留进程占住）；清理后复跑 78 passed，且该文件单独连跑两次均 7 passed。
+⇒ 该文件失败用它单独复跑来区分"残留态"与"真回归"。
+
+### 13.4 门禁结果：T13f 缺陷已消除，门禁仍未通过（卡在下游）
+
+修后两次 8 卡门禁（`t13f6` / `t13f7`，清理版代码）结果一致：
+
+| 项 | 结果 |
+|---|---|
+| `Index should be on GPU device` | **0 次**（修前每轮 rank 0 必现） |
+| Engram `fetch` | 通过，hooks 正常返回给 `fused_kv_projection` |
+| 死亡点 | rank 0 `deep_gemm_shim.py:34 _unpack_sf` → `MUSA error: the launch timed out and was terminated` |
+| 其余 7 rank | `mlp.py:614 NonzeroOut MUDNN failed`（rank 0 之后的设备失效后果） |
+| 存活时长 | 521.8 s（自 18:20:56 gloo 建链起约 7 分钟无进展后超时） |
+
+`t13f6` 与 `t13f7` 的 rank 0 栈**完全一致**（同样落在 `_unpack_sf` 的 `torch.ldexp`），说明这是独立于 T13f 的
+下游缺陷，不是本轮改动的回归。
+
+**阶段 2 未执行**：门禁未通过 ⇒ 无 `first_token_latency` / decode `ms/token` 数据。
+
+### 13.5 附带发现：`torch.save` 在同一进程内不可用（上游既有缺陷，未修）
+
+过程中发现一个与 Engram 无关的既有缺陷，记录以免后续代理重复踩：
+
+```
+>>> import deepinfer; get_platform()          # 触发 PlatformMusa -> torch_cuda_bridge.install()
+>>> torch.save(torch.zeros(2), io.BytesIO())
+_pickle.PicklingError: Can't pickle <class 'torch.FloatStorage'>: it's not the same object as torch.FloatStorage
+```
+
+- **在 HEAD `03430cc` 上可复现**（`git stash` 后裸跑），与本轮改动无关。
+- 影响 `tests/musa/test_ep_dispatch_contract.py::test_ep2_combine_returns_one_row_per_token`：其 rank worker
+  用 `torch.save` 回传结果。该用例在**父进程先 import 过平台则失败、否则通过**，因此本轮把 T13f 的 patch 安装
+  从"shim 安装期 import 模型包"改成延迟 hook 后，该用例恢复通过。
+- 未修：属于 `torch_cuda_bridge` 的职责，不在 T13f 范围。
+
+### 13.6 结论与下一步
+
+1. T13f 的题面缺陷（sf 设备错配）**已消除**，且根因比题面更深：`pin_memory=True` 在本构建上会落到设备。
+   修复覆盖 sf 与权重两条表，并有 4 条回归用例锁定。
+2. 门禁是否通过仍取决于下一个断点：`deep_gemm_shim._unpack_sf` 的 `torch.ldexp` 超时。
+   该路径处理专家 fp8/fp4 反量化，与本轮改动无重叠；建议下一轮单独定案（先确认是 kernel 挂死还是
+   张量过大导致的必然超时，可用 `MUSA_LAUNCH_BLOCKING=1` + 单层复现）。
+3. 清理：本轮结束按 §2.9 逐个核对 PID 后清掉 8 个孤儿（`spawn_main`×7 + `resource_tracker`×1，均 `PPID=1`）
+   与 8 个 `core_*.mudmp`；每轮门禁前复核 8 卡占用均为 0.59 GiB。
