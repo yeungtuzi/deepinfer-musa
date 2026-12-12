@@ -270,8 +270,43 @@ def apply_rotary(query: torch.Tensor, cos_sin_cache: torch.Tensor, key: Optional
         c0, c1 = a * cos - b * sin, a * sin + b * cos
         t.copy_((torch.stack((c0, c1), dim=-1).flatten(-2) if interleaved else torch.cat((c0, c1), dim=-1)).to(t.dtype))
 
+
+def batched_transpose_weight_sf(sf, block_size, transpose_sf1s, outs):
+    """MUSA reference for `tile_kernels.quant.batched_transpose_weight_sf` (deep_gemm UE8M0 sf).
+
+    `set_ue8m0_sf` (hugging_face/parameters.py:63) calls this right after the weight load; the real
+    kernel is CUDA/ASC-only (`batched_transpose_weight_sf_kernel.py:39 assert device.type in
+    ('cuda','npu')`). fp32 power-of-two scales are converted losslessly: value 2**e -> byte e+127,
+    packed 4-per-int32 along the k direction (sf0) and along n (sf1), matching the CUDA pack factor.
+    """
+    pack, out_dtype = 4, torch.int32  # MUSA takes the CUDA packing (quant/common.py:70-75)
+    assert block_size in (32, 128) and len(sf) == len(transpose_sf1s) == len(outs)
+    pairs = []
+    for weight_sf, transpose_sf1, out in zip(sf, transpose_sf1s, outs):
+        groups = weight_sf.shape[:-2]
+        ns, ks = int(weight_sf.shape[-2]), int(weight_sf.shape[-1])
+        n, k = ns * block_size, ks * block_size
+        packed0, packed1 = _ceil_div(ks, pack), _ceil_div(ns, pack)
+        e0 = torch.ldexp(torch.ones_like(weight_sf), weight_sf).to(torch.float32)  # value = 2**sf
+        ue = (torch.log2(e0).round().to(torch.int64) + 127).clamp(0, 255).to(torch.uint8)  # ue8m0 byte
+        pad0 = (pack - ks % pack) % pack
+        if pad0:
+            ue = F.pad(ue, (0, pad0), value=0)
+        zero_pad = ue.view(*ue.shape[:-1], -1, pack)
+        sf0 = (zero_pad.to(torch.int64) << (8 * torch.arange(pack, device=ue.device))).sum(-1).to(out_dtype)
+        sf0 = sf0.reshape(*groups, ns, packed0).contiguous()  # (..., n, packed_k)
+        pad1 = (pack - ns % pack) % pack
+        u1 = F.pad(ue.transpose(-2, -1), (0, pad1), value=0) if pad1 else ue.transpose(-2, -1)
+        sf1 = (u1.reshape(*u1.shape[:-1], -1, pack).to(torch.int64) << (8 * torch.arange(pack, device=ue.device))).sum(-1).to(out_dtype)
+        sf1 = sf1.reshape(*groups, ks, packed1)
+        sf1 = sf1.transpose(-2, -1).contiguous().transpose(-2, -1)  # (..., k, packed_n)
+        if not transpose_sf1:
+            sf1 = sf1.contiguous()
+        pairs.append((sf0, sf1))
+    return pairs
+
 _SUB_EXPORTS = {
-    "quant": ("per_token_cast", "per_token_cast_with_sf_only", "per_token_cast_with_precomputed_sf", "swiglu_forward_and_per_token_cast", "swiglu_forward"),
+    "quant": ("per_token_cast", "per_token_cast_with_sf_only", "per_token_cast_with_precomputed_sf", "swiglu_forward_and_per_token_cast", "swiglu_forward", "batched_transpose_weight_sf"),
     "moe": ("moe_topk_gate", "moe_topk_gate_forward"),
     "transform": ("apply_rotary",),
     "config": ("is_ascend", "get_device", "get_device_num_sms", "set_num_sms", "get_num_sms", "get_num_ai_cores", "get_num_cube_cores", "get_num_vec_cores", "get_max_smem_per_sm", "set_token_alignment", "get_token_alignment", "set_pdl", "get_pdl", "use_deterministic_algorithms", "get_deterministic_algorithms", "set_amax_clamp_for_quant", "get_amax_clamp_for_quant", "reset_runtime_config"),
