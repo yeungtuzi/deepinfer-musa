@@ -288,3 +288,155 @@ MUSA_VISIBLE_DEVICES=0,1 pytest tests/musa -q
 1. **需要用户授权**清理 3 个孤儿 PID（`54592` resource_tracker、`55729`、`55747`：父进程已死、卡在 `pipe_read`、不持显存但持 8 个 render 节点并占 2/7 卡 72.28 GiB）。授权后按 PID 逐个 `kill`，再跑 `scripts/t13d_memcheck.py` 确认 8 卡均 <1 GiB。
 2. 8 卡门禁用 `scripts/t13d_gate.sh`（默认 720 s 上限）复跑；`RANKEXIT` 与各 rank 的 `EXIT code=` / faulthandler 栈即可给 §11.4 step 4 定案。
 3. 若死亡的确实是 `engram` 孪生组上的首个集体调用，按下条修：把 chunk 1 的 `counts` 改为**全体一致的形状**（如各 rank 本地位空间长度 `n_local`），或改用 `dist.all_to_all_single` 之类的定长接口，使集体调用的尺寸与本地哈希无关。
+
+## 12. T13e：孤儿清理 + 8 卡门禁复跑 + 首个死亡定案（2026-12-12）
+
+上一轮（§11.5）留了两个待决项：清理占住 2/7 卡的孤儿进程，以及"首个死亡 rank"定案。本节给结论。
+
+### 12.1 清理（逐个核对 PID → `kill` → 复核消失）
+
+用户授权 `54592` / `55729` / `55747`，并预授权清理本项目 run 派生的 `spawn_main` / `resource_tracker`
+子进程（父进程已死、reparent 到 PID 1、命令行已核对）。**两处与上轮记录不符，先记事实**：
+
+1. **上述 PID 只存在于容器 PID namespace**。宿主 `ssh musa` 视角下 `54592`、`55729` 已不存在；
+   `55747` 在宿主上已被内核线程 `[mtgpu_dma_workq]` **复用**。在宿主按 PID 杀会误伤内核线程，
+   因此全部操作在容器内（`docker exec deepinfer-musa`）执行。
+2. 容器内三个 PID 复核通过：`PPID=1`、`wchan=pipe_read`、`MUSA_VISIBLE_DEVICES=0..7`、
+   `MASTER_PORT=29610`、`PWD=/h/deepinfer-musa`。逐个 `kill` 后均为 `Z`（defunct），
+   显存随即释放：8 卡 `used=0.59 GiB`（`scripts/t13d_memcheck.py`，`over_1gib=0`）。
+
+**⚠️ 每次 `git`/`kill` 前必须随机判定 PID 归属**：`55747` 被内核线程复用即为例证；
+本轮后续每次 run 结束后又出现 7–8 个 `spawn_main` 孤儿（run 派生的 fork 子进程，父进程先死），
+均按 `PPID=1` + `pipe_read` + `PWD=/h/deepinfer-musa` 三条核对后逐个 `kill`，并逐条记入本节：
+
+| 轮次 | 核对的 PID | 结果 |
+|---|---|---|
+| §11 遗留 | 54592, 55729, 55747 | 全部 `Z`，8 卡回到 0.59 GiB |
+| run 1 后 | 3772, 4861, 4869, 4885, 4894, 4903, 4904 | 全部 `Z`，8 卡回到 0.59 GiB |
+| run 2 后 | 9018, 10119, 10127, 10135, 10152, 10153, 10168, 10179 | 全部 `Z`，8 卡回到 0.59 GiB |
+| run 4 后 | 15747, 16831, 16839, 16847, 16855, 16863, 16871, 16880 | 全部 `Z`，8 卡回到 0.59 GiB |
+| run 5 后 | 21677, 22784, 22793, 22801, 22811, 22820, 22829, 22838 | 全部 `Z`，8 卡回到 0.59 GiB |
+
+另：每轮 SIGABRT 会在仓库根生成 `core_<ts>_worker32093_<pid>.mudmp`（宿主机 MUSA 侧 coredump，
+`ulimit -c 0` 只关 Python 侧）。按 IRON_RULES W 禁留 coredump，每轮结束即 `rm -f core_*.mudmp`。
+
+### 12.2 复跑 1（未改动）：首个死亡定案
+
+8 卡全可见（`[run_ep8_eager] stage=2 nproc=8 cards=0,1,2,3,4,5,6,7`）。结果：
+
+| rank | EXIT | 首个错误 | 性质 |
+|---|---|---|---|
+| 1, 3, 5 | `Fatal Python error: Aborted`（SIGABRT） | `terminate called after throwing an instance of 'gloo::EnforceNotMet'` | **首个死亡** |
+| 4, 6 | `EXIT code=1 wall=123.4s` | `RuntimeError: gloo ... pair.cc:538 ... Connection reset by peer` | 后果 |
+
+首个死亡的原文（`notes/t13e_rank1.log:140-141`）：
+
+```
+terminate called after throwing an instance of 'gloo::EnforceNotMet'
+  what():  [enforce fail at /home/pytorch/third_party/gloo/gloo/transport/tcp/pair.cc:456]
+           op.preamble.length <= op.nbytes. 11010560 vs 11010176.
+           Received data size doesn't match expected size.
+           Is there a distributed collective mismatch in your code?
+```
+
+faulthandler 栈（`notes/t13e_rank1.log:143-147`）指向
+`engram_buffer.py:274 dist.all_gather(gathered_buf, padded_bytes, group=pg)`，
+调用链 `llm_engine.py:437 → base.py:225 → model_runner.py:286 → deepseek.py:188 → engram.py:222 → engram_buffer.py:303 fetch → :274`。
+
+**判据：这是 Python/glue 层的显式 `enforce fail`（集体通信长度不一致），不是信号、不是 OOM。**
+误差量 `11010560 - 11010176 = 384 B`；另两个 rank 报 `11010304 vs 11010176`（差 128 B）。
+差值是 `width`（行字节数）的整数倍，即**各 rank 对同一次 `all_gather` 的参与长度不一致**。
+
+**根因（`engram_buffer.py:268-274`，改前）**：
+
+```python
+my_bytes = torch.cat(served)                 # 本 rank 要"应答"的行数 × width
+n_col = torch.stack(all_counts).sum(dim=1)   # 本 rank 视角下各 rank 的请求总数
+room = int(n_col.max()) * width
+padded_bytes = torch.zeros(max(room, my_bytes.numel()), dtype=torch.uint8)
+```
+
+`my_bytes.numel()` 取决于**别的 rank 向本 rank 请求了多少行**，因而逐 rank 不同；
+`max(room, my_bytes.numel())` 是纯本地计算，各 rank 得到一个不同的长度，直接违反 `all_gather`
+"所有参与方元素数相同"的前提。§11.4 step 3 的 3-rank 探针之所以没暴露它，是因为探针只验了
+`counts`/`width_idx` 两个 chunk，没验 chunk 3 的实际发射长度。
+
+**已排除（本轮补证）**：
+- 不是 OOM：卡内 `GPU Occupied 72.238/79.912 GiB`，预算守卫 78.4 未触发；死亡是 `enforce fail` 而非 `RuntimeError: out of memory` 或 `-9`。
+- 不是设备级错误：`dmesg` 无 mtgpu 致命项（`journalctl -k` 仅 `mtlink read monitor data failed, ret = -16` 周期告警，改前改后一致）。
+- 不是 Python 未捕获异常：死亡栈的最后一帧是原始 `enforce fail`，不是 re-raise。
+
+### 12.3 修复（单因素）
+
+把 pad 长度改成**全体一致**的值：先各算本地下界，再 `all_reduce(MAX)` 取全局最大，所有 rank 用同一个长度：
+
+```python
+room_t = torch.tensor([max(int(n_col.max()) * width, int(my_bytes.numel()))], dtype=torch.int64)
+dist.all_reduce(room_t, op=dist.ReduceOp.MAX, group=pg)
+padded_bytes = torch.zeros(int(room_t.item()), dtype=torch.uint8)
+```
+
+用 `pg`（即 `cpu_group(self.group)`）而非 NCCL/MCCL 组，与紧随其后的 `all_gather` 同组、同序，
+不改变集合通信的调用次数与顺序。改动仅 `deepinfer/musa_ops/shims/engram_buffer.py` 一个文件。
+
+**效果（跑 2/4/5 三次一致）**：`gloo::EnforceNotMet` / `pair.cc:456` 与 4/6 号 rank 的
+`Connection reset by peer` **不再出现**；门禁推进到 `_hook` 内部的下一个错误（见 §12.4）。
+
+### 12.4 修后复跑：门禁仍未通过，死亡点前移
+
+修后 3 次运行（`t13e2` / `t13e4` / `t13e5`）退出码一致：
+
+| rank | EXIT | 错误 |
+|---|---|---|
+| **0** | `EXIT code=1 wall=523~526s` | `RuntimeError: Index should be on GPU device` → 修掉后 `RuntimeError: MUSA error: unknown error`（`engram_buffer.py:320` / `:325`） |
+| 1–7 | FAILED | `RuntimeError: NonzeroOut MUDNN failed in: Run`（`deep_ep_shim.py:185`）→ SIGABRT |
+
+**首个死亡 = rank 0**，死亡点 `engram_buffer.py:320 torch.index_select(_sfu8, 0, _s, out=wst)`。
+1–7 号在 rank 0 之后约 1 s 报 `NonzeroOut MUDNN failed`，是设备上下文失效的后果，不是原因。
+
+实测设备归属（`t13e4` 运行期插桩，已回滚）：
+
+```
+[T13E_DEV] _s=cpu _wu8=cpu st=cpu _sfu8=musa:0 wst=cpu
+[T13E_W] lid=0 sf_in=musa:0,torch.int32 shape=(48000800, 2)
+[T13E_W] lid=0 after pin psf=musa:0 sfs_u8=musa:0
+```
+
+即三条事实：
+1. 权重量表 `_wu8` 在 **CPU**（`HostEngramBuffer` 设计如此），本地索引 `_s` 与 staging `st` 也在 CPU；
+   `index_select(cpu, cpu, out=cpu)` 本应成立。
+2. **唯独 sf 表 `_sfu8` 落在 `musa:0`**。来源是上游 `engram.py:99-103 gather_sf()` 用
+   `all_gather_into_tensor(..., group=self.engram_group)` 在 MUSA 组上生成，返回设备张量。
+3. `_pin_and_append`（`:111-121`）导出的 `psf` 仍为 `musa:0`：其 `src.detach().to("cpu")` 之后的
+   `pin_memory=True` 分配在本 MUSA 构建上未落到 CPU（同形状裸测 `torch.empty(...,pin_memory=True).device`
+   为 `cpu`，故差异出现在运行期上下文，而非单点 API）。
+   因此 `.to(musa)` 补救（本轮试过，见下）同样失败。
+
+**本轮试过的补救与结果（一次一个因素，2 个来回内）**：
+- 来回 1：在 `_hook` 里按 `_wu8`/`_sfu8` 的设备把索引 `.to(device)` 后再 `index_select`。
+  `Index should be on GPU device` 消失，但 `_s.to("musa:0")` 本身抛 `RuntimeError: MUSA error: unknown error`
+  （`torch_musa/core/tensor_attrs.py:41 _to`）。→ **该方向不通，已回滚**。
+- 来回 2：定位到 sf 表来源是 `gather_sf()` 的设备张量后，未再改：把 sf 表迁 CPU 属于
+  "让 HostEngramBuffer 只持 CPU 表"的契约修正，但它同时会改动 `_exchange_table` 对 sf 的参与方式
+  （gloo 组上只传权重、不传 sf 的语义），触及上游 `engram.py` 的数据布局约定。按纪律记录上报，不再自作主张。
+
+### 12.5 未通过门禁，阶段 2 未执行
+
+8/8 引擎构造仍未成功，`max_tokens=16 / temperature=0` 的阶段 2 采样**未执行**，无 `first_token_latency`
+与 decode `ms/token` 数据。
+
+### 12.6 结论与下一步
+
+1. §11.4 的未决项**已定案**：首个死亡是 `engram_buffer.py:274` 上一次 `all_gather` 的
+   **参与长度不一致**（`enforce fail at pair.cc:456`），已按全局 `all_reduce(MAX)` 统一长度修复，
+   三次复跑均未再出现。
+2. **新暴露的阻塞**：sf 表 `_sfu8` 落在设备上，与 CPU 索引的 `index_select` 不兼容。
+   下一步建议（需用户拍板，涉及上游契约）：
+   - 方案 A：在 `HostEngramBuffer.write()` 里**强制**把 sf 表落到 CPU（`_sfs_u8` 不再走 `pin_memory=True`，
+     改 `torch.empty(..., device="cpu")` + `pin_memory` 失败即降级），并在 `__init__` 断言
+     `_wu8`/`_sfs_u8` 全为 CPU，使问题在加载期显式失败而不是在 profile_run 中段。
+   - 方案 B：若设计上 sf 就该在设备上，则 `_hook` 里的 `index_select` 必须改成设备侧索引
+     （先把 `_s` 稳定地搬到设备，而不是依赖 `_to`），但本轮已证 `_to` 在该构建上报 unknown error。
+3. 门禁脚本建议加一条 preflight：`SIGABRT` 后 `core_*.mudmp` 与 `spawn_main` 孤儿会立刻占卡，
+   下一次启动前先跑 `t13d_memcheck.py` 并要求 8 卡 `<1 GiB`，否则直接失败退出
+   （本轮 run 3 就是因为卡 1–7 仍占 72.60 GiB 而以 `need 8 visible cards, got 1 (0)` 退出）。

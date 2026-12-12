@@ -266,9 +266,15 @@ class HostEngramBuffer:
         # Chunk 3: the row bytes, gathered back to every rank. `all_gather` needs equal lengths, and
         # answering ranks serve different row counts, so pad each answer to the global maximum.
         my_bytes = torch.cat(served)
+        # `all_gather` requires the same element count on every rank. `my_bytes.numel()` is how many
+        # rows *other* ranks asked this rank to serve, so it differs per rank and is not a valid local
+        # pad target: the previous `max(local room, my_bytes)` let ranks disagree by a few rows and
+        # gloo aborted at pair.cc:456 (op.preamble.length <= op.nbytes). Agree on one length.
         n_col = torch.stack(all_counts).sum(dim=1)  # rows each rank requested in total
-        room = int(n_col.max()) * width
-        padded_bytes = torch.zeros(max(room, my_bytes.numel()), dtype=torch.uint8)
+        room_t = torch.tensor([max(int(n_col.max()) * width, int(my_bytes.numel()))],
+                              dtype=torch.int64)
+        dist.all_reduce(room_t, op=dist.ReduceOp.MAX, group=pg)
+        padded_bytes = torch.zeros(int(room_t.item()), dtype=torch.uint8)
         padded_bytes[:my_bytes.numel()] = my_bytes
         gathered_buf = [torch.empty(padded_bytes.numel(), dtype=torch.uint8) for _ in range(enp)]
         dist.all_gather(gathered_buf, padded_bytes, group=pg)
