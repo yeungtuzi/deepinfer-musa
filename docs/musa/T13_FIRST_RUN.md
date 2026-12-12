@@ -235,3 +235,56 @@ MUSA_VISIBLE_DEVICES=0,1 pytest tests/musa -q
 2. 待补充：死亡 rank 的栈（当前日志不包含），以及孪生组在接受 `nccl`/`mccl` 组 rank 集合时的匹配情况。
 
 宿主 PID（已核对均为本次运行的 python）：`49427 49428 49431 49432 49433 52431 52439 52468 52477 52487`，父进程 `49421`，外层轮询 `48151`。
+
+## 11. T13d：清理残留 rank + faulthandler 重跑 + 死亡 rank 根因（2026-12-12）
+
+### 11.1 清理（按 §10.5 授权 PID，逐个核对后 kill）
+
+| 项 | 结果 |
+|---|---|
+| 授权的 10 个 PID + 父 `49421` + 轮询 `48151` | 执行前已全部不存在（`ps -o pid,args -p` 无输出）；未对它们发出任何信号 |
+| 容器内 `ps -eo args \| grep -F deepinfer-musa` | 无 `deepinfer-musa` CLI 进程残留 |
+| 显存（容器，`scripts/t13d_memcheck.py`，8 卡全可见） | `musa:0,1,3,4,5,6` = **0.65 GiB**；`musa:2`、`musa:7` = **72.28 GiB**（`free 7.63`） |
+| 72.28 GiB 的持有者 | 容器内 PID **55729 / 55747**（`normalized spawn_main --multiprocessing-fork`，spawn 于 15:05:59，父进程已死、reparent 到 PID 1），各持 8 个 `/dev/dri/renderD128–135` fd，`VmPeak≈90.7 TB`（说明曾映射整张 engram 表）；`resource_tracker` **54592** 亦为孤儿 |
+| 是否清理这 3 个孤儿 | **否** —— 不在授权清单内，本轮无法向用户追加授权，按纪律留待人工确认 |
+
+`env_musa.sh` 的 `guard_gpu.py --pick` 会剔除已用 >8 GiB 的卡（`env_musa.sh:39-46`），因此对 2/7 卡的读取会得到 6 卡视图；`musa:2`/`musa:7` 在 `MUSA_VISIBLE_DEVICES=2,7` 下可正常分配张量，所以不是设备故障，而是**残留进程占卡**。
+
+### 11.2 抓栈改造（`scripts/t13_entry_io.py` + `scripts/t13_ep8_entry.py` + `scripts/t13d_gate.sh`）
+
+1. **fd 级重定向**：`run_rank()` 先把 fd 1/2 `dup2` 到 `notes/t13d_rank<N>.log`，再 `import deepinfer`。上一版用 `contextlib.redirect_stdout`，而 `deepinfer/logger.py:79` 在**首次导入时**就把 `sys.stdout` 绑进 handler，导致 rank 在进入重定向之前死亡（native abort / OOM killer）时，栈落在父进程无人读取的管道里，`faulthandler`（写真实 fd 2）也进不了 rank 日志 —— 这正是 T13c 尝试 3「死亡 rank 无 Python 栈」的直接原因。
+2. `PYTHONFAULTHANDLER=1` + `faulthandler.dump_traceback_later(T13_FAULTHANDLER_SEC=600, repeat=True)`：段错误/SIGABRT 与**卡住**两种情形都有栈。
+3. 每个 rank 写 `[T13D] VITALS_START/END`（pid、ppid、card、VmPeak/VmRSS/VmHWM/Threads）与 `EXIT code=…`；父进程在 spawn 后立即写 `RANKMAP rank=… pid=… card=…`，`join` 后写 `RANKEXIT rank=… pid=… exitcode=…`（被信号杀死时为负值）。
+4. `scripts/t13d_gate.sh`：`docker exec -d` 外壳 + 20 s 轮询 + 硬上限 720 s；超时先快照 `/proc/<pid>/status` 与各 rank 日志尾 40 行，再向 runner 发 **单个** SIGTERM；`ulimit -c 0`；结束后列出残留进程（不自动强杀）。
+
+### 11.3 重跑结果：未进入门禁本体（环境阻塞）
+
+`T13_LOG_PREFIX=t13d_dry bash scripts/t13d_gate.sh 45` ⇒ `runner_rc=2`，runner 日志：
+`[run_ep8_eager] FATAL: need 8 visible cards, got 6 (0,1,3,4,5,6)`。
+
+8 卡门禁在本轮**无法启动**：2/7 卡被 §11.1 的孤儿进程占住 72.28 GiB，`env_musa.sh` 的动态选卡把可见卡缩到 6 张，`run_ep8_eager.sh:51-55` 的 8 卡断言随即失败退出。因此没有 rank 进程、没有 rank 退出码、没有 `dmesg` 设备错误（容器内 `dmesg` 不可读，需宿主 view）。改造后的抓栈路径本身已在启动阶段验证（日志族 `t13d_status_*.txt`、`t13d_gate_*.log` 均生成并带 runner 退出码）。
+
+### 11.4 死亡 rank 根因结论
+
+**判定：(a) 后端/设备不匹配 + (e) 客户端 exit 不回收；不是 (b) OOM，不是 (c) 设备级错误，不是 (d) 未捕获的 Python 异常。**
+
+证据链：
+
+1. **进程级退出码未回收**（`scripts/t13_ep8_entry.py` 旧 `_run_dp`）：注释称「每个 rank 独立日志，崩溃不被吞掉」，但 `_entry` 的重定向在 `main()` 内才生效，而 `deepinfer/logger.py:79` 已在导入期绑定 `sys.stdout`；`ProfileProcess` 退出码虽被 join 拿到，却只在最后汇总打印一次 `[T13] FAILED ranks […]`，每条 rank 的**原因**在 `t13c_attempt3_hang.log` 里只以 `Process SpawnProcess-N` + 共享的 TD 区段出现，无法按 rank 对齐。→ 已由 §11.2 修复。
+2. **存活 rank 的栈一致指向同一个集合通信**：3 个存活 rank 都停在 `profile_run → model_runner.py:286 → engram_buffer.py:274 dist.all_gather(gathered_buf, ...)`，异常是 `Connection reset by peer` / `Connection closed by peer`（`t13c_attempt3_hang.log:96,159`）。即**先有 rank 死在同一个 gloo 孪生组上**，其余 rank 才在 chunk 3 挂住 —— 死亡点等于该 group 上的第一个未完成集体调用。
+3. **该 gloo 组的尺寸确实依赖本地数据（这是可证伪的点，已实测）**：`_exchange_table` 的 chunk 1 用本 rank 的 `remote/owner` 计数 `counts` 做 `all_gather`（`engram_buffer.py:241-246`），chunk 2 的 `width_idx` 又由 `all_counts` 推出（`:249-255`）。**但** 3 rank gloo 探针（`notes/.t13d_probe_gloo.py`，A 组各 rank 计数互异 ⇒ `width_idx=31`，B 组计数一致 ⇒ `width_idx=8`）在 A、B 两组上**都通过**，说明 PyTorch 2.9/gloo 的 `all_gather` 在本版本上自协商 buffer 尺寸，**单纯的数据相关尺寸不是死亡原因**。
+4. 因此 step 2 的「死在同一 group」还需两个事实之一才能定案：死 rank 的进程退出码/信号，或该 rank 的栈。两者都被 §11.2 的改造覆盖，但需要**先释放 2/7 卡**才能复跑取证。
+5. `ProfileProcess` 侧还有一处上游写法值得注意：`host_buffer.gather_sf()`（`engram.py:99-100`）在 **`all_gather_into_tensor` 于 MCCL 组上**执行，且 `forbid_cuda_sync()`（`utils.py:119-129`）覆盖整个 forward launch；这些都不是本轮证据指向的死亡点，未改动。
+
+**已排除**：
+
+- **(b) 显存 OOM**：尝试 3 时 5 张卡各占 73208 MiB / 79.9 GiB（≈91.6%），预算守卫 `DEEPINFER_MUSA_GPU_BUDGET_GIB=78.4` 未被触发；死亡 rank 若 OOM 会以 Python `RuntimeError` 或信号 `-9` 出现，而不是让存活 rank 先看到 TCP reset。
+- **(c) 设备级 IMA/驱动错误**：无敌障证据（本轮容器内 `dmesg` 不可读，宿主日志未采集；尝试 3 的日志中无 MUSA/驱动级报错）。
+- **(d) 未捕获的 Python 异常**：存活 rank 全部是 gloo `RuntimeError`，且都是**后果**（对端已死）而非原因。
+- **数据相关 `all_gather` 尺寸不一致**：探针 A 组已证伪（见 3）。
+
+### 11.5 未决事项 / 下一步
+
+1. **需要用户授权**清理 3 个孤儿 PID（`54592` resource_tracker、`55729`、`55747`：父进程已死、卡在 `pipe_read`、不持显存但持 8 个 render 节点并占 2/7 卡 72.28 GiB）。授权后按 PID 逐个 `kill`，再跑 `scripts/t13d_memcheck.py` 确认 8 卡均 <1 GiB。
+2. 8 卡门禁用 `scripts/t13d_gate.sh`（默认 720 s 上限）复跑；`RANKEXIT` 与各 rank 的 `EXIT code=` / faulthandler 栈即可给 §11.4 step 4 定案。
+3. 若死亡的确实是 `engram` 孪生组上的首个集体调用，按下条修：把 chunk 1 的 `counts` 改为**全体一致的形状**（如各 rank 本地位空间长度 `n_local`），或改用 `dist.all_to_all_single` 之类的定长接口，使集体调用的尺寸与本地哈希无关。

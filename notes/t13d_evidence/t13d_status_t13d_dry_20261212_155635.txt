@@ -1,0 +1,10 @@
+[t13d_gate] runner pid=63957
+[t13d_gate] runner_rc=2 timed_out=0
+=== RANKMAP / RANKEXIT ===
+=== per-rank log tails ===
+=== dmesg (device level) ===
+(dmesg unreadable)
+=== core files (must be none: ulimit -c 0) ===
+(none)
+=== leftovers still alive ===
+(none)
