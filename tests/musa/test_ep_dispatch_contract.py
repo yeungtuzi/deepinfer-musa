@@ -74,6 +74,18 @@ def test_ep1_do_expand_row_count(dev, do_expand, rows):
         _check(hidden, ow, handle.psum_num_recv_tokens_per_expert, idx, EXPERTS, 1, 0)
 
 
+def test_combine_folds_slot_rows_back_to_tokens(dev):
+    """``mlp.py:601-611``: combine must return one row per token so the shared-expert bias adds on."""
+    x, idx, w = _routing(dev)
+    hidden, _oi, _ow, handle = _dispatch(dev, idx, w, x)
+    bias = torch.randn(TOKENS, HIDDEN, device=dev)
+    out, _wt = dep.EPBuffer(num_max_tokens_per_rank=TOKENS, hidden=HIDDEN, num_topk=TOPK,
+                             num_experts=EXPERTS).combine(hidden, handle, bias=bias).current_stream_wait()
+    assert out.shape == (TOKENS, HIDDEN), f"combine rows {tuple(out.shape)}"
+    folded = hidden.reshape(TOKENS, TOPK, HIDDEN).sum(dim=1)
+    assert torch.allclose(out, folded + bias, atol=1e-5), "combine must sum a token's slots then add bias"
+
+
 def test_grouped_gemm_psum_segmentation_matches_reference(dev):
     """Block ``e`` of ``d`` computes expert ``e``'s slots; compared against pure-torch routing."""
     g = torch.Generator(device="cpu").manual_seed(11)
@@ -96,6 +108,49 @@ def test_grouped_gemm_psum_segmentation_matches_reference(dev):
             "th,toh->to", x.float(), wmat[idx[:, k]].float())
     assert _cos(combined, ref) >= 0.9995, f"cos={_cos(combined, ref)}"
     assert torch.allclose(combined, ref, atol=0.06, rtol=0.06), "grouped GEMM block mismatch"
+
+
+def _ep2_combine_worker(rank: int, out_path: str, port: str) -> None:
+    """EP>1 combine must return one row per token: the per-token partials travel back and sum."""
+    import torch.distributed as dist
+
+    torch.musa.set_device(rank)
+    dist.init_process_group("mccl", rank=rank, world_size=2, init_method=f"tcp://127.0.0.1:{port}")
+    try:
+        dev = torch.device("musa", rank)
+        x, idx, w = _routing(dev)
+        buf = dep.EPBuffer(group=dist.group.WORLD, num_max_tokens_per_rank=TOKENS, hidden=HIDDEN,
+                           num_topk=TOPK, num_experts=EXPERTS)
+        hidden, _oi, _ow, handle = buf.dispatch(
+            x=x, topk_idx=idx, topk_weights=w, num_experts=EXPERTS, do_expand=True).current_stream_wait()
+        bias = torch.zeros(TOKENS, HIDDEN, device=dev)
+        out, _wt = buf.combine(hidden, handle, bias=bias).current_stream_wait()
+        assert out.shape == (TOKENS, HIDDEN), f"combine rows {tuple(out.shape)}"
+        torch.save(out.float().cpu(), out_path.replace(".pt", f".{rank}.pt"))
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _ep2_fp8_worker(rank: int, out_path: str, port: str) -> None:
+    """FP8 activation dispatch: the payload is a (data, scales) tuple and must route identically."""
+    import torch.distributed as dist
+
+    torch.musa.set_device(rank)
+    dist.init_process_group("mccl", rank=rank, world_size=2, init_method=f"tcp://127.0.0.1:{port}")
+    try:
+        dev = torch.device("musa", rank)
+        _x, idx, w = _routing(dev)
+        data = torch.randint(-120, 120, (TOKENS, HIDDEN), dtype=torch.int8, device=dev).view(torch.float8_e4m3fn)
+        sf = torch.randint(-127, 128, (TOKENS, 1), dtype=torch.int32, device=dev)
+        hidden, _oi, ow, handle = _dispatch(dev, idx, w, (data, sf), group=dist.group.WORLD)
+        assert isinstance(hidden, tuple) and hidden[0].dtype is torch.float8_e4m3fn
+        _check(hidden[0], ow, handle.psum_num_recv_tokens_per_expert, idx, EXPERTS // 2, 2, rank)
+        torch.save({"rows": list(hidden[0].shape), "sf": list(hidden[1].shape)},
+                   out_path.replace(".pt", f".{rank}.pt"))
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
 
 
 def _ep2_worker(rank: int, out_path: str, port: str) -> None:
@@ -127,3 +182,30 @@ def test_ep2_dispatch_rows_split_and_psum_sums(tmp_path):
     res = [torch.load(out.replace(".pt", f".{r}.pt")) for r in range(2)]
     assert sum(r["psum"][-1] for r in res) == TOKENS * TOPK, res
     assert sum(r["rows"][0] for r in res) == TOKENS * TOPK, res
+
+
+def test_ep2_fp8_tuple_dispatch_routes_slots(tmp_path):
+    """FP8 activation (data + block scales) survives slot routing on both ranks."""
+    import torch.multiprocessing as mp
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    out = str(tmp_path / "fp8.pt")
+    mp.spawn(_ep2_fp8_worker, args=(out, port), nprocs=2, join=True)
+    res = [torch.load(out.replace(".pt", f".{r}.pt")) for r in range(2)]
+    assert sum(r["rows"][0] for r in res) == TOKENS * TOPK, res
+
+
+def test_ep2_combine_returns_one_row_per_token(tmp_path):
+    """EP>1: combine folds the expanded rows back to ``tokens`` rows on every rank."""
+    import torch.multiprocessing as mp
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    out = str(tmp_path / "cmb.pt")
+    mp.spawn(_ep2_combine_worker, args=(out, port), nprocs=2, join=True)
+    outs = [torch.load(out.replace(".pt", f".{r}.pt")) for r in range(2)]
+    assert all(o.shape == (TOKENS, HIDDEN) for o in outs), [o.shape for o in outs]
+    assert torch.allclose(outs[0], outs[1], atol=1e-5), "both ranks must agree on the combined result"

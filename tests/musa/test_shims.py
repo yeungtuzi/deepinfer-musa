@@ -96,7 +96,10 @@ def test_ep_buffer_single_rank_passthrough():
     assert hidden.shape == (6, 4) and out_w.shape == (6,) and out_idx.dtype is torch.int32
     want = torch.bincount(idx.reshape(-1), minlength=4).cumsum(0).to(torch.int32)
     assert torch.equal(handle.psum_num_recv_tokens_per_expert, want)  # [1, 2, 4, 6]
-    assert torch.equal(buf.combine(hidden, handle).current_stream_wait()[0], hidden)
+    # combine undoes the expansion (mlp.py:601 pairs it with do_expand=True): one row per token
+    folded = buf.combine(hidden, handle).current_stream_wait()[0]
+    assert folded.shape == (3, 4)
+    assert torch.equal(folded, hidden.reshape(3, 2, 4).sum(dim=1))
     assert type(buf.capture()).__name__ == "EventHandle"
 
 
