@@ -15,6 +15,10 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 WALL="${1:-${T13D_WALL_SEC:-720}}"
+# Hard cap: the runner is stopped this many seconds after start, *before* WALL. Default 120 s
+# so a hung 8-rank collective (T13h: ~520 s) costs a fifth of the wall clock and still leaves
+# a stack trace behind. `GATE_HARD_CAP_S=0` disables the cap.
+HARD_CAP="${GATE_HARD_CAP_S:-120}"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 PREFIX="${T13_LOG_PREFIX:-t13d}"
 LOG_DIR="$REPO_ROOT/notes"
@@ -30,7 +34,7 @@ export T13_LOG_PREFIX="$PREFIX"
 export T13_FAULTHANDLER_SEC="${T13_FAULTHANDLER_SEC:-600}"
 export T13_LOG_DIR="$LOG_DIR"
 
-echo "[t13d_gate] start=$STAMP wall=${WALL}s prefix=$PREFIX runner=$RUNNER"
+echo "[t13d_gate] start=$STAMP wall=${WALL}s hard_cap=${HARD_CAP}s prefix=$PREFIX runner=$RUNNER"
 : >"$STATUS"
 
 # Detached: the runner keeps its own log even if this shell is killed.
@@ -39,17 +43,45 @@ RUNNER_PID=$!
 echo "[t13d_gate] runner pid=$RUNNER_PID" | tee -a "$STATUS"
 
 deadline=$(( $(date +%s) + WALL ))
+hard_deadline=$(( $(date +%s) + HARD_CAP ))
+[ "$HARD_CAP" -le 0 ] && hard_deadline=$(( deadline + 1 ))
 timed_out=0
+hard_capped=0
 while kill -0 "$RUNNER_PID" 2>/dev/null; do
-  if [ "$(date +%s)" -ge "$deadline" ]; then
+  now=$(date +%s)
+  if [ "$now" -ge "$hard_deadline" ]; then
+    hard_capped=1
+    break
+  fi
+  if [ "$now" -ge "$deadline" ]; then
     timed_out=1
     break
   fi
-  sleep 20
+  sleep 5
 done
 
-if [ "$timed_out" -eq 1 ]; then
+# Hard cap: dump first, terminate second. Each rank has PYTHONFAULTHANDLER=1 and writes fd 2 to
+# its own log, so SIGABRT lands the stacks there; the grace period lets the write finish.
+if [ "$hard_capped" -eq 1 ]; then
+  echo "[t13d_gate] HARD CAP ${HARD_CAP}s EXPIRED -- faulthandler dump, then stop" | tee -a "$STATUS"
+  { echo "=== hard-cap live processes ==="; ps -eo pid,ppid,stat,etime,wchan:20,args \
+      | grep -F "t13_ep8_entry" | grep -v grep; } >>"$STATUS"
+  abort_pids=$(ps -eo pid,args | grep -F "t13_ep8_entry" | grep -v grep | awk '{print $1}')
+  for pid in $abort_pids; do kill -ABRT "$pid" 2>/dev/null; done
+  sleep 10
+  { echo "=== post-dump stacks (rank log faulthandler) ===";
+    grep -hA 12 "Current thread" "$LOG_DIR/${PREFIX}_rank"*.log 2>/dev/null | head -200; } >>"$STATUS"
+  timed_out=1
+fi
+
+if [ "$timed_out" -eq 1 ] && [ "$hard_capped" -eq 0 ]; then
   echo "[t13d_gate] WALL CLOCK ${WALL}s EXPIRED -- snapshotting then terminating" | tee -a "$STATUS"
+fi
+if [ "$timed_out" -eq 1 ] && [ "$hard_capped" -eq 1 ]; then
+  echo "[t13d_gate] hard cap stop -- terminating runner $RUNNER_PID" | tee -a "$STATUS"
+fi
+
+if [ "$timed_out" -eq 1 ]; then
   # Snapshot live ranks before anything is signalled.
   for pid in $(pgrep -P "$RUNNER_PID" 2>/dev/null); do
     { echo "=== proc $pid ==="; ps -o pid,ppid,stat,etime,args -p "$pid" --no-headers;
