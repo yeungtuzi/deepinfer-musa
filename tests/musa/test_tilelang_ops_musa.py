@@ -133,6 +133,9 @@ def test_compress_and_candidate_blocks() -> None:
 
 
 def test_unavailable_stubs() -> None:
-    for fn, args in ((ops.norm_tl, (64,)), (ops.fused_sample_tl, ()), (ops.expand_swa_index_tl, (8,))):
+    # `norm_tl` and `expand_swa_index_tl` both gained real MUSA implementations by T13, so they no
+    # longer raise. Assert only the stub mechanism, on names still listed in musa/stubs.py
+    # `_STUB_NAMES` (verified: fused_sample_tl / gather_input_ids_zos_tl live in stubs.py).
+    for fn, args in ((ops.fused_sample_tl, ()), (ops.gather_input_ids_zos_tl, ())):
         with pytest.raises(ops.KernelUnavailableError): fn(*args)
     with pytest.raises(ops.KernelUnavailableError): _ = ops.does_not_exist_tl

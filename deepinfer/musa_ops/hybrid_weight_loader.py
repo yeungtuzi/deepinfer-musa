@@ -109,7 +109,9 @@ class MusaHybridWeightLoader:
         eb, ed = os.environ.get("DEEPINFER_MUSA_GPU_BUDGET_GIB", "").strip(), os.environ.get("DEEPINFER_MUSA_DEBUG_LAYERS", "").strip()
         self.gpu_budget_gib = float(gpu_budget_gib) if gpu_budget_gib is not None else (float(eb) if eb else DEFAULT_GPU_BUDGET_GIB)
         self.debug_layers = int(debug_layers) if debug_layers is not None else (int(ed) if ed else None)
-        self.load_engram = bool(load_engram)
+        # NB: must not be named `load_engram` -- that is the streaming method below (line ~245),
+        # and a same-named bool attribute shadows it with "TypeError: 'bool' object is not callable".
+        self.load_engram_enabled = bool(load_engram)
         self.gpu_tensors: dict[str, Any] | None = None
         self.engram_result: Any = None; self.engram_buffer: Any = None
         self.gpu_bytes = 0; self.gpu_elapsed_s = 0.0; self.engram_elapsed_s = 0.0; self.mem_before = (0, 0)
@@ -229,7 +231,7 @@ class MusaHybridWeightLoader:
         """Stream the local row range of the Engram table into host pinned memory (idempotent)."""
         plan = plan or self.plan()
         if self.engram_result is not None: return self.engram_result, self.engram_buffer
-        if not (self.load_engram and plan.engram_layers): return None, None
+        if not (self.load_engram_enabled and plan.engram_layers): return None, None
         t1 = time.perf_counter()
         res = load_engram_shards(self.model_dir, layers=plan.engram_layers, world_size=self.world_size, rank=self.rank, pack_sf=True, dry_run=False)
         self.engram_buffer = HostEngramBuffer(device=self._resolve_device()); self.engram_buffer.write(res["weights"], sfs=res["sfs"])
