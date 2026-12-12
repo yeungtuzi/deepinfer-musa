@@ -23,9 +23,9 @@ DEFAULT_NUMS_BLOCKS = 33  # logged by model_runner.py:504
 DEFAULT_BLOCK_SIZE = 32  # per-segment page granularity used by load_segments (see kv_ops._load)
 
 
-def segment_count(num_blocks: int, block_size: int, total_k: int) -> int:
-    """Upper bound on segment rows: each row covers at most `block_size` destination tokens."""
-    return max(1, -(-total_k // block_size))
+def segment_count(total_k: int, block_size: int) -> int:
+    """Segment rows for a worst-case plan: one row per token (partial pages, see block_load_plan.cpp)."""
+    return max(1, total_k)
 
 
 def cartesian_elements(num_segments: int, block_size: int) -> int:
@@ -55,16 +55,15 @@ def old_dst_valid(load_segments: torch.Tensor, block_size: int) -> torch.Tensor:
 
 
 def new_dst_valid(load_segments: torch.Tensor, block_size: int) -> torch.Tensor:
-    """Row-major flatten + per-row mask: no (num_segments, block_size) int64 temporary."""
+    """Per-row mapping, same arithmetic as `kv_ops._segment_dst_offsets` (no cartesian grid)."""
+    del block_size
     seg_lens = (load_segments[:, 2] - load_segments[:, 1]).to(torch.int64)
     dst_offsets = load_segments[:, 3].to(torch.int64)
-    total = int(seg_lens.sum().item())
+    total = int(seg_lens.sum())
     flat = torch.arange(total, dtype=torch.int64, device=load_segments.device)
-    # Per-element segment id = cumulative segment lengths searched right; small num_segments only.
-    ends = torch.cumsum(seg_lens, 0)  # positions where a segment ends
-    seg_id = torch.searchsorted(ends.contiguous(), flat, right=True) if total else flat
-    starts = ends - seg_lens
-    return dst_offsets[seg_id] + (flat - starts[seg_id])
+    ends = torch.cumsum(seg_lens, 0)
+    seg_id = torch.searchsorted(ends, flat, right=True)
+    return dst_offsets[seg_id] + (flat - (ends[seg_id] - seg_lens[seg_id]))
 
 
 def main() -> None:
@@ -72,12 +71,12 @@ def main() -> None:
     ap.add_argument("--total-k", type=int, default=DEFAULT_TOTAL_K)
     ap.add_argument("--num-blocks", type=int, default=DEFAULT_NUMS_BLOCKS)
     ap.add_argument("--block-size", type=int, default=DEFAULT_BLOCK_SIZE)
-    ap.add_argument("--segments", type=int, default=0, help="0 = upper bound from total_k")
+    ap.add_argument("--segments", type=int, default=0, help="0 = worst case (one segment per token)")
     ap.add_argument("--device", default="musa:0")
     ap.add_argument("--iters", type=int, default=5)
     args = ap.parse_args()
 
-    num_segments = args.segments or segment_count(args.num_blocks, args.block_size, args.total_k)
+    num_segments = args.segments or segment_count(args.total_k, args.block_size)
     grid = cartesian_elements(num_segments, args.block_size)
     valid_elems = args.total_k
     print(

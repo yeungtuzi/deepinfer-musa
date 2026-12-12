@@ -17,7 +17,13 @@ a core dump naming the kernel that is still resident.
 Usage (inside container deepinfer-musa, from the repo root):
   WORLD=8 python3 scripts/probes/probe_mccl_hang.py          # full EP8 group
   WORLD=2 python3 scripts/probes/probe_mccl_hang.py          # 2-rank control
-Set T13H_NO_OP=1 to skip the group-wide all-reduce (isolates the peer-creation step).
+Findings (kept here so the next round does not repeat them, see T13_FIRST_RUN.md §15):
+  * `import deepinfer` + `deepinfer.PLATFORM` is required first: the MUSA bridge is what makes the
+    engine's default gloo group + `new_group(mccl)` pattern work; a bare torch_musa import
+    fails MCCL collectives with "invalid usage" (or "unhandled musa error" under launch blocking).
+  * `T13H_ATTRS=1` prints MU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT (=1: a per-launch watchdog is on).
+  * `T13H_CREATE_STREAMS=N` creates N streams before the collective (stream-index hypothesis).
+  * `T13H_NO_OP=1` skips the group-wide all-reduce (isolates the peer-creation step).
 """
 from __future__ import annotations
 
