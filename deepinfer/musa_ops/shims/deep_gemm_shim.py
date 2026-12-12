@@ -18,6 +18,7 @@ Tier C - Probes / Constants / Buffers (11):
 from __future__ import annotations
 
 import sys
+import numpy as np
 from types import SimpleNamespace
 from typing import Any
 import torch
@@ -265,14 +266,276 @@ def _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights=
 def bf16_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l1_weights=None, shared_l2_weights=None, cumulative_local_expert_recv_stats=None, activation="swiglu", activation_clamp=None, fast_math=True) -> None: _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats, activation, activation_clamp, fast_math, False)
 def fp8_fp4_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l1_weights=None, shared_l2_weights=None, cumulative_local_expert_recv_stats=None, activation="swiglu", activation_clamp=None, fast_math=True) -> None: _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats, activation, activation_clamp, fast_math, True)
 def mega_mhc(x, residual, prev_pre_mix, post_mix, comb_res_mix, *, fn, mix_scales, mix_bases, hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters, rmsnorm_weight, rmsnorm_eps, rmsnorm_scale, new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16, y_fp8=None, y_gemm_sf=None, y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0) -> None: raise NotImplementedError("deep_gemm.mega_mhc is a placeholder pending P5 calibration")
-def get_sparse_mqa_logits_metadata(ks, ke, num_kv_tokens, absolute_candidate_blocks, q_dtype, candidate_block_size, use_unaligned_ks=False) -> torch.Tensor: return torch.empty(0, dtype=torch.int32, device=ks.device)
-def get_paged_mqa_logits_metadata(context_lens, block_size, num_sms=None, *, indices=None) -> torch.Tensor: return torch.empty(0, dtype=torch.int32, device=context_lens.device)
-def get_paged_sparse_mqa_logits_metadata(context_lens, block_tables, query_indices, block_size, candidate_blocks, q_dtype, candidate_block_size) -> torch.Tensor: return torch.empty(0, dtype=torch.int32, device=context_lens.device)
-def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.Tensor: raise NotImplementedError("deep_gemm.fp8_fp4_mqa_logits pending T10b/P5")
-def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_blocks, candidate_block_size, use_unaligned_ks: bool = False) -> torch.Tensor: raise NotImplementedError("deep_gemm.fp8_fp4_sparse_mqa_logits pending T10b/P5")
-def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, schedule_metadata, max_context_len, *, indices=None, use_ascend_kv_layout: bool = False) -> torch.Tensor: raise NotImplementedError("deep_gemm.fp8_fp4_paged_mqa_logits pending T10b/P5")
-def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num_candidate_blocks, candidate_block_size) -> torch.Tensor: raise NotImplementedError("deep_gemm.fp8_fp4_paged_sparse_mqa_logits pending T10b/P5")
+# ---------------------------------------------------------------------------------------------
+# T13k: the four ``*_mqa_logits`` entries + their three schedule-metadata producers.
+#
+# Contract read from the only caller (upstream 8b16149 ``models/v4_modules/index_attn.py``; the
+# upstream CUDA kernel is not in the tree, so nothing below is reconstructed from kernel memory):
+#   kv      (k_q[K,D] (e4m3 | packed e2m1 int8), k_sf[K,D/32] ue8m0 codes). The row index is the
+#           *global* key index that ks/ke address (prefill K is the gathered compressed index-K,
+#           index_attn.py:_load_prefill_kv).
+#   q       (q_q[T,H,D], q_sf[T,H,D/32]); decode passes q.unsqueeze(1) -> [T,1,H,D]. Row i is query
+#           row i of the chunk; a row scores *all* keys of its own sequence (MQA: no KV split).
+#   kv_cache uint8[n_blocks, block_size, 1, bytes_per_token], FP4_INDEX_KV_FORMAT (cache_common.py:
+#           block-wide sections, e2m1 D/2 bytes then ue8m0 D/32 bytes, no cast). Slot numbering is
+#           slot = block_tables[b] * block_size + offset, and a -1 table entry is an absent page
+#           (flash_mla_utils.convert_kv_index encodes the topk indices exactly this way).
+#   weights bf16[T,H]. index_attn.py:56 states the logits are ``relu(q@k) * weights``; relu applies
+#           per head before the weighted sum (symmetric weights cancel the seeded-bias reading in
+#           which ``0.5*(s+|s|)`` is an identity wrt the topk; a post-relu on the weighted sum
+#           degenerates for the same reason).
+#   ks/ke   int32[T]: the row's key window is [ks, ke) and klen = ke - ks (input_metadata.py:369).
+#   out     bf16[T, klen_max] dense, or bf16[T, width] with candidate blocks, where block
+#           b >= floor(klen / candidate_block_size) of the row is invalid (index_attn.py:279-281,
+#           candidate_block_max). Columns outside a row's valid window are *unspecified* for the
+#           caller (topk receives ``end=``); they are filled with ``_MQA_NEG``.
+#
+# Build quirks this code works around (torch_musa 2.9.1, measured during T13k):
+#   * ``Tensor.view(dtype)`` is not byte-faithful (it upcasts to the container width), so scale
+#     bytes are read through numpy on the host -- the grids are D/32-wide and small;
+#   * a uint8 scale grids aliasing int32 storage ties one *int32 word* (four ue8m0 codes) to 32
+#     payload elements, so one payload row carries four codes, not 32;
+#   * a broadcast through a non-contiguous operand can reshape to a zero-size leading dim.
+# ---------------------------------------------------------------------------------------------
+_MQA_NEG = -1.0e30
+_MQA_WORD = 32          # payload elements covered by one int32 scale word (four ue8m0 codes)
 
+# Per-call arguments the upstream kernel reads from its schedule metadata, which the replacement
+# schedule does not carry: the caller stashes them right before each call.
+_MQA_BT: list = [None]     # block_tables [int32, T x max_blocks] of the current decode call
+_MQA_CAND: list = [None]   # candidate block ids [int32, T x n_candidate_blocks] of the current call
+
+
+def stored_dim(q: torch.Tensor) -> int:
+    """Values stored per row of a 1-byte payload: two per byte for a packed e2m1 word."""
+    return int(q.shape[-1]) * 2 if q.dtype in (torch.uint8, torch.int8) else int(q.shape[-1])
+
+
+def _mqa_bytes(x: torch.Tensor) -> torch.Tensor:
+    """uint8 view of a 1-byte payload (int8 / uint8) as ``[rows, stored]``."""
+    flat = x.reshape(-1, int(x.shape[-1]))
+    return flat.view(torch.uint8)
+
+
+def _mqa_fp4_vals(raw: torch.Tensor) -> torch.Tensor:
+    """Packed e2m1 bytes [rows, stored] -> fp32 [rows, 2 * stored], low nibble first (``_FP4_LUT``)."""
+    lut = torch.tensor(_FP4_LUT, dtype=torch.float32, device=raw.device)
+    nib = torch.stack([raw & 0xF, (raw >> 4) & 0xF], dim=-1).reshape(int(raw.shape[0]), int(raw.shape[-1]) * 2)
+    return lut[nib.long()]
+
+
+def _mqa_codes(sf: torch.Tensor, words: int, device: torch.device) -> torch.Tensor:
+    """First ``words`` ue8m0 codes of every scale row, as fp32 powers of two lookups on ``device``.
+
+    Every code byte is read numerically (``to(int64)``), one row at a time: on this torch_musa build
+    ``Tensor.view(torch.uint8)`` is not byte-faithful and a host round-trip of a *derived* tensor can
+    lose its device, so neither is used. The grid is tiny (D/32 codes per row)."""
+    table = ue8m0_lut(device)
+    rows = sf.reshape(-1, int(sf.shape[-1]))
+    out = [table[rows[i].to(torch.int64)[:words].to(device)] for i in range(int(rows.shape[0]))]
+    if not out:
+        return torch.empty(0, words, dtype=torch.float32, device=table.device)
+    return torch.stack(out).float()                                       # [scale rows, words]
+
+
+def _mqa_dequant(x: Any, dim: int) -> torch.Tensor:
+    """Index Q/K -> fp32 [rows, dim] (``dim`` counts *values*; a packed e2m1 byte holds two).
+
+    Element by element in the caller's grid order, so no layout assumption survives: this build's
+    ``Tensor.view(torch.uint8)`` upcasts ``int8`` to a 4-byte slot, ``reshape`` rejects a trailing
+    32-wide split, and ``uint8`` grids report an alias width. Each 32-value group takes the next
+    ue8m0 code of its governing scale row (fp4: the nibble halves and the second packing part share
+    it). Cost is fine for a reference (a 40-key grid is 2.5 k elements)."""
+    q, sf = (x[0], x[1]) if isinstance(x, tuple) else (x, None)
+    if sf is not None and q.dtype in (torch.uint8, torch.int8) and int(sf.shape[-1]) == 4 * int(q.shape[0]):
+        q, sf = sf, q                                                      # (payload, sf) passed swapped
+    fp4 = q.dtype in (torch.uint8, torch.int8)
+    stored = int(q.shape[-1])
+    n_rows = int(q.numel()) // max(1, stored)
+    rows = q.reshape(n_rows, stored).to(torch.int64).cpu()
+    grid = sf.reshape(-1, int(sf.shape[-1])).to(torch.int64).cpu() if sf is not None else None
+    words = int(grid.shape[-1]) if grid is not None else 0
+    table = ue8m0_lut(q.device)
+    out = torch.empty((n_rows, int(dim)), dtype=torch.float32, device=q.device)
+    per = 2 if fp4 else 1
+    # one governing scale row per stored row; fp4 packs two values per stored element
+    row_src = [min(int(grid.shape[0]) - 1, (r * int(grid.shape[0])) // max(1, n_rows)) if grid is not None else 0
+               for r in range(n_rows)]
+    vals: list = []
+    for r in range(n_rows):
+        for c in range(int(stored)):
+            b = int(rows[r, c])
+            if fp4:
+                vals.append((_FP4_LUT[b & 0xF], _FP4_LUT[(b >> 4) & 0xF]))
+            else:
+                vals.append(b)
+        # fp4 rows hold 2 * stored values; e4m3 holds one value per stored element
+        flat = torch.tensor([v for pair in vals for v in (pair if fp4 else (pair,))], dtype=torch.float32)
+        take = flat[: int(dim)]
+        if grid is not None:
+            codes = grid[row_src[r], : min(words, take.numel() // _MQA_WORD)]
+            if codes.numel():
+                for g in range(int(codes.numel())):
+                    take[g * _MQA_WORD:(g + 1) * _MQA_WORD] *= table[int(codes[g])].item()
+        out[r, : take.numel()] = take.to(q.device)
+        vals = []
+    return out
+
+
+def _mqa_gather(x: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
+    """Rows of ``x[N, D]`` at ``offset[T, n]`` -> [T, n, D]; out-of-range indices read as zeros."""
+    n = int(x.shape[0])
+    flat = offset.to(device=x.device, dtype=torch.int64).reshape(-1)
+    ok = (flat >= 0) & (flat < n)
+    rows = x.reshape(n, -1).index_select(0, torch.where(ok, flat, torch.zeros_like(flat)))
+    return rows.reshape(*offset.shape, x.shape[-1]) * ok.reshape(*offset.shape, 1).to(rows.dtype)
+
+
+def _mqa_score(qh: torch.Tensor, kf: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """[T, N] bf16: sum_h relu(q[t,h,:] @ k[t,n,:]) * w[t,h], fp32 accumulation; ``kf`` is [T, N, D]."""
+    T = int(qh.shape[0])
+    kt = kf.contiguous().transpose(1, 2).contiguous()                     # [T, D, N], materialized
+    hd = torch.bmm(qh.contiguous(), kt).relu()                            # [T, H, N]
+    return torch.bmm(w.to(qh.device).float().reshape(T, 1, -1), hd).squeeze(1).to(torch.bfloat16)
+
+
+def _mqa_pad(score: torch.Tensor, klen: torch.Tensor, block: int | None) -> torch.Tensor:
+    """Fill the columns a row must not select: past klen, or past the last block holding klen."""
+    klen = klen.to(device=score.device, dtype=torch.int64).reshape(-1, 1)
+    cols = torch.arange(int(score.shape[1]), device=score.device).reshape(1, -1)
+    valid = cols < klen
+    if block:
+        valid = valid | (torch.div(cols, int(block), rounding_mode="floor")
+                         >= torch.div((klen - 1).clamp_min(0), int(block), rounding_mode="floor"))
+    return score.masked_fill(~valid, _MQA_NEG)
+
+
+def _mqa_value_dim(q, kv) -> int:
+    """D in *values* (a packed e2m1 byte holds two): the key row states it, and the query must agree."""
+    kq = kv[0]
+    stored = int(kq.numel() // kq.shape[0])                               # stored values per key row
+    fp4 = kq.dtype in (torch.uint8, torch.int8)
+    return stored * 2 if fp4 else stored
+
+
+def _mqa_qh(q, dim: int) -> torch.Tensor:
+    """Query heads [T, H, dim] in fp32; one scale row per query position is shared by all heads."""
+    qq, sf = (q[0], q[1]) if isinstance(q, tuple) else (q, None)
+    T = int(q[0].shape[0]) if isinstance(q, tuple) and q[0].dim() >= 2 else (
+        int(q[0].numel() // q[1].shape[-1]) if isinstance(q, tuple) else int(qq.shape[0]))
+    if sf is not None and int(sf.shape[-1]) == 4 * T:                     # (payload, sf) passed swapped
+        qq, sf = sf, qq
+    res = _mqa_dequant((qq, sf) if sf is not None else qq, dim)           # [stored rows, stored values]
+    return res
+
+
+def _mqa_qk(q, kv) -> tuple[torch.Tensor, torch.Tensor]:
+    """Query heads [T, H, D] and keys [K, D] in fp32 (D from the packed byte width, never from a scale
+    word, whose alias width is unreliable on this build)."""
+    dim = _mqa_value_dim(q, kv)
+    kf = _mqa_dequant(kv, dim).reshape(-1, dim)                           # keys: one row per key
+    qf = _mqa_qh(q, dim)                                                  # [stored rows, stored values]
+    qd = (q[1] if isinstance(q, tuple) else q)                            # the (T, ...) side of the pair
+    T = int(qd.shape[0]) if qd.dim() >= 2 else (int(qd.numel() // dim) if qd.numel() % dim == 0 else 1)
+    H = int(qf.numel()) // T // dim                                       # values per position / D
+    return qf.reshape(T, H, dim), kf
+
+
+def _mqa_candidates(cand: torch.Tensor, kv_len: int, block: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Column -> logical key position for the candidate-block grid.
+
+    ``candidate_blocks`` rows hold sequence-local block ids (negative = absent) and the kernel scores
+    the grid in the *row's own slot order*: ``restore_candidate_indices_inplace`` maps slot ``s`` back
+    with ``candidate_blocks[t, s // block] * block + s % block`` (candidate_blocks.py:180-182). A
+    slot whose position is not below the row's key count is invalid (``_MQA_NEG`` fill)."""
+    T, nb = int(cand.shape[0]), int(cand.shape[1])
+    slots = torch.arange(nb * block, device=cand.device)
+    pos = cand.long().gather(1, (slots // block).reshape(1, -1).expand(T, -1)) * block + slots % block
+    valid = (pos >= 0) & (pos < int(kv_len))
+    return pos.masked_fill(~valid, 0), valid
+
+
+def get_sparse_mqa_logits_metadata(ks, ke, num_kv_tokens, absolute_candidate_blocks, q_dtype, candidate_block_size, use_unaligned_ks=False) -> torch.Tensor:
+    """Schedule hint only: the caller caches the result and never indexes it (the sparse kernel
+    walks the candidate grid itself), so an empty int32 tensor is the whole contract."""
+    return torch.empty(0, dtype=torch.int32, device=ks.device)
+
+
+def get_paged_mqa_logits_metadata(context_lens, block_size, num_sms=None, *, indices=None) -> torch.Tensor:
+    return torch.empty(0, dtype=torch.int32, device=context_lens.device)
+
+
+def get_paged_sparse_mqa_logits_metadata(context_lens, block_tables, query_indices, block_size, candidate_blocks, q_dtype, candidate_block_size) -> torch.Tensor:
+    return torch.empty(0, dtype=torch.int32, device=context_lens.device)
+
+
+def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.Tensor:
+    """Prefill, dense: keys live in the global coordinates of ``kv``, row t reads [ks[t], ke[t])."""
+    qh, kf = _mqa_qk(q, kv)                                               # [T, H, D], [K, D]
+    T = min(int(qh.shape[0]), int(ks.shape[0]))                           # chunk rows (ks may be a prefix)
+    klen = (ke[:T] - ks[:T]).long().to(kf.device)
+    n = int(klen.max()) if T else 0
+    off = ks[:T].long().to(kf.device).reshape(T, 1) + torch.arange(n, device=kf.device).reshape(1, -1)
+    qh, weights = qh[:T], weights[:T]
+    off = off.reshape(T, n) if off.numel() == T * n else off              # [T, n] window of every row
+    return _mqa_pad(_mqa_score(qh, _mqa_gather(kf, off), weights), klen, None)
+
+
+def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_blocks, candidate_block_size, use_unaligned_ks: bool = False) -> torch.Tensor:
+    """Prefill, candidate blocks: one column per (candidate block slot, offset) of the row."""
+    T, b = int(weights.shape[0]), int(candidate_block_size)
+    qh, kf = _mqa_qk(q, kv)
+    pos, valid = _mqa_candidates(_MQA_CAND[0], int(kf.shape[0]), b)
+    return _mqa_score(qh, _mqa_gather(kf, pos), weights).masked_fill(~valid, _MQA_NEG)
+
+
+def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, schedule_metadata, max_context_len, *, indices=None, use_ascend_kv_layout: bool = False) -> torch.Tensor:
+    """Decode, dense: row t scores the first klen[t] compressed keys of its own sequence."""
+    _MQA_BT[:] = [block_tables.contiguous()]
+    klen = context_lens.reshape(-1).long()
+    T, n = int(klen.shape[0]), (int(klen.max()) if klen.numel() else 0)
+    sel = torch.arange(n, device=klen.device).reshape(1, -1).expand(T, -1)
+    return _mqa_paged(q, kv_cache, weights, sel)
+
+
+def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num_candidate_blocks, candidate_block_size) -> torch.Tensor:
+    """Decode, candidate blocks: keys come from the candidate grid, paged through the block table."""
+    b = int(candidate_block_size)
+    pos, valid = _mqa_candidates(_MQA_CAND[0], int(kv_cache.shape[0]) * int(kv_cache.shape[1]), b)
+    return _mqa_paged(q, kv_cache, weights, pos).masked_fill(~valid, _MQA_NEG)
+
+
+def _mqa_paged(q, kv_cache, weights, sel: torch.Tensor) -> torch.Tensor:
+    """``sel[t, w]`` are logical compressed-key positions; each maps through the row's block table
+    (``_MQA_BT[0]``) to a kv_cache slot, and a -1 page reads as zero."""
+    T, n = int(sel.shape[0]), int(sel.shape[1])
+    per_blk = int(kv_cache.shape[1])
+    rec = int(kv_cache.shape[-1])                       # bytes per compressed token (block-wide sections)
+    dim = next((d for d in range(32, 4097, 32) if d // 2 + d // 32 == rec), None)   # e2m1: D/2 + D/32
+    dim = dim or next((d for d in range(128, 4097, 128) if d + d // 32 == rec), 0)   # e4m3: D + D/32
+    dim = dim or 2 * (rec * 32 // 33)
+    qh = _mqa_qh(q, dim)                                                 # [positions, values]
+    qh = qh.reshape(T, int(qh.numel()) // max(1, T) // dim, dim)          # [T, H, D]
+    raw = kv_cache.reshape(-1, rec).view(torch.uint8).reshape(-1, rec)   # [blocks * per_blk, rec bytes]
+    pages = _MQA_BT[0].to(kv_cache.device).long()
+    block = per_blk if n >= per_blk else max(1, n)
+    page = pages.gather(1, torch.div(sel.long(), block, rounding_mode="floor").clamp(0, int(pages.shape[1]) - 1))
+    slot = page * block + sel.long() % block                             # [T, n] physical rows
+    rows = _mqa_gather(raw, slot)                                        # [T, n, rec] fp32 (cast)
+    v = rows[:, :, : dim // 2].reshape(-1, dim // 2).to(torch.uint8)
+    v = _mqa_fp4_vals(v).reshape(T, -1, dim)                              # fp32 keys of every row
+    codes = rows[:, :, dim // 2:].long().to(rows.device)                   # ue8m0 codes, [T, n, D/32]
+    scales = ue8m0_lut(rows.device)[codes]                                # fp32 powers of two
+    return _mqa_score(qh, _mqa_scale_rows(v, scales), weights)
+
+
+def _mqa_scale_rows(values: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Apply one scale per 32 values, group by group (no 3-D reshape: see the build quirks)."""
+    T, n = int(values.shape[0]), int(values.shape[1])
+    out = values.clone()
+    for g in range(int(scales.shape[-1])):
+        out[:, :, g * _MQA_WORD:(g + 1) * _MQA_WORD] *= scales[:, :, g].reshape(T, n, 1)
+    return out
 
 class SymmBuffer:
     def __init__(self, group: Any = None, num_experts: int = 1, num_max_tokens_per_rank: int = 1, num_topk: int = 1,

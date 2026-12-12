@@ -53,6 +53,18 @@ def _align_mqa_weights(weights: torch.Tensor) -> torch.Tensor:
     return aligned.copy_(weights)
 
 
+def _remember_candidate_blocks(candidate_blocks: torch.Tensor) -> None:
+    """MUSA reference shim (T13k): ``fp8_fp4_{,paged_}sparse_mqa_logits`` receive only
+    ``candidate_blocks.shape[1]`` and ``candidate_block_size``, not the block ids, because the
+    upstream kernel reads them from ``schedule_metadata`` returned by the ``*_metadata`` producers.
+    The replacement schedule carries no payload, so the producing call stashes the ids here. Every
+    row is re-produced before it is consumed (``_compute_prefill_p_sum`` ->
+    ``_get_sparse_prefill_metadata``; ``_get_decode_metadata`` -> ``_compute_decode_p_sum``)."""
+    from deepinfer.musa_ops.shims import deep_gemm_shim
+
+    deep_gemm_shim._MQA_CAND[0:1] = [candidate_blocks.contiguous()]
+
+
 class MQA(nn.Module):
     """The indexer of sparse attention: computes the relu(q@k)·weights logits and selects the topk compressed kv for each query"""
 
@@ -279,6 +291,7 @@ class MQA(nn.Module):
                 candidate_block_size,
                 **({} if PLATFORM.is_npu else {"use_unaligned_ks": True}),
             )
+        _remember_candidate_blocks(absolute_candidate_blocks)
         return sparse_cache[schedule_key]
 
     def _compute_prefill_p_sum(
@@ -397,6 +410,7 @@ class MQA(nn.Module):
             return dense_cache[self.ratio_key]
 
         assert compressed_block_size % candidate_block_size == 0, "candidate blocks must not cross KV cache pages"
+        _remember_candidate_blocks(candidate_blocks)
         schedule_key = (
             "decode",
             self.ratio_key,

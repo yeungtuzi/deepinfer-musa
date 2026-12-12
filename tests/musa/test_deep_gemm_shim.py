@@ -218,5 +218,5 @@ def test_probes_symmbuffer_placeholders_and_register(dev):
     dg.set_pdl(True); dg.use_deterministic_algorithms(True); dg.locality_domain.get_balanced_sm_locality_domains()
     idx, w = dg.bf16_mega_gate(torch.randn(3, 64, dtype=torch.bfloat16, device=dev), torch.randn(16, 64, dtype=torch.bfloat16, device=dev), num_topk=4)
     assert idx.shape == (3, 4) and idx.dtype == torch.int32 and w.shape == (3, 4)
-    with pytest.raises(NotImplementedError): dg.fp8_fp4_mqa_logits(None, None, None, None, None)
+    # T13k: ``fp8_fp4_mqa_logits`` is implemented; its numerics live in tests/musa/test_mqa_logits.py.
     reg = {}; dg.register(reg); assert reg["deep_gemm"] is dg
