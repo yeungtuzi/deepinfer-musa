@@ -800,3 +800,104 @@ work will return the same error"），后续 `musaFree` 必然复现 702 —— 
 3. `deep_ep_shim.py:185` 的 `order[dest[order] == _rank(...)]` 是 `nonzero` 宿主调用，与本轮的
    `kv_ops` 同类；若要减少宿主同步点，可改为 `argsort`/`index_select` 组合（本轮未改，避免混淆
    两个变量）。
+
+# 16. T13j：`deep_ep` 替身收口（单次 `all_gather` 交换）与门禁 fail-fast —— 2026-12-13
+
+工作区 `musa-port`，本轮从 `5172bdf` 起。范围：把 T13i 未提交的 `deep_ep` 改写收口（校验 →
+设备端测试 → 提交），再跑一次带硬上限的门禁。
+
+## 16.1 清噪
+
+- 删除 `&1`（root 属主 0 字节，写错的重定向产物）。
+- 删除根目录 `T13_FIRST_RUN.md` 副本（24 690 B，08:00 的旧版）；权威是 `docs/musa/T13_FIRST_RUN.md`（60 790 B）。
+  副本备份在 `notes/tmp_archive/T13_FIRST_RUN.root_copy.md`。
+- `notes/.t13*.py` 等 41 个临时脚本**归档**到 `notes/tmp_archive/`（不删除，T13c–T13h 的现场仍可追溯）。
+
+## 16.2 交换协议：一次 `all_gather_into_tensor` + 本地选取
+
+T13i 起 `dispatch`/`combine` 不再用 p2p 或 `all_to_all_single`：每 rank 把全部槽位按等长 padded 块打包，
+一次 `all_gather_into_tensor` 拿到所有 rank 的块，再本地选自己的行。原因（T13i 实测）：MCCL 的
+`checkSplitSizes`（`c10d/Utils.hpp:513`）按 dim0 行数校验元素数 split，旧写法立即被拒；per-rank 不等的
+split 走 `SendRecv` 路径，正是 T13h core dump 里那条未完成命令。
+
+本轮在该基础上修了三处缺陷：
+
+| # | 缺陷 | 修法 |
+|---|---|---|
+| 1 | `_exchange` 只返回本 rank 的块（`_unpack` 取 `rank*stride`），接收方永远拿不到对端行 | 返回整块 `(world*rows, ...)` 行视图，调用方用 `mine + rank*block_rows` 取对端行 |
+| 2 | fp8 路径 `index_select` 抛 `RuntimeError: IndexSelect unsupported!` | 所有 fp8 选择改走 `_gather_rows`（uint8 别名 gather） |
+| 3 | `mine` 在 `perm` 重排后未同步重排 | `mine = mine.index_select(0, perm)`，与 `owned` 对齐 |
+
+`pytest tests/musa/test_ep_dispatch_contract.py`（world=2）连跑 3 次 **7 passed**。
+
+## 16.3 `_all_to_all_back` 的语义（`sum(dim=0)` 为何在这里是对的）
+
+- 修前：`block.reshape(world, *shape).sum(dim=0)`；
+- 修后：同一表达式，但 `_exchange` 现在真给回整块，`sum(dim=0)` 才第一次真正生效。
+
+门禁的并行配置是 `--data-parallel-size 0 --context-parallel-size 1 --expert-parallel-size 8`：**没有数据并行**，
+所有 rank 持同一批 token、只有专家分片。此模型下每个 token 的 partial 求和正是它的结果。设备证据：
+
+- 8 个 rank 的 `out[0]` 精确等于 `4 * x[0]`；
+- 16 个 token 的 `out / (TOPK*x)` 比值全为 `1.00`。
+
+## 16.4 `world=8` 设备端测试
+
+`tests/musa/test_ep_dispatch_world8.py`（131 行）：`spawn` 8 进程 + 外部 60 s 截止，超时报出**哪些 rank 还活着**，
+而不是让 pytest 挂到机器的 launch 看门狗。路由非均匀：token 0 与末 token 全走 rank 0（末 rank 拥有 0 槽位，
+仍必须参与 gather），中间 token 一半走 rank 0、一半走另一 rank。参考值为恒等专家下的 `TOPK * x[t]`
+（`topk_weights` 在专家内部相乘，`mlp.py:440`，combine 不乘）。
+
+| 测试 | 结果 |
+|---|---|
+| `test_ep_dispatch_contract.py`（world=2） | **7 passed**，连跑 3 次稳定（51–52 s） |
+| `test_ep_dispatch_world8.py` 单独跑 | **1 passed, 1 xfailed**，连跑 4 次全过（32 s） |
+| 同上放 `tests/musa` 全量里跑 | **2 次里挂 1 次**：`world=8 did not finish in 60.0s: live=[0, 1]` |
+| `tests/musa`（2 卡，排除 3 个缺 `tile_kernels` 的采集错误） | **35 passed, 1 skipped, 1 xfailed**，除上述 world8 外无回归 |
+
+### 全量里偶发挂死（新证据，未定根因）
+
+`AssertionError: world=8 did not finish in 60.0s: live=[0, 1] -- a rank returned early and left the others in the collective`。
+单跑 4/4 通过，全量 2 次挂 1 次，总耗时 326 s（远超 60 s 截止），形状与 T13h 的 ~520 s 看门狗同类。
+已排除：残留进程（跑前 `ps` 干净）、单文件干扰（engram / flash_mla / hybrid_loader / torch_cuda_compat 组合均通过）、
+随机顺序（`-p no:randomly` 仍复现）。未定根因，记为 T13k 待办。
+
+与本轮改动无关的既有失败 2 条（stash 到 HEAD 后同样红）：
+`test_deep_gemm_shim.py::test_unpack_sf_matches_true_package_layout`、`test_shims.py::test_worker_base_imports_under_musa`。
+
+## 16.5 已知限制：EP 交换协议不携带 token 身份
+
+`dispatch` 只传槽位激活，不传 token id。因此**只有 `--data-parallel-size 0`（各 rank 同一批 token）**时
+`combine` 的跨 rank 求和才有意义；若将来开 `DP>0` 且各 rank 持不同 batch，同编号 token 不可区分，
+结果会串味（实测 `cos ≈ 0.735`）。
+
+- 影响面：仅 `DP>0` 部署；本次 EP8 共享 batch 不受影响。
+- 证据：`test_ep8_rank_local_batches` 标 `xfail(strict=False)`，开 DP>0 会立刻暴露而不是静默失败。
+- 若要支持：给槽位附加全局 token id（改 wire format + 全量重验），列为 T13k 待办。
+
+## 16.6 门禁（`GATE_HARD_CAP_S=120`）
+
+`scripts/t13d_gate.sh` 增加 `GATE_HARD_CAP_S`（缺省 120 s，`0` 关闭）：到点先对每个 rank 发 `SIGABRT` 让
+`faulthandler` 把栈写进 rank 日志，等 10 s 落盘，再停 runner；与原有 `WALL`（720 s）路径分开报。
+
+| 次 | 结果 | 根因 |
+|---|---|---|
+| 1 | 120 s 硬上限截断 | `torch.distributed.DistNetworkError: ... port: 29560, EADDRINUSE` —— 上一次试跑留下的 10 个 `PPid=1` 孤儿 spawn 进程占着端口 |
+| 2（清理后） | 120 s 硬上限截断，**rank 0 在 10 s 就以 `code=1` 退出** | `NotImplementedError: deep_gemm.fp8_fp4_mqa_logits pending T10b/P5`（`deep_gemm_shim.py:271`），8 个 rank 里 7 个同样报此错 |
+
+第 2 次的 rank 0 日志：`[T13D] rank 0 EXIT code=1 wall=10.0s`，栈顶到
+`deepseek_vl.py:234 → deepseek.py:384 → ... → deep_gemm.fp8_fp4_mqa_logits`。父进程停在 `do_wait`（子进程都已退出）。
+
+结论：**门禁未通过，首个未完成命令是 `deep_gemm.fp8_fp4_mqa_logits` 的桩未实现**，与本轮的 `deep_ep`
+交换改动无关（本轮改动只影响 EP>1 的 dispatch/combine，而失败发生在其之前的前向路径）。阶段 2 未执行。
+
+## 16.7 提交
+
+- `3814adc` T13j: gate fail-fast — `GATE_HARD_CAP_S`（单独提交，便于回滚）
+- `3c17e9a` T13j: deep_ep EP>1 via single all_gather（shim + world8 用例）
+
+## 16.8 下一步（未做）
+
+1. 实现 `deep_gemm.fp8_fp4_mqa_logits`（T10b / P5 的前置），否则 EP8 前向在 MLA 之前就到不了 MoE。
+2. 定位"全量里偶发挂死"：需一次挂死现场，抓 `live` 的 `wchan` / `/proc/<pid>/stack`。
+3. `DP>0` 支持需给交换协议加 token id（T13k）。
