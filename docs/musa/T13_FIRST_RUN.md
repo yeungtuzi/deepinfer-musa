@@ -687,3 +687,116 @@ RuntimeError: ... 随后 musaFree(rc=702) ×2 → Fatal Python error: Aborted
 - **未定案的旁证探针**：`notes/t13g_ep1.log`（EP=1 单卡跑同一入口）10 分钟内 RSS 停在 10.0 GB、
   CPU 3.9%、无新日志 ⇒ 卡在 EP1 的权重驻留（268.9 GiB routed experts 落单卡），**对本问题不判据**，
   不计入结论；下一轮若再用它需先给 EP1 的驻留策略。
+
+## 15. T13h：`MUSA_LAUNCH_BLOCKING=1` + 最小隔离，定位挂住的 kernel —— 2026-12-12
+
+### 15.1 表达式规模（先做，最便宜的判据）
+
+调用面参数：`model_runner.py:504` `num_blocks=33`；`scripts/t13_ep8_entry.py:73-75`
+`max_num_batched_tokens=4096`、`max_model_len=4096`、`max_num_seqs=1` ⇒ profiling 前向
+`total_k ≤ 4096`；`load_segments` 由 `csrc/engine/input_metadata/block_load_plan.cpp:append_paged_range`
+生成，每行覆盖 ≤ `block_size` 个目标 token。
+
+`scripts/probes/bench_kv_load.py`（容器内 `musa:0` 实测）：
+
+| 形状 | 笛卡尔网格元素 | 输出行 | 网格/输出 | 旧实现 | 新实现 |
+|---|---|---|---|---|---|
+| 门禁实际 `total_k=4096, bs=32`（整页前缀 4096 段） | 131072 | 4096 | 32× | 0.294 ms | 0.273 ms |
+| `bs=128` 同时刻 | 524288 | 4096 | 128× | 0.299 ms | 0.283 ms |
+
+结论：**元素数远小于 1e8**（32–128 倍浪费，亚毫秒），不构成替身实现的量级缺陷，也不可能是
+520 s 的来源。按题面判据（>1e8 判缺陷）不触发；仍按 O(n) 改（见 §15.4），但**不宣称**它修好了
+超时——见 §15.3。
+
+### 15.2 `MUSA_LAUNCH_BLOCKING=1` 门禁：挂住的 kernel 与 520 s 的来源
+
+`scripts/t13h_launch_blocking.sh`（新增，`MUSA_LAUNCH_BLOCKING=1` + 每 rank 日志）以 STAGE=1 跑真实
+EP8 入口（`notes/t13h_run1_stdout.log`、`notes/t13h_rank*.log`）：
+
+| 项 | 值 |
+|---|---|
+| 存活 | rank0 `wall=525.7s`（与 T13f 521.8 s、T13g2 523.6 s、T13h 复跑 525.3 s 同一常数） |
+| rank1 栈顶（各 rank 一致） | `deep_ep_shim.py:185 owned = order[dest[order] == _rank(self.group)]` → `RuntimeError: NonzeroOut MUDNN failed in: Run` → `what(): MUSA error: the launch timed out and was terminated` |
+| 首个未完成 kernel（core dump） | stream 61 `Command Dispatch` → `imcclDevKernel_SendRecv<ArgsStorage<4096>>`；其余 rank 为 stream 0 `Command Barrier` |
+| 静态确认 | `musaDeviceGetAttribute(0, 17)` = **1**（`MU_DEVICE_ATTRIBUTE_KERNEL_EXEC_TIMEOUT`，`musa.h:707`）⇒ 本平台有**单次 launch 看门狗**；`MUSA_ERROR_LAUNCH_TIMEOUT=702` 即该看门狗报错（`musa.h:2746-2756`） |
+
+即：Python 栈（T13g2 的 `kv_ops.py:111`、T13h 的 `deep_ep_shim.py:185`）都是"下一个进 MUSA 的 host
+调用"，**真正未完成的是 MCCL `SendRecv`**。`kv_ops` 的改写改变了宿主侧栈，但失败点、存活时长、
+core 里的 kernel 名都没变（T13h 复跑：`NonzeroOut` 落在 `deep_ep_shim.py:185`，rank0 `EXIT wall=525.3s`，
+8 个 core 全为 stream 61 `SendRecv` / stream 0 `Barrier`）。
+
+~520 s 常数的来源：**没有找到写成 520 s 的命名默认值**。容器内无 `*_TIMEOUT` 环境变量
+（`env | grep -i timeout` 空），`DEEPINFER_GLOO_TIMEOUT` 默认 14400 s（`deepinfer/environ.py:113`），
+`DEEPINFER_MULTI_MODAL_WORKER_TIMEOUT` 1800 s。宿主 `/sys/module/mtgpu/parameters/` 有
+`watchdog_timeout_ms=5000`、`mtgpu_sched_job_hang_limit_ms=-1`、`WatchDogThreadsTimeOut=0x2710`；
+其中**没有**等于 520 s 的值。core dump 的 `ExceptionType` 全为 `ContextSwitchTimeout`，`Schedule Info`
+只给 `ccbToken` / 页表根 / 进程号，不含时限。⇒ 结论：520 s 是"看门狗累积到报错"的实测值，
+与 MCCL 自身默认超时（MCCL 2.28.9，未暴露配置）或运行时内部判据相关；目前**只有实测常数，
+没有可引用的默认值出处**，记作未决。
+
+`musaFree rc=702`：`launch timeout` 之后进程进入不一致状态（`musa.h:2750-2752` 原文："further MUSA
+work will return the same error"），后续 `musaFree` 必然复现 702 —— 它是**结果**，不是原因。
+
+### 15.3 最小隔离探针（`scripts/probes/probe_mccl_hang.py`）为何没能独立复现
+
+目的：跳过 gate，在裸进程里起 MCCL 组并 `all_reduce` 一个设备张量，看能否复现"launch timeout"。
+结果（已记入脚本 docstring，避免下轮重做）：
+
+| 尝试 | 现象 |
+|---|---|
+| 裸 `torch_musa` + `init_process_group("mccl")` | `MCCLUtils.cpp:48 invalid usage` |
+| `import deepinfer` + `deepinfer.PLATFORM`（桥接 `torch.cuda`）+ gloo 默认组 + `new_group(mccl)` | 同上 |
+| world=1 | `all_reduce` 成功（0.33 s）、`nonzero` 成功 ⇒ 单卡张量路径正常 |
+| world=2/8（隔离卡） | `invalid usage`；开 `MUSA_LAUNCH_BLOCKING=1` 后同一处变成 `unhandled musa error`；预先建 60 条流不改变结果 |
+| `IMCCL_DEBUG=INFO` | 无 stderr 诊断输出 |
+
+⇒ 引擎里 MCCL 能工作（gate 跑到了 MoE 的 `all_to_all`），裸进程不能，说明还有 **`import deepinfer`
+之外的初始化**（`deepinfer.py:*` 的 MUSA 环境变量 / `userbuffer.py` 的对称缓冲 / `set_device` 时机）
+参与；本次没有把它拆出来。**"不等于复现"本身也是结论**：`invalid usage` 与 gate 的
+`launch timeout` 不是同一个失败模式，隔离探针不能当作 gate 的替身。
+
+### 15.4 修复：`kv_ops._load` 去掉"全笛卡尔积 + 掩码 + nonzero"
+
+在 `deepinfer/model_executor/layers/tilelang_ops/musa/kv_ops.py`：
+
+| 位置 | 旧 | 新 |
+|---|---|---|
+| 目标行 `dst_valid` | `(dst_offsets.unsqueeze(1) + arange(bs).unsqueeze(0))[valid]`（掩码 + `nonzero` 规约） | `_segment_dst_offsets`：`seg = searchsorted(cumsum(seg_lens), arange(total), right=True)` 后一行一次加法 |
+| 来源行 | `src_begins.unsqueeze(1) + arange(bs)`（`(num_segments, bs)` 网格）+ `[valid]` | `_segment_src_offsets`：同一次 `searchsorted` 复用，直接得到 `total` 行 |
+| 抓取 | `data[exp_blk, safe_off]` 维数为 `(segments, bs, …)`，再 `index_copy_(valid 过滤)` | `_gather_segments` 先 `reshape(-1)` 按 `total` 行抓取，行序即目标序，`index_copy_` 不再过滤 |
+
+语义等价性由 `tests/musa/test_tilelang_ops_musa.py::test_segment_row_helpers_match_cartesian_form`
+（4 组：128 整页 / 含缺页与半页尾 / 空段居中 / 目标乱序）逐元素对拍旧笛卡尔表单；
+`test_store_and_load_paged_kv_cache`（5 种 layout）保持 `torch.equal`。
+
+### 15.5 门禁复跑（`scripts/t13d_gate.sh`，`prefix=t13h2`）
+
+| 项 | 值 |
+|---|---|
+| 结果 | `runner_rc=1 timed_out=0`；rank0 `EXIT code=1 wall=525.3s` |
+| 栈顶 | 与 §15.2 相同：`deep_ep_shim.py:185` `NonzeroOut MUDNN failed` ← `what(): MUSA error: launch timed out` |
+| core | 8 个（`20:57:15`），7 个 stream 61 `imcclDevKernel_SendRecv`、其余 stream 0 `Command Barrier` |
+
+⇒ **门禁未通过**，断点已从 `kv_ops.py:111` 前移到 `deep_ep_shim.py:185`，但**失败模式与 kernel 未变**，
+存活时长仍在 520 s 常数上。阶段 2 未执行（无 `first_token_latency` / decode `ms/token`）。
+
+### 15.6 测试与清理
+
+- `MUSA_VISIBLE_DEVICES=0,1 pytest tests/musa -q` ⇒ **86 passed**（T13g 基线 81 + 5：新增
+  `test_segment_row_helpers_match_cartesian_form` 按 4 组形状参数化 + 1 条回归 = 86，`--collect-only`
+  复核 86；105 s）。首跑时残留进程导致
+  `test_ep_dispatch_contract` 3 红（已知现象，单文件 7 passed），清理后 86 passed。
+- 清理：首跑 8 孤儿（`resource_tracker`×1、`spawn_main`×7，均 `PPid=1`、`cwd=/h/deepinfer-musa`、
+  `wchan=pipe_read`，逐个 `kill -TERM` → `-KILL`）+ 8 个 core（`20:30:00`）；复跑 8 孤儿 + 8 core
+  （`20:57:15`）。清理后 `t13d_memcheck.py` ⇒ 8 卡 `0.59 GiB`（`over_1gib=0`）。
+- 提交：`f5e50dd`（kv_ops 改写 + 用例 + 两个探针 + launch-blocking 脚本）、`794016a`（探针记录）。
+
+### 15.7 下一步（未做）
+
+1. 520 s 常数的出处：在 MCCL 2.28.9 里找默认超时（`libmccl.so` 未暴露符号名），或用
+   `T13H_CREATE_STREAMS` 类探针把"第一条未完成的 MCCL 集合通信"与 wall time 对起来。
+2. 隔离探针补上 `import deepinfer` 之外的初始化（`userbuffer` 对称缓冲 / `set_device` 时机），
+   目标是让裸进程也能让 `all_reduce` 成功，再单独用 `MUSA_LAUNCH_BLOCKING=1` 复现 `SendRecv` 超时。
+3. `deep_ep_shim.py:185` 的 `order[dest[order] == _rank(...)]` 是 `nonzero` 宿主调用，与本轮的
+   `kv_ops` 同类；若要减少宿主同步点，可改为 `argsort`/`index_select` 组合（本轮未改，避免混淆
+   两个变量）。
