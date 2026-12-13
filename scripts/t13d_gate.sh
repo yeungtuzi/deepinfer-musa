@@ -23,8 +23,8 @@ HARD_CAP="${GATE_HARD_CAP_S:-420}"
 # `loading model`). Only the forward is bounded; its clock starts at the load-complete marker.
 STAGE_LOAD_S="${GATE_LOAD_CAP_S:-240}"
 STAGE_FWD_S="${GATE_FWD_CAP_S:-180}"
-LOAD_MARK=loading model costs
-FWD_MARK=Allocating temporary kvcache for profile run
+LOAD_MARK="loading model costs"
+FWD_MARK="Allocating temporary kvcache for profile run"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 PREFIX="${T13_LOG_PREFIX:-t13d}"
 LOG_DIR="$REPO_ROOT/notes"
@@ -69,7 +69,7 @@ while kill -0 "$RUNNER_PID" 2>/dev/null; do
   fi
   if [ -z "$loaded_at" ] && [ "$STAGE_LOAD_S" -gt 0 ] && [ $(( now - start_epoch )) -ge "$STAGE_LOAD_S" ] \
     && ! grep -qhm1 "$FWD_MARK" "$LOG_DIR/${PREFIX}_rank"*.log 2>/dev/null; then
-    stage="load"; hard_capped=1
+    hard_capped=1
     echo "[t13d_gate] LOAD stage exceeded ${STAGE_LOAD_S}s without a load-complete marker" >>"$STATUS"; break
   fi
   if [ "$now" -ge "$hard_deadline" ]; then
