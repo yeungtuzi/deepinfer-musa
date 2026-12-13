@@ -33,11 +33,14 @@ STATUS="$LOG_DIR/t13d_status_${PREFIX}_${STAMP}.txt"
 
 ulimit -c 0 || true
 mkdir -p "$LOG_DIR"
+# Rank logs from an earlier attempt under the same prefix would satisfy the load marker at t=0
+# (observed T13k6: load complete at +0s), so the staged clock starts from this run own files.
+rm -f "$LOG_DIR/${PREFIX}_rank"*.log
 
 # Each rank gets PYTHONFAULTHANDLER + fd-level redirection inside t13_entry_io.run_rank.
 export PYTHONFAULTHANDLER=1
 export T13_LOG_PREFIX="$PREFIX"
-export T13_FAULTHANDLER_SEC="${T13_FAULTHANDLER_SEC:-600}"
+export T13_FAULTHANDLER_SEC=120
 export T13_LOG_DIR="$LOG_DIR"
 
 echo "[t13d_gate] start=$STAMP wall=${WALL}s hard_cap=${HARD_CAP}s prefix=$PREFIX runner=$RUNNER"
