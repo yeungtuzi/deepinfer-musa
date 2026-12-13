@@ -497,22 +497,20 @@ def _mqa_key_blocks(n: int, block: int) -> int:
     return max(1, -(-int(n) // max(1, int(block))))
 
 
-def _mqa_topn(hd: np.ndarray, w: np.ndarray, b: int, best_i: np.ndarray, best_s: np.ndarray) -> None:
-    """Fold key block ``hd`` [T, H, b] into the running per-row top-``k`` (ascending)."""
+def _mqa_topn(hd: np.ndarray, w: np.ndarray, b: int, best_i: np.ndarray, best_s: np.ndarray) -> tuple:
+    """Fold key block ``hd`` [T, H, b] into the running per-row top-``k``; returns the new
+    ``(index, score)`` pair."""
     hd = np.maximum(hd, 0.0)
-    sc = np.einsum("thb,th->tb", hd, w, dtype=_MQA_F32, optimize=True)
+    sc = np.einsum("thn,th->tn", hd, w, dtype=_MQA_F32, optimize=True)
     kb = sc.shape[1]
     cand_s = np.concatenate((best_s, sc), axis=1)
-    cand_i = np.concatenate((best_i, np.arange(b * kb, b * kb + kb, dtype=np.int64)[None, :]
+    cand_i = np.concatenate((best_i, (b + np.arange(kb, dtype=np.int64))[None, :]
                              .repeat(sc.shape[0], axis=0)), axis=1)
-    k = best_i.shape[1]
+    k = best_i.shape[1] or _MQA_TOPK
     if cand_s.shape[1] > k:
         part = np.argpartition(-cand_s, k - 1, axis=1)[:, :k]
-        best_s[:] = np.take_along_axis(cand_s, part, axis=1)
-        best_i[:] = np.take_along_axis(cand_i, part, axis=1)
-    else:
-        best_s[:] = cand_s
-        best_i[:] = cand_i
+        return np.take_along_axis(cand_i, part, axis=1), np.take_along_axis(cand_s, part, axis=1)
+    return cand_i, cand_s
 
 
 def _mqa_score_blocks(qh: np.ndarray, keys: np.ndarray, w: np.ndarray, topk: int = _MQA_TOPK,
@@ -528,8 +526,8 @@ def _mqa_score_blocks(qh: np.ndarray, keys: np.ndarray, w: np.ndarray, topk: int
     best_s = np.zeros((T, 0), dtype=_MQA_F32)
     for b0 in range(0, N, int(block)):
         b1 = min(b0 + int(block), N)
-        _mqa_topn(np.einsum("thd,nd->thb", qh, keys[b0:b1], dtype=_MQA_F32, optimize=True),
-                  w, b0, best_i, best_s)
+        hd = np.einsum("thd,nd->thn", qh, keys[b0:b1], dtype=_MQA_F32, optimize=True)
+        best_i, best_s = _mqa_topn(hd, w, b0, best_i, best_s)
     order = np.argsort(best_i, axis=1)                       # ascending column, deterministic sum
     win_i = np.take_along_axis(best_i, order, axis=1)
     score = np.full((T, N), _MQA_F32(_MQA_NEG), dtype=_MQA_F32)
@@ -539,10 +537,11 @@ def _mqa_score_blocks(qh: np.ndarray, keys: np.ndarray, w: np.ndarray, topk: int
         if not sel[0].size:
             continue
         cols = np.unique(win_i[sel] - b0)                    # key rows this block must decode
-        hd = np.einsum("thd,nd->thb", qh, keys[b0 + cols], dtype=_MQA_F32, optimize=True)
+        hd = np.einsum("thd,nd->thn", qh, keys[b0 + cols], dtype=_MQA_F32, optimize=True)
         hd = np.maximum(hd, 0.0)
         local = np.searchsorted(cols, win_i[sel] - b0)
-        vals = np.einsum("thb,th->tb", hd[sel[0], :, local], w[sel[0]], dtype=_MQA_F32, optimize=True)
+        picked = hd[sel[0], :, local].reshape(-1, hd.shape[1])
+        vals = np.einsum("rh,rh->r", picked, w[sel[0]], dtype=_MQA_F32, optimize=True)
         score[sel[0], win_i[sel]] = vals
     return score
 
