@@ -63,11 +63,11 @@ def _dequant_2d_k(pay_ptr, sf_ptr, out_ptr, val_lut, sf_lut, rows, dim, pay_cols
 @triton.jit
 def _dequant_paged_kv_k(kv_ptr, out_ptr, val_lut, sf_lut, n_blk, blk_size, dim, pay_cols, sf_col_off,
                         stride_blk, stride_tok, stride_c, IS_FP4: tl.constexpr, BLOCK_C: tl.constexpr):
-    slot = tl.program_id(0)
+    slot = tl.program_id(0).to(tl.int64)
     if slot >= n_blk * blk_size:
         return
     base = tl.cast(kv_ptr, tl.pointer_type(tl.uint8)) + (slot // blk_size) * stride_blk + (slot % blk_size) * stride_tok
-    u8_sf, c = base + sf_col_off * stride_c, tl.arange(0, BLOCK_C)
+    u8_sf, c = base + sf_col_off * stride_c, tl.arange(0, BLOCK_C).to(tl.int64)
     m = c < pay_cols
     raw = tl.load(base + c * stride_c, mask=m, other=0).to(tl.int32)
     if IS_FP4:
@@ -78,6 +78,37 @@ def _dequant_paged_kv_k(kv_ptr, out_ptr, val_lut, sf_lut, n_blk, blk_size, dim, 
     else:
         s = tl.load(sf_lut + tl.load(u8_sf + (c // 32) * stride_c, mask=m, other=127).to(tl.int32), mask=m, other=1.0)
         tl.store(out_ptr + slot * dim + c, (tl.load(val_lut + raw, mask=m, other=0.0) * s).to(tl.bfloat16), mask=c < dim)
+
+
+@triton.jit
+def _dequant_paged_slots_k(kv_ptr, slots_ptr, out_ptr, val_lut, sf_lut, num_slots, total_slots, blk_size, dim,
+                           pay_cols, sf_col_off, stride_blk, stride_tok, stride_c,
+                           IS_FP4: tl.constexpr, BLOCK_C: tl.constexpr):
+    p = tl.program_id(0).to(tl.int64)
+    if p >= num_slots:
+        return
+    slot = tl.load(slots_ptr + p).to(tl.int64)
+    c = tl.arange(0, BLOCK_C).to(tl.int64)
+    valid_slot = (slot >= 0) & (slot < total_slots)
+    safe_slot = tl.where(valid_slot, slot, 0)
+    base = (
+        tl.cast(kv_ptr, tl.pointer_type(tl.uint8))
+        + (safe_slot // blk_size) * stride_blk
+        + (safe_slot % blk_size) * stride_tok
+    )
+    u8_sf = base + sf_col_off * stride_c
+    m = valid_slot & (c < pay_cols)
+    raw = tl.load(base + c * stride_c, mask=m, other=0).to(tl.int32)
+    if IS_FP4:
+        s = tl.load(sf_lut + tl.load(u8_sf + (c // 16) * stride_c, mask=m, other=127).to(tl.int32), mask=m, other=1.0)
+        v0 = tl.where(valid_slot, tl.load(val_lut + (raw & 0x0F), mask=m, other=0.0) * s, 0.0)
+        v1 = tl.where(valid_slot, tl.load(val_lut + ((raw >> 4) & 0x0F), mask=m, other=0.0) * s, 0.0)
+        tl.store(out_ptr + p * dim + c * 2, v0.to(tl.bfloat16), mask=(c * 2) < dim)
+        tl.store(out_ptr + p * dim + c * 2 + 1, v1.to(tl.bfloat16), mask=(c * 2 + 1) < dim)
+    else:
+        s = tl.load(sf_lut + tl.load(u8_sf + (c // 32) * stride_c, mask=m, other=127).to(tl.int32), mask=m, other=1.0)
+        v = tl.where(valid_slot, tl.load(val_lut + raw, mask=m, other=0.0) * s, 0.0)
+        tl.store(out_ptr + p * dim + c, v.to(tl.bfloat16), mask=c < dim)
 
 
 @triton.jit
@@ -254,6 +285,30 @@ def _dequant_paged_cache(kv_cache: torch.Tensor, dim: int) -> torch.Tensor:
             IS_FP4=is_fp4, BLOCK_C=max(16, triton.next_power_of_2(pay_cols)), num_warps=4, num_stages=2)
     return out
 
+def _dequant_paged_slots(kv_cache: torch.Tensor, slots_2d: torch.Tensor, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+    n_blk, blk_size, _, rec = kv_cache.shape
+    g = dim // _WORD
+    is_fp4 = rec < (dim + g)
+    pay_cols = min(dim // 2, rec - g) if is_fp4 else dim
+    e4m3_lut, e2m1_lut, sf_lut = _get_luts(kv_cache.device)
+    flat_slots = slots_2d.reshape(-1)
+    num_slots = int(flat_slots.numel())
+    out = torch.zeros((num_slots, dim), dtype=torch.bfloat16, device=kv_cache.device)
+    total_slots = n_blk * blk_size
+    if num_slots > 0 and pay_cols > 0 and total_slots > 0:
+        _dequant_paged_slots_k[(num_slots,)](
+            kv_cache, flat_slots, out, e2m1_lut if is_fp4 else e4m3_lut, sf_lut,
+            num_slots, total_slots, blk_size, dim, pay_cols, rec - g,
+            kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(3),
+            IS_FP4=is_fp4, BLOCK_C=max(16, triton.next_power_of_2(pay_cols)), num_warps=4, num_stages=2)
+    local_idx = torch.where(
+        slots_2d >= 0,
+        torch.arange(num_slots, dtype=torch.int32, device=slots_2d.device).view_as(slots_2d),
+        slots_2d,
+    )
+    return out, local_idx
+
+
 def _resolve_cand(schedule_metadata: torch.Tensor, candidate_blocks: torch.Tensor | None) -> torch.Tensor:
     if candidate_blocks is not None: return candidate_blocks
     if isinstance(schedule_metadata, torch.Tensor) and schedule_metadata.dim() == 2: return schedule_metadata
@@ -346,12 +401,12 @@ def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, s
     out = _alloc_out(T, w_out, max(0, klen_max), q_bf.device)
     if klen_max <= 0:
         return out
-    k_bf = _dequant_paged_cache(kv_cache, D)
     qidx = indices.reshape(-1) if indices is not None else lens
     has_qidx = indices is not None
     blk_size, bt_rows, bt_cols = int(kv_cache.shape[1]), int(block_tables.shape[0]), int(block_tables.shape[1])
-    for q0 in range(0, T, _Q_TILE):
-        q1 = min(q0 + _Q_TILE, T)
+    q_step = max(1, min(_Q_TILE, 65536 // max(1, min(klen_max, _K_TILE))))
+    for q0 in range(0, T, q_step):
+        q1 = min(q0 + q_step, T)
         tq = q1 - q0
         qidx_slice = qidx[q0:q1] if has_qidx else lens[q0:q1]
         for k0 in range(0, klen_max, _K_TILE):
@@ -361,8 +416,9 @@ def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, s
             _build_paged_idx_k[(tq, triton.cdiv(nk, 256))](
                 lens[q0:q1], block_tables, qidx_slice, idx, nk, k0, q0, blk_size, bt_rows, bt_cols,
                 lens.stride(0), block_tables.stride(0), block_tables.stride(1), HAS_QIDX=has_qidx, BLOCK_N=256)
-            _run_indexed_score(q_bf[q0:q1], k_bf, w[q0:q1], idx, out[q0:q1, k0:k1])
-            del idx
+            k_local, local_idx = _dequant_paged_slots(kv_cache, idx, D)
+            _run_indexed_score(q_bf[q0:q1], k_local, w[q0:q1], local_idx, out[q0:q1, k0:k1])
+            del k_local, local_idx, idx
     return out
 
 
@@ -376,14 +432,15 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num
     N = nb * B
     if T == 0 or N == 0:
         return torch.empty((T, N), dtype=torch.bfloat16, device=q_bf.device)
-    k_bf = _dequant_paged_cache(kv_cache, D)
     bt = block_tables if block_tables is not None else cand
     use_bt = block_tables is not None
-    blk_size, total_slots = int(kv_cache.shape[1]), int(k_bf.shape[0])
+    blk_size = int(kv_cache.shape[1])
+    total_slots = int(kv_cache.shape[0]) * blk_size
     bt_rows, bt_cols = int(bt.shape[0]), int(bt.shape[1])
     out = torch.empty((T, N), dtype=torch.bfloat16, device=q_bf.device)
-    for q0 in range(0, T, _Q_TILE):
-        q1 = min(q0 + _Q_TILE, T)
+    q_step = max(1, min(_Q_TILE, 65536 // max(1, min(N, _K_TILE))))
+    for q0 in range(0, T, q_step):
+        q1 = min(q0 + q_step, T)
         tq = q1 - q0
         for k0 in range(0, N, _K_TILE):
             k1 = min(k0 + _K_TILE, N)
@@ -392,8 +449,9 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num
             _build_paged_sparse_idx_k[(tq, triton.cdiv(nk, 256))](
                 cand[q0:q1], bt, idx, nk, k0, q0, nb, B, blk_size, total_slots, bt_rows, bt_cols,
                 cand.stride(0), cand.stride(1), bt.stride(0), bt.stride(1), USE_BT=use_bt, BLOCK_N=256)
-            _run_indexed_score(q_bf[q0:q1], k_bf, w[q0:q1], idx, out[q0:q1, k0:k1])
-            del idx
+            k_local, local_idx = _dequant_paged_slots(kv_cache, idx, D)
+            _run_indexed_score(q_bf[q0:q1], k_local, w[q0:q1], local_idx, out[q0:q1, k0:k1])
+            del k_local, local_idx, idx
     return out
 
 
