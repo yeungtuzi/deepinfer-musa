@@ -30,6 +30,17 @@ STAGE = int(os.environ.get("STAGE", "2"))
 PROMPT = os.environ.get("PROMPT", "请用一句话介绍你自己")
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "16"))
 EP, CP = 8, 1
+# T13k7: entry width. The upstream indexer asserts ``candidate_topk_blocks <= ceil(p_sum_w / block)``
+# (refs 8b16149 index_attn.py:213; local :262) with 2048 blocks x 8 from the model config, so the
+# profiling row's *p_sum* must be at least 16384 columns wide. p_sum width =
+# min(seqlen_q / CP, compute_chunk_size) and compute_chunk_size is derived from
+# DEEPINFER_INDEX_ATTN_MEMORY_LIMIT (index_attn.py:151, capped at 8192); any limit that reaches the
+# cap needs > 2.69 GiB, the KV headroom one card has left after the weights reserve (T13k6: 77.224 of
+# 79.912 GiB). A single 128 GiB card therefore cannot satisfy the assert by width alone — see
+# docs/musa/T13K3_CPU_LOGITS.md §12. The entry asks for the smallest config that would, so the
+# failure (if any) comes from the assert and not from a narrower-than-necessary profile row.
+SEQ_LEN = int(os.environ.get("T13_SEQ_LEN", "32768"))
+os.environ.setdefault("DEEPINFER_INDEX_ATTN_MEMORY_LIMIT", str(5 * 2**30))
 
 
 def _devices() -> list[str]:
@@ -70,8 +81,8 @@ def main(dp_size: int, dp_rank: int) -> None:
         chunked_prefill=True,
         decode_sequence=False,
         disable_log_stats=True,
-        max_num_batched_tokens=4096,
-        max_model_len=4096,
+        max_num_batched_tokens=SEQ_LEN,
+        max_model_len=SEQ_LEN,
         max_num_seqs=1,
         gpu_memory_utilization=0.90,
         lookahead_tokens=0,

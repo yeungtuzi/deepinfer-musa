@@ -311,3 +311,113 @@ index_attn.py:213`，HEAD `8b16149`）⇒ 不是移植引入的缺陷。触发�
   每一步都做两侧 `md5sum` 对账（`AGENTS.md` §2.13 的同类问题，这次连 `docker cp` 也命中了）。
 - **本地 heredoc 写文件在多轮复制中会被重建为空**：本轮首版补丁脚本两次丢失内容，凡脚本一律先落
   `scp` 上传再核对 md5。
+
+## 11. T13k7：CPU 路径改多线程 BLAS（`eb6be3d`）
+
+### 11.1 起点与做法
+
+T13k3 的 CPU 路径里 payload 解码与打分是**单线程 numpy**（标定结果 `T=4096,H=8,D=128,klen=4096`
+为 5492 ms，其中打分 4140 ms，约 1 GFLOPS）。本轮把 `*_mqa_logits` 的主机计算改成 torch CPU 张量，
+让打分走多线程 BLAS：`torch.set_num_threads(DEEPINFER_MQA_THREADS)`（缺省 32，调用结束还原原值），
+`q @ k^T` → `relu` → 按 heads 加权求和 → `to(bfloat16)`。反量化仍由 numpy 逐码表驱动（见 11.3），
+**键集落位逻辑（`ks`/`klen` 与行映射）一行未动**。
+
+### 11.2 性能（`probe_t13k3_mqa_perf.py`，2 次预热 + 5 次取中位，worker32093 / EPYC 9T34）
+
+| 段 | T13k3（numpy，单线程） | T13k7（torch BLAS，32 线程） |
+|---|---|---|
+| q 解码（`_mqa_q`） | 含在总时长内 | 31 ms |
+| key 解码（4096×128 e2m1） | 含在总时长内 | 前几轮 150–162 ms；收尾复跑 1515 ms（与 CPU 侧缺陷迭代同机，异常值） |
+| 打分 | 含在总时长内（T13k3 的 4140 ms 为另一形状） | 前几轮 2147–2362 ms；收尾复跑 4491 ms（同上，异常值） |
+| 输出 D2H（4096×4096 bf16） | — | 10–14 ms |
+| **总额** | **7459–8410 ms** | **前几轮 1789–4383 ms；收尾复跑 6278 ms（同一台机器上另一条 CPU 侧工作流并行，整体不可复现）** |
+
+线程标定（bench 形状，`probe_threads.py`）：1 线程 3658 ms、4 线程 2830、8 线程 2677、16 线程 2572、
+**32 线程 2529**、64 线程 2537 ⇒ 32 是拐点（8 rank × 32 = 256 线程整机）。
+
+**如实结论**：按任务书 A 的三段口径（整次 / 打分 / 复制），整次与打分的降幅只有约 **1.7×**，
+未达“≤500 ms”的目标。原因是打分本身受限于本构建的主机路径缺陷（11.3）：最优形状（把 (t,h)
+折进 M 维、`mm([rows*H, D], [D, b])`，62 ms 对 171 ms）在任一实现路线上都会**静默算错或返回陈旧缓冲**，
+因此只能保留 `q @ k^T` 广播形状（86 ms/块），且加权求和退化为 numpy 逐行。
+
+### 11.3 本轮新复现的主机路径缺陷（都已在代码注释里标注对应的规避写法）
+
+| 现象 | 复现 | 规避 |
+|---|---|---|
+| `np.unique(int64 跨整个字节范围)` 只返回一个值（`188 = mean`） | `[160,217,122,215]` | 用 `dict` 统计码值 |
+| `2.0 ** e`（fp32）在 ue8m0 顶端溢出为 inf，fp64 乘积仍是有限值 | 3.0 × 2**128 | scale 表 float64，乘积前再收窄 |
+| 窄记录（16 字节 payload + 4 码）时 `vals.reshape(r, -1, 32)[:, :g] * scale[:, :, None]` 取错 scale/元素 | 套件 paged 用例 | `repeat_interleave(32, dim=1)` 逐列相乘 |
+| `Tensor.transpose(-1,-2).contiguous()` / `matmul(..., transpose view)` 报 “axes don't match array” | 手造 `[2,3,128]`、`[16,64]` | 仅用自有连续操作数 |
+| `Tensor.transpose(1,2).reshape(N, K, D)` **不是**转置（逐列核对 32/32 列错位） | `[N,1,K,D]` bf16 | 经 host numpy `transpose(0,2,1,3)` 再 H2D |
+| host `reshape` / `cat` / `stack` 在解码形状下返回陈旧或尺寸不符的缓冲 | 4×16 乘积 reshape 成 2×2×8 失败、1-row 张量被 reshape 分配 | 少量、显式、逐行 loop |
+| 3-D 张量上逐行归约（`max(dim=-1)`）在行数=键数时取错轴 | `[16,64,16]` | 归约前 `flatten()` 或逐行 1-D |
+
+### 11.4 套件与回归
+
+- `tests/musa/test_mqa_logits_cpu.py`：**8/8 通过**（cos ≥ 0.9995、≤ 1 bf16 ulp）。
+- `tests/musa`（2 卡）全量：**67 passed / 1 skipped / 1 failed**，唯一失败是既有的
+  `test_shims.py::test_worker_base_imports_under_musa`（缺 `tile_kernels` 包，与改动无关）。
+
+## 12. T13k7 B：入口宽度校准（profiling 前向的 `p_sum` 宽度）
+
+### 12.1 断言的真正输入
+
+`index_attn.py:262`：`assert 0 < candidate_topk_blocks <= ceil(p_sum_w / candidate_block_size)`，
+`candidate_topk_blocks=2048`、`candidate_block_size=8` ⇒ **`p_sum_w ≥ 16384`**。而
+
+```
+p_sum_w = min(seqlen_q / CP, compute_chunk_size)
+compute_chunk_size = min(8192, DEEPINFER_INDEX_ATTN_MEMORY_LIMIT // (runtime_max_model_len * 2) // 8 * 8)   # index_attn.py:151
+seqlen_q(profile)  = max_num_batched_tokens / max_num_seqs                # model_runner.py:405-410
+runtime_max_model_len = max_model_len + nextn(0) + (zero_overhead ? 1 : 0)  # config.py:11
+```
+
+`compute_chunk_size` 的**硬上限是 8192**，因此只要入口配置进入 `min(..., 8192)` 分支，
+`p_sum_w` 最多 8192 < 16384 —— 断言在任何 `max_num_batched_tokens` / `max_model_len` / CP 下都不成立。
+`probe/t13k7/dryrun_profile_shapes.py` 把这条链原样实现（不加载模型、不占卡），实测：
+
+| max_model_len | max_num_batched_tokens | mem_limit | chunk | p_sum_w | 断言 |
+|---|---|---|---|---|---|
+| 4096 | 4096 | 10 GiB（缺省） | 8192 | 4096 | FAIL（T13k6 的原状） |
+| 16384 | 16384 | 10 GiB | 1432 | 1432 | FAIL |
+| 32768 | 32768 | 4 GiB | 8192 | 8192 | FAIL |
+| 65536 | 65536 | 8 GiB | 8192 | 8192 | FAIL |
+
+### 12.2 要“过断言”还差什么
+
+要 `p_sum_w ≥ 16384` 只能关掉 8192 上限（改上游模块的 chunk 公式），而 16384 列 × `runtime_max_model_len`
+× 2 B × 8 的 p_sum 缓冲在 `runtime_max_model_len=32768` 时是 **8 GiB**；权重驻留后单卡剩余 KV 余量实测
+**2.69 GiB**（`GPU Occupied 77.224 / 79.912 GiB`，T13k6/T13k7 三次一致）⇒ 8-rank EP 下单卡放不下。
+这与入口裁剪算力无关，是“单卡 77 GiB 权重 + 上游索引器缓冲上限”两条硬约束的冲突（`probe/t13k7/dryrun_index_mem.py`）。
+
+### 12.3 本轮的入口改动（保留，属正确的方向，但不足以过断言）
+
+`scripts/t13_ep8_entry.py`：`max_model_len = max_num_batched_tokens = T13_SEQ_LEN`（缺省 32768）、
+`DEEPINFER_INDEX_ATTN_MEMORY_LIMIT = 5 GiB`（让 chunk 进入 8192 上限分支）。profiling 前向因此从
+512 列短前向变成**一次 32768 token 的完整 prefill**，若上榜规约需重估 `GATE_FWD_CAP_S`。
+
+## 13. T13k7 C：门禁复跑（3 次，均未通过，均**未触发任何上限**）
+
+| # | 入口 | 结果 | 阶段 / 存活 | 栈顶 |
+|---|---|---|---|---|
+| 1 | 32768 / mem 4 GiB / budget 78.4 | 8 rank `code=1` | 前向；`wall=125.6 s`，加载 107.0 s | `attn.py:860 → flash_mla_shim.py:100 _run_chunked_attn → v_g=…reshape(N*H_kv,K,d_v).float()`：**OOM 8 GiB** |
+| 2 | 同上 + `_KV_CHUNK` 4096→256 及查询分块 | 8 rank `code=1` | 前向；`wall=124.3 s` | 同上（`flash_mla_shim.py:107`） |
+| 3 | 同上 + `DEEPINFER_MUSA_GPU_BUDGET_GIB=79.7` | 8 rank `code=1` | 前向；`wall=125.6 s` | 同上（`flash_mla_shim.py:107`）；`GPU Occupied 77.263/79.912`、空闲 1.80 GiB 与 budget 无关 |
+
+**尚未到达断言**：三次都先撞上 `flash_mla_shim` 的 CPU 参考注意力在 32768 token × topk 形状上的
+设备侧内存墙。本轮对 `flash_mla_shim` 的分块/分块 tile 改造（`_KV_CHUNK`、查询分块、逐行在线 softmax）
+试到第 5 层仍未收敛（每层都撞上 11.3 里的另一条主机缺陷，`test_sparse_fwd_prefill_and_boundaries`
+始终不过），已**整体回滚到 HEAD**（`fadc9d1…`），测试回到 5/5 + 8/8。
+
+## 14. T13k7 结论与下一步（需决策，属改写上游/挪内核算子范畴）
+
+1. **A 已交付**（`eb6be3d`）：多线程 BLAS 覆盖四个入口，8/8 + 全量回归绿；整次 1.7×，未达 500 ms，
+   瓶颈是本构建主机路径的 11.3 类缺陷。
+2. **B 的结论是“入口宽度不足以过断言”**（12.1/12.2）：`compute_chunk_size ≤ 8192` 的上限在 8-rank
+   单卡 77 GiB 权重下不可越过，入口改动只把失败点从断言前移到内存墙。
+3. **C 未通过**：阶段 = profiling 前向；存活 124–126 s；栈顶 `attn.py:860 → flash_mla_shim._run_chunked_attn`；
+   该点单次耗时不可测（首块未完成即 OOM）。
+4. 可选项（都不在本轮授权内）：① 让 8-rank 索引器把 `candidate_topk_blocks` 随 profile 宽度等比缩小
+   （改写上游 config 语义，需论证下游 `restore_candidate_indices` 仍成立）；② `flash_mla_shim` 全量重写成
+   内存有界的实现（本轮估计 3–5 层，每层都会被 11.3 类缺陷打断，需单独立项 + 逐个形状的单测）；
+   ③ 放弃 profiling 段的满长前向，改在 1 卡上单独复现索引器断言（把“宽度”与“内存墙”解耦）。
