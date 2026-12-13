@@ -133,3 +133,12 @@
   - 单进程：1 GiB 分配→del→`empty_cache()` 后 free 回到 baseline（+0.0 MiB；修复前 −1030 MiB）；11.18 GiB 表设备 `reserved/allocated` 增量 +0.0 MiB。
   - 门禁 `P4_LOG_PREFIX=t13t2`（8/8 rank 一致）：`non_torch` **28.97 → 3.11 GiB**、`kv_cache_size` **−17.31 → +8.55 GiB**、`# GPU blocks` **0 → 80480**；**仍未通过**，新阻断点 profile 前向 `prepare_v4_decode_metadata_tl` 在 MUSA 未实现（`tilelang_ops/musa/stubs.py:11`，参考实现 `prepare_v4_decode_metadata_ref` 同文件 :99）。
   - 测试 `tests/musa`（排除 world8）**134 passed**（基线 126）；文档 `docs/musa/T13T2_EMPTY_CACHE.md`。
+- [x] T13T2（deepseek, 81e38af/b024648）：`empty_cache`/`ipc_collect`/`memory_summary` 桥接到 `torch.musa`；5 处 `pin_memory=True` 改显式主机 + `pin_host_memory`；
+      **non_torch 28.97→3.11 GiB，kv_cache −17.31→+8.55 GiB，#GPU blocks 80480**；134 passed
+- [ ] T13U（deepseek，2026-12-13）：`musa/metadata_ops.py` 实现 `prepare_v4_decode_metadata_tl`（复用 `prepare_v4_decode_metadata_ref`）+
+      `copy_block_tables_tl` + `load_kv_index_tl`，`musa/stubs.py::_STUB_NAMES` 27→24；`tests/musa/test_decode_metadata_musa.py`（211 行）**19 passed**，
+      `tests/musa`（排除 world8）**143 passed**，2 红均既有（`test_ep_dispatch_contract` 既有失败、`test_engram_gather::test_gather_latency_k_rows` 全量并行超时、单跑过）。
+      **门禁未通过但已越过三项**：`P4_LOG_PREFIX=t13u p4.sh --run` ⇒ `runner_rc=1 timed_out=0`，8/8 `wall=166.9s`，加载 106.38 s / `vram_used=60.06 GiB`；
+      新停点 `attn.py:802 → :558 → index_attn.py:630 → :547`，`topk(..., return_value=False)[1]` ⇒ `TypeError: 'NoneType' …`，
+      根因 `musa_ops/shims/deep_select_shim/__init__.py:81` 在 `return_value=False` 时返回 `None`（替身契约缺陷，未改，避免与属主并发写文件）。
+      详见 `docs/musa/T13U_DECODE_METADATA.md`。
