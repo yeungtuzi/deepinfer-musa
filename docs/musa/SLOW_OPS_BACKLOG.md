@@ -8,7 +8,7 @@ P7 之前每一条都必须有 GPU 化计划或明确的降级说明。
 
 | # | 算子 / 入口 | 位置 | 引入轮次 | 当前实现 | 触发原因（实测依据） | 状态 |
 |---|---|---|---|---|---|---|
-| 1 | `fp8_fp4_mqa_logits`<br>`fp8_fp4_sparse_mqa_logits`<br>`fp8_fp4_paged_mqa_logits`<br>`fp8_fp4_paged_sparse_mqa_logits`<br>（含 3 个 `get_*_mqa_logits_metadata`）| `deepinfer/musa_ops/shims/deep_gemm_shim.py`（`# T13k3` 段） | T13k3 | 宿主机 NumPy fp64 参考实现：e4m3/e2m1 LUT 解码 + ue8m0 码 `2**(code-127)` 逐元素展开，`sum_h relu(q@k)·w`，结果仅 bf16 回传设备 | `AGENTS.md` §2.15 四条：设备侧 `view(float8)` 误读 0xBB–0xF7；float8 张量 `to(int32)` 按值重解释；逐元素 `reshape`/`index_select` 拼出的张量保留陈旧内容；`expand`+`reshape` 广播不可用。T13k2 已证明单点（payload / LUT / scale）各自正确而端到端 cos 0.02–0.70 | `to-be-GPU-ized`<br>P7 前处理 |
+| 1 | `fp8_fp4_mqa_logits`<br>`fp8_fp4_sparse_mqa_logits`<br>`fp8_fp4_paged_mqa_logits`<br>`fp8_fp4_paged_sparse_mqa_logits`<br>（含 3 个 `get_*_mqa_logits_metadata`）| `deepinfer/musa_ops/shims/deep_gemm_shim.py`（`# T13k3` 段） | T13k3 | 宿主机 NumPy fp64 参考实现：e4m3/e2m1 LUT 解码 + ue8m0 码 `2**(code-127)` 逐元素展开，`sum_h relu(q@k)·w`，结果仅 bf16 回传设备 | `AGENTS.md` §2.15 四条：设备侧 `view(float8)` 误读 0xBB–0xF7；float8 张量 `to(int32)` 按值重解释；逐元素 `reshape`/`index_select` 拼出的张量保留陈旧内容；`expand`+`reshape` 广播不可用。T13k2 已证明单点（payload / LUT / scale）各自正确而端到端 cos 0.02–0.70 | `to-be-GPU-ized`<br>P7 前处理<br>当前单次耗时 **5492 ms**（T=4096,H=8,D=128,klen=4096 dense fp8，T13k5 实测） |
 
 ## 1 号项的性能事实（T13k3 实测）
 
@@ -21,6 +21,8 @@ P7 之前每一条都必须有 GPU 化计划或明确的降级说明。
 | 输入 D2H（4 次 `_mqa_cpu`） | 0.75 ms（≈0.01%，4.7 MB ≈ 6 GB/s） |
 | 输出 H2D（32 MB 往返） | 24 ms |
 | 宿主机 numpy 计算 | 约 7.4 s（其中解码+打分链 ≈5.3 s，`keys[rows]` 花式索引复制 [4096,4096,128] fp64 ≈17 GB 约 2.1 s） |
+
+**T13k5 更新（`5c9dc34` fp32 + `c50b2af` 按 key 分块，同一口径重测）：整次 5492 ms**（↓26%）。分段：输入 D2H 0.6 ms / 输出 H2D 12.3 ms / 解码 41–45 ms / `keys[rows]` 复制 808 ms（fp32 后 [4096,4096,128] ≈ 8.6 GB）/ `_mqa_q` 365 ms / 打分 4140 ms。拷贝仍不是瓶颈，瓶颈是纯 NumPy 打分。目标 ≤4 s 未达成，剩余 1.5 s 需要按行 `end` 界定有效列的契约改动。
 
 拷贝不是瓶颈，瓶颈是 fp64 主机侧计算与索引复制。GPU 化时的下限参照：上游 CUDA 实现在同形状下是
 单 kernel 级别的工作量，本兜底比它慢 4 个数量级以上。

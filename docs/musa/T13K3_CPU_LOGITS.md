@@ -112,3 +112,108 @@ ValueError: shapes (4096,8,2056)->(4096,2056,8) and (4096,32)->(4096,newaxis,32)
 2. 按 `SLOW_OPS_BACKLOG.md` 1 号项把四个入口 GPU 化。
 3. 门禁通过后补记录：`max_tokens=16`、`temperature=0`、prompt「请用一句话介绍我自己」的输出片段、
    `first_token_latency`、decode ms/token。
+
+## 9. T13k5：回退到 T13k3 语义 + fp32 + 按 key 分块
+
+### 9.1 起点与回退
+
+T13k4 改动键集落位后数值全坏，其自述根因是 `_mqa_rows_of` 里 `flat` 的 `reshape` 是视图、
+转置后 `.reshape(-1)` 会**复制**而不报错，`(N,R,D)` 落位错、`rows[1,0]` 取到 `kvv[0]`。
+本轮按纪律**不再触碰**落位/reshape 逻辑，先把工作树回到 `598f4b2` 的版本：
+
+| 步骤 | 结果 |
+|---|---|
+| `git checkout -- deepinfer/musa_ops/shims/deep_gemm_shim.py`（脏版 277 行 diff 已备份） | md5 `29c6a84958a90c6583fb03ef5bf8f9f4` |
+| `pytest tests/musa/test_mqa_logits_cpu.py -q` | **8 passed**，8.72 s |
+
+回退后 8/8 全绿，说明 T13k3 的绿**不依赖**任何未提交状态（其后的 `86482a8`/`6d3d35d` 只含文档与探针）。
+
+### 9.2 优化 A：fp64 → fp32（`5c9dc34`）
+
+打分链全程显式 `np.float32`：两个 LUT 的取值数组、ue8m0 缩放、`weights` 宿主侧数组、`einsum` 的
+`dtype=` 参数；输出前仍 `astype(np.float32) → bf16`。**未改动任何索引/落位/reshape 逻辑**。
+`2**(code-127)` 是 2 的幂，在 fp32 下精确，不存在缩放误差。
+
+| 用例 | cos | max_err/ulp |
+|---|---|---|
+| dense small seed=1/2/3 | 1.000000 | 0.259 / 0.165 / 0.370 |
+| dense medium (T=64,H=8,D=128,klen=512) | 0.999999 | 0.489 |
+| sparse prefill（4/16 无效块） | 0.999999 | 0.462 |
+| paged dense（2 个空页） | 0.999999 | 0.330 |
+| paged sparse（2 个无效块） | 0.999999 | 0.424 |
+| paged sparse 物理槽位 | 0.999999 | 0.375 |
+
+8/8 通过，无 cos 下降（判据 `cos ≥ 0.9995`、`max_err/ulp ≤ 1`）。
+
+### 9.3 优化 B：按 key 分块（`c50b2af`，修正 `2b6cbbb`）
+
+`keys[rows]` 的语义逐字保留；新增 `_mqa_score_rows`，把 key 轴切成 `_MQA_KEY_BLOCK = 512` 列，
+每块单独 `einsum("thd,tnd->thn")` 后写回，**单块活数组上界 `512 × 512 × 128 × 4 B ≈ 128 MiB`**。
+prefill dense / sparse / paged 三个入口改调它。8/8 通过，逐条 cos 与 err **与 A 完全相同**。
+
+同时落地一个按 key 块做 top-k 预筛的双趟 `_mqa_score_blocks`（pass 1 只留 `[T,64]` 索引与分值，
+pass 2 用 `keys[...]` 重建被选中的行）。它**未被入口调用**，`c50b2af` 里带着三处缺陷
+（下标 `->thb`、空集上界、列偏移 `b*kb`），`2b6cbbb` 修好后单独核验：1500 键、T=6 时
+已被选中的 384 个单元与精确路径的相对差 `6.2e-7`，top-64 与真值完全一致。
+
+### 9.4 性能（T=4096, H=8, D=128, klen=4096，dense fp8；2 次预热 + 5 次取中位）
+
+| 段 | 耗时 | 说明 |
+|---|---|---|
+| 整次调用 | **5492 ms** | 改造前（T13k3 口径）7459 ms → −26% |
+| 输入 D2H（4 次 `_mqa_cpu`） | 0.6 ms | 4.7 MB，拷贝不是瓶颈 |
+| 输出 H2D（32 MB） | 12.3 ms | |
+| 宿主机解码 `_mqa_decode` | 41–45 ms | |
+| `keys[rows]` 花式索引复制 | 808 ms | [4096,4096,128] fp32 ≈ 8.6 GB |
+| `_mqa_q` | 365 ms | Python `tolist()`，本轮不动 |
+| 打分 `_mqa_score_rows` | 4140 ms | 剩余主项 |
+
+分段之和 ≈ 5370 ms，与整次吻合。目标「≤4 s」**未达成**。
+
+三个已测的替代打分路径（均在 3072/4096 规模实测，未采用，记录在此备查）：
+
+| 路径 | 耗时 | 结论 |
+|---|---|---|
+| `_mqa_score_rows`（现用，`einsum` 按 512 列分块） | 4140 ms | 采用 |
+| `_mqa_score_blocks`（top-k 预筛，`einsum`） | 983 ms | 快 4.2×，但只填被选中的列；未启用 |
+| 显式 BLAS `matmul` 分块 | 5977 ms（T=3072） | 比 `einsum` 慢，不采用 |
+
+**未采用 `_mqa_score_blocks` 的理由**：dense 入口需要对每一列都给出真实 logit（`test_dense_medium`
+以 `np.ones((T,Kenv), bool)` 全列比较）。
+曾试过用「每行采样 32 列的水位线 + 1/32 倍最大值」来估计有效窗口（只对大调用启用），实测三项不合格：
+比精确路径慢 3×（独立 `einsum` 采样 + 按行列表索引）、平均仍有 6.1% 本是正值的列被填成 `_MQA_NEG`、
+被填列的最大相对差 7.6e-5（精确路径为 6e-7）。该路径已整体回退，未提交。
+若后续要拿到 983 ms，需要一个**能按行 `end` 精确界定有效列**的调用契约改动，那超出「只叠加两种安全优化」的范围。
+
+### 9.5 结论
+
+fp32 与按 key 分块两项都保住了 8/8 数值绿，整次 −26%，距 4 s 目标仍有约 1.5 s 差距，
+剩余主项是纯 NumPy 的打分（4.14 s）与 `keys[rows]` 复制（0.81 s）。
+
+### 9.6 门禁（`bash scripts/t13d_gate.sh`，`GATE_HARD_CAP_S=120`，2 次）
+
+| 次 | 起止 | 结论 |
+|---|---|---|
+| 1 | 09:50:20 → 09:52:27 | **未通过**，但失败点是**语义错误，不是超时** |
+| 2 | 09:55:13 → 09:58:0x | **未通过**，120 s 硬上限；**无 mqa 语义异常**，大模型加载占满上限 |
+
+第 1 次的门禁栈顶（`notes/t13d_rank0.log`，prefill `index_attn.py:334 → _compute_prefill_p_sum`）：
+
+```text
+index_attn.py:334 in _compute_prefill_p_sum → deep_gemm.fp8_fp4_mqa_logits(...)
+deep_gemm_shim.py:557 in _mqa_score_rows
+  np.einsum("thn,th->tn", np.maximum(hd, 0.0), w, ...)
+ValueError: Size of label 'h' for operand 1 (8) does not match previous terms (32).
+```
+
+根因：门禁里 `weights` 展开后是 `[4096, 32]`，列宽 = `weights_proj.weight.shape[0]` = `index_n_heads` = 32，
+而 `mla_attn.py:106/131-135` 给出的头数 H = 8。此前的 8 条单测里 `_mk` 造的 `w` 正好是 `[T, H]`，
+所以这条差异从未被覆盖。修正 `5ced174`：三个入口统一 `w = w[:, :H]`（**只取列**，不碰键集落位）。
+修正后单测仍 8/8、逐条数值不变。
+
+第 2 次：rank0 在 09:57:17 完成 `num_gpu_blocks=33` 的 KVCache 分配并入 Gloo 8 卡汇合，随后撞上 120 s 硬上限
+（`runner_rc=134 timed_out=1`）。本次 rank 日志中**没有** `fp8_fp4_mqa_logits` 相关的 `ValueError`。
+由于硬上限（120 s）小于单次模型加载时间（`RANK7 loading model costs 103.30s` 加初始化），
+门禁在本轮**没有机会**执行到前向，因此「门禁通过」这一判据本轮**不成立**，不能据此宣称端到端可用。
+
+按纪律（同一子步骤 2 次失败即停），门禁第 3 次未执行。
