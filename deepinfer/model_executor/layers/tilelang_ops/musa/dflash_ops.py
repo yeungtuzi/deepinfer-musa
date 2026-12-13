@@ -112,3 +112,19 @@ def get_fused_dflash_get_input_tl(
         kv_index_out.copy_(kv_row)
 
     return _get_fused_dflash_get_input
+
+
+def confidence_head_fused_tl(n_embed: int, markov_rank: int, has_markov_emb: bool) -> Any:
+    """Factory for ``cuda/dflash.py:31``: ``sigmoid((x0 @ w0 + x1 @ w1) / temp)``, fp32 accumulate, out ``[n]``."""
+    del n_embed, markov_rank  # widths come from the tensors at call time
+
+    def _confidence_head_fused(
+        x0: torch.Tensor, x1: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, temp: Any
+    ) -> None:
+        # ``has_markov_emb`` (the factory flag) decides whether ``x1`` takes part, exactly like the kernel.
+        z = x0.float().matmul(weight[: x0.shape[1]].float()).reshape(-1)  # [n]
+        if has_markov_emb:
+            z = z + x1.float().matmul(weight[x0.shape[1]:].float()).reshape(-1)
+        out.reshape(-1).copy_((z / temp).clamp(-60.0, 60.0).sigmoid())
+
+    return _confidence_head_fused

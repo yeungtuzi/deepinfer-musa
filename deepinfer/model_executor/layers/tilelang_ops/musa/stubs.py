@@ -15,29 +15,12 @@ def _unavailable(name: str) -> Any:
 
 
 _STUB_NAMES = (
-    "compute_seqlens_k_zos_tl",
-    "confidence_head_fused_tl",
     "gather_engram_tokens_zos_tl",
-    "gather_input_ids_zos_tl",
     "replace_input_embeds_tl",
     "rgb_pad_to_patches_tl",
     "batch_downsample_tl",
-    "detect_outlier_and_abort_tl",
     "prepare_cp_mirror_tl",
     "yoco_cp_boundary_fused_tl",
-    "random_sampling_tl",
-    "prepare_verification_metadata_tl",
-    "expand_sampling_params_tl",
-    "map_lookup_tl",
-    "remap_draft_topk_tl",
-    "get_accept_result_tl",
-    "finalize_verification_tl",
-    "compute_seqlens_q_by_confidence_rates_tl",
-    "select_state_slice_tl",
-    "load_state_to_cache_tl",
-    "store_mtp_info_tl",
-    "apply_token_bitmask_by_step_inplace_tl",
-    "sum_smaller_probs_tl",
 )
 
 for _n in _STUB_NAMES:
