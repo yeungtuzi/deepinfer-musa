@@ -1,0 +1,15 @@
+    return self._topk_prefill(q_fp8or4, q_sf, weights, k_fp8or4, k_sf, input_metadata, cross_layer_runtime)
+  File "/h/deepinfer-musa/deepinfer/model_executor/models/v4_modules/index_attn.py", line 384, in _topk_prefill
+    p_sum = self._compute_prefill_p_sum(
+  File "/h/deepinfer-musa/deepinfer/model_executor/models/v4_modules/index_attn.py", line 334, in _compute_prefill_p_sum
+    return deep_gemm.fp8_fp4_mqa_logits(
+  File "/h/deepinfer-musa/deepinfer/musa_ops/shims/deep_gemm_shim.py", line 526, in fp8_fp4_mqa_logits
+    return _mqa_out(_mqa_score(qh[:T], keys[rows].reshape(T, n, -1), w), valid, qq.device)
+  File "/h/deepinfer-musa/deepinfer/musa_ops/shims/deep_gemm_shim.py", line 486, in _mqa_score
+    return np.einsum("thn,th->tn", np.maximum(hd, 0.0), w)
+  File "<__array_function__ internals>", line 180, in einsum
+  File "/usr/local/lib/python3.10/dist-packages/numpy/core/einsumfunc.py", line 1371, in einsum
+    return c_einsum(*operands, **kwargs)
+ValueError: operands could not be broadcast together with remapped shapes [original->remapped]: (4096,8,2056)->(4096,2056,8) (4096,32)->(4096,newaxis,32) 
+[T13D] VITALS_END pid=11849 ppid=1 card=0 VmPeak=91377828876 kB VmRSS=41023232 kB VmHWM=101548572 kB Threads=252
+[T13D] rank 0 EXIT code=1 wall=128.9s
