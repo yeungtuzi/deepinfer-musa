@@ -146,6 +146,6 @@ def test_sched_meta_register_and_not_implemented(dev):
     assert isinstance(defaultdict(fm.FlashMLASchedMeta)["k"], fm.flash_mla_interface.FlashMLASchedMeta)
     reg = {}; assert fm.register(reg) is fm and reg["flash_mla"] is fm
     with pytest.raises(NotImplementedError):
-        fm.flash_mla_with_kvcache(torch.randn((1, 1, 64, 512), dtype=torch.bfloat16, device=dev), torch.zeros((1, 16, 1, 288), dtype=torch.uint8, device=dev), indices=torch.zeros((1, 1, 4), dtype=torch.int32, device=dev), is_fp8_kvcache=True)
+        fm.flash_mla_with_kvcache(torch.randn((1, 1, 64, 512), dtype=torch.bfloat16, device=dev), torch.zeros((1, 16, 1, 304), dtype=torch.uint8, device=dev), indices=torch.zeros((1, 1, 4), dtype=torch.int32, device=dev), is_fp8_kvcache=True)
     with pytest.raises(NotImplementedError):
         fm.flash_mla_with_kvcache(torch.randn((1, 1, 64, 512), dtype=torch.bfloat16, device=dev), torch.zeros((1, 16, 1, 512), dtype=torch.bfloat16, device=dev))
