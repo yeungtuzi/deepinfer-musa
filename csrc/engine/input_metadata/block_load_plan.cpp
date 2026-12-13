@@ -2,6 +2,10 @@
 
 #include <algorithm>
 
+#include "host_options.hpp"
+
+using deepinfer::hostopts::host_pinned;
+
 BlockLoadPlanBuilder::BlockLoadPlanBuilder(int32_t source_block_size) : source_block_size_(source_block_size) {
     TORCH_CHECK_GT(source_block_size_, 0);
 }
@@ -47,7 +51,7 @@ void BlockLoadPlanBuilder::append_ring_range(int32_t src_block_id, int32_t token
 
 BlockLoadPlan BlockLoadPlanBuilder::build() const {
     const int64_t num_segments = static_cast<int64_t>(segments_.size());
-    auto load_segments = torch::empty({num_segments, 4}, torch::TensorOptions(torch::kInt32).pinned_memory(true));
+    auto load_segments = torch::empty({num_segments, 4}, host_pinned(torch::kInt32));
     auto *segment_data = load_segments.mutable_data_ptr<int32_t>();
     for (int64_t segment_idx = 0; segment_idx < num_segments; ++segment_idx) {
         const auto &segment = segments_[segment_idx];

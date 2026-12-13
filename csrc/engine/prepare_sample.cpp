@@ -1,6 +1,7 @@
 #include "prepare_sample.hpp"
 #include "utils.hpp"
 
+#include "input_metadata/host_options.hpp" // T13R: host_pinned() / host_to_device() (MUSA default device + host buffers)
 #include "input_metadata/prepare_tensor_input.hpp" // for YocoPrefillTruncationMode and pinned()
 
 #include <algorithm>
@@ -21,7 +22,9 @@ bool suppresses_eos(const SequenceMetadata &seq_metadata) {
     return seq_metadata.sampling.first_n_token_no_eos == 1 && seq_metadata.is_last_prompt_chunk();
 }
 
-void copy_to_default_device(torch::Tensor &tensor) { tensor = tensor.to(get_default_device(), /*non_blocking=*/true); }
+// T13R: hostopts::host_to_device() targets MUSA (PrivateUse1) with the dtype carried over; the
+// original .to(get_default_device()) went to torch::kCUDA, which this torch build rejects.
+void copy_to_default_device(torch::Tensor &tensor) { tensor = deepinfer::hostopts::host_to_device(tensor); }
 
 void copy_to_default_device(std::optional<torch::Tensor> &tensor) {
     if (tensor) {
