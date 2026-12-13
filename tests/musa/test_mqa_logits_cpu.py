@@ -227,29 +227,36 @@ def test_paged_with_empty_pages(dev):
 
 
 def test_paged_sparse_with_invalid_blocks(dev):
+    """A candidate block id ``bid < 0`` is excluded before any lookup (``mqa_logits_musa.py:157-168``,
+    T13N: ``tl.where((bid >= 0) & (slot >= 0) & (slot < total_slots), slot, -1)``; the block-table
+    branch masks ``bid >= 0`` too). Page 0 is a live block below, so a negative id that were read as
+    slot 0 would score. The stale contract this case used to assert (``-1`` == slot 0) predates T13N."""
     T, H, D, B, nb = 2, 2, 128, 4, 3
-    rec = D // 2 + D // 32
     q, _, qv, _, w, wf = _mk(T, H, D, 16, dev, 41, fp4=False)
     dg._MQA_DIM[0] = D
     pages = _paged_pages(np.random.RandomState(41), nb, B, D)
-    cache = torch.from_numpy(pages.reshape(nb, B, 1, rec).copy()).to(dev)
-    # candidate ids are cache slots (``convert_kv_index``): 4 = page 1 / offset 0, -1 = no block
-    cand = torch.tensor([[4, -1, 9], [-1, 8, 5]], dtype=torch.int32, device=dev)
+    cache = torch.from_numpy(pages.reshape(nb, B, 1, D // 2 + D // 32).copy()).to(dev)
+    cand = torch.tensor([[4, -1, 9], [-1, 8, 5]], dtype=torch.int32, device=dev)   # -1: excluded; 9: no page
     dg._MQA_CAND[0] = cand
     out = dg.fp8_fp4_paged_sparse_mqa_logits(q, cache, torch.from_numpy(wf).to(torch.bfloat16).to(dev),
                                              torch.empty(0, dtype=torch.int32, device=dev), cand.shape[1], B)
     c, n = cand.cpu().numpy().astype(np.int64), cand.shape[1] * B
-    slot = c[:, np.arange(n) // B] + np.arange(n) % B          # block id + offset within the block
-    ref, mask = np.zeros((T, n)), np.zeros((T, n), bool)
+    ref, absent = np.zeros((T, n)), np.zeros((T, n), bool)
     for t in range(T):
         for j in range(n):
-            if slot[t, j] < 0 or (slot[t, j] // B) >= nb:     # invalid block, or a page with no data
-                continue
-            ref[t, j] = _score(qv[t:t + 1], _key_of(pages[slot[t, j] // B, slot[t, j] % B], D), w[t:t + 1])[0, 0]
-            mask[t, j] = True
-    assert mask.any(), "no candidate block resolved"
-    cos, err = _cmp(out, ref, mask)
-    print(f"[T13k3] paged sparse (2 invalid blocks) cos={cos:.6f} max_err/ulp={err:.3f}")
+            slot = int(c[t, j // B]) + j % B
+            absent[t, j] = int(c[t, j // B]) < 0 or slot // B >= nb
+            if not absent[t, j]:
+                ref[t, j] = _score(qv[t:t + 1], _key_of(pages[slot // B, slot % B], D), w[t:t + 1])[0, 0]
+    assert absent.sum() == 2 * B + 1, absent.sum()               # whole blocks: 2 x id -1, 1 x id 9
+    rows = [[float(v) for v in row] for row in out.float().cpu().tolist()]
+    excluded = [rows[t][j] for t in range(T) for j in range(n) if absent[t, j]]
+    assert len(excluded) == 2 * B + 1 and all(v < -1e29 for v in excluded), f"excluded ids score: {excluded[:8]}"
+    finite = np.array([[rows[t][j] > -1e29 for j in range(n)] for t in range(T)])   # validity off the output
+    assert not (finite & absent).any(), "an excluded id produced a finite score"
+    ts = torch.tensor([rows[t][j] if finite[t, j] else -1e30 for t in range(T) for j in range(n)], dtype=torch.float32)
+    cos, err = _cmp(ts, np.where(finite, ref, 0.0).reshape(-1), finite.reshape(-1))
+    print(f"[T13k3] paged sparse (2 negative + 1 past-end block excluded) cos={cos:.6f} max_err/ulp={err:.3f}")
     assert cos >= COS_MIN and err <= 1.0, (cos, err)
 
 
