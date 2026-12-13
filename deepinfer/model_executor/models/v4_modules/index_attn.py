@@ -65,6 +65,28 @@ def _remember_candidate_blocks(candidate_blocks: torch.Tensor) -> None:
     deep_gemm_shim._MQA_CAND[0:1] = [candidate_blocks.contiguous()]
 
 
+def _remember_index_head_dim(head_dim: int) -> None:
+    """MUSA reference shim (T13k2): the paged entries receive the KV cache alone, and ``rec`` bytes
+    per token do not state D (``index_head_dim // 2 + index_head_dim // 32`` has one solution only for
+    D a multiple of 32, and bookkeeping padding is indistinguishable). The caller states it instead
+    (``MQA.head_dim``, ``mla_attn.py:107``); the shim drops the value if the cache width disagrees."""
+    from deepinfer.musa_ops.shims import deep_gemm_shim
+
+    deep_gemm_shim._MQA_DIM[0:1] = [int(head_dim)]
+
+
+def _remember_paged_block_tables(block_tables: torch.Tensor | None) -> None:
+    """MUSA reference shim (T13k3): the dense paged entry gets the tables only in its own arguments,
+    which is enough, but a caller may batch several layers whose tables differ; publishing them from
+    ``MQA.forward`` keeps one call site responsible for every per-call argument the upstream kernel
+    takes from its schedule metadata instead of its arguments."""
+    if block_tables is None:
+        return
+    from deepinfer.musa_ops.shims import deep_gemm_shim
+
+    deep_gemm_shim._MQA_BT[0:1] = [block_tables.contiguous()]
+
+
 class MQA(nn.Module):
     """The indexer of sparse attention: computes the relu(q@k)·weights logits and selects the topk compressed kv for each query"""
 
@@ -444,6 +466,7 @@ class MQA(nn.Module):
     ) -> torch.Tensor:
         q_fp8or4, q_sf = q
         q_paged = (q_fp8or4.unsqueeze(1), q_sf.unsqueeze(1) if q_sf is not None else None)
+        _remember_index_head_dim(self.head_dim)
         if candidate_blocks is None:
             return deep_gemm.fp8_fp4_paged_mqa_logits(
                 q_paged,
@@ -570,6 +593,8 @@ class MQA(nn.Module):
 
         if PLATFORM.is_gpu:
             weights = _align_mqa_weights(weights)
+        _remember_index_head_dim(self.head_dim)
+        _remember_paged_block_tables(input_metadata.block_tables)
 
         if self.candidate_topk_cfg is not None:
             candidate_width = self.candidate_topk_cfg.topk_block

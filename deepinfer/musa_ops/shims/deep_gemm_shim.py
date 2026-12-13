@@ -8,9 +8,8 @@ Tier A - Complete Reference Implementations (8 + 1 alias):
 Tier B - Shape / Semantic Placeholders (11):
   Decomposed: bf16_mega_gate, bf16_mega_moe (EP=1), fp8_fp4_mega_moe (EP=1),
   get_sparse_mqa_logits_metadata, get_paged_mqa_logits_metadata, get_paged_sparse_mqa_logits_metadata.
-  Decomposed (T13k2, fp32 reference): fp8_fp4_mqa_logits, fp8_fp4_sparse_mqa_logits,
+  NotImplementedError: mega_mhc, fp8_fp4_mqa_logits, fp8_fp4_sparse_mqa_logits,
   fp8_fp4_paged_mqa_logits, fp8_fp4_paged_sparse_mqa_logits.
-  NotImplementedError: mega_mhc.
 Tier C - Probes / Constants / Buffers (11):
   SymmBuffer, get_theoretical_mk_alignment_for_contiguous_layout, set_mk_alignment_for_contiguous_layout,
   get_mk_alignment_for_contiguous_layout, get_block_m_for_mega_moe, get_tma_aligned_size,
@@ -268,7 +267,16 @@ def bf16_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l1_w
 def fp8_fp4_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l1_weights=None, shared_l2_weights=None, cumulative_local_expert_recv_stats=None, activation="swiglu", activation_clamp=None, fast_math=True) -> None: _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats, activation, activation_clamp, fast_math, True)
 def mega_mhc(x, residual, prev_pre_mix, post_mix, comb_res_mix, *, fn, mix_scales, mix_bases, hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters, rmsnorm_weight, rmsnorm_eps, rmsnorm_scale, new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16, y_fp8=None, y_gemm_sf=None, y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0) -> None: raise NotImplementedError("deep_gemm.mega_mhc is a placeholder pending P5 calibration")
 # ---------------------------------------------------------------------------------------------
-# T13k: the four ``*_mqa_logits`` entries + their three schedule-metadata producers.
+# T13k3: the four ``*_mqa_logits`` entries + their three schedule-metadata producers.
+#
+# Route: CPU/NumPy reference + H2D. The packed payload (e2m1 nibbles, e4m3 bytes, ue8m0 codes) is
+# read on the host, the whole score runs in numpy fp64, and only the bf16 result is copied back.
+# Reason (AGENTS.md §2.15, measured during T13k2): on this torch_musa build a device-side
+# ``view(float8)`` mis-reads codes 0xBB-0xF7, ``to(int32)`` on a float8 tensor *reinterprets by
+# value*, tensors assembled with element-wise ``reshape``/``index_select`` keep stale contents, and
+# ``expand``+``reshape`` does not broadcast. Every one of those steps is gone from this path; the
+# host precedent is ``HostEngramBuffer`` (CPU gather + H2D, green since T9b). ``to-be-GPU-ized``,
+# see ``docs/musa/SLOW_OPS_BACKLOG.md``.
 #
 # Contract read from the only caller (upstream 8b16149 ``models/v4_modules/index_attn.py``; the
 # upstream CUDA kernel is not in the tree, so nothing below is reconstructed from kernel memory):
@@ -278,8 +286,9 @@ def mega_mhc(x, residual, prev_pre_mix, post_mix, comb_res_mix, *, fn, mix_scale
 #   q       (q_q[T,H,D], q_sf[T,H,D/32]); decode passes q.unsqueeze(1) -> [T,1,H,D]. Row i is query
 #           row i of the chunk; a row scores *all* keys of its own sequence (MQA: no KV split).
 #   kv_cache uint8[n_blocks, block_size, 1, bytes_per_token], FP4_INDEX_KV_FORMAT (cache_common.py:
-#           block-wide sections, e2m1 D/2 bytes then ue8m0 D/32 bytes, no cast). Slot numbering is
-#           slot = block_tables[b] * block_size + offset, and a -1 table entry is an absent page
+#           token_interleaved=False and e2m1/scales 128/32: D/2 payload bytes then D/32 ue8m0 bytes
+#           per token record, block-aligned block stride). Slot numbering is
+#           slot = block_tables[b] * block_size + offset; a -1 table entry is an absent page
 #           (flash_mla_utils.convert_kv_index encodes the topk indices exactly this way).
 #   weights bf16[T,H]. index_attn.py:56 states the logits are ``relu(q@k) * weights``; relu applies
 #           per head before the weighted sum (symmetric weights cancel the seeded-bias reading in
@@ -290,321 +299,198 @@ def mega_mhc(x, residual, prev_pre_mix, post_mix, comb_res_mix, *, fn, mix_scale
 #           b >= floor(klen / candidate_block_size) of the row is invalid (index_attn.py:279-281,
 #           candidate_block_max). Columns outside a row's valid window are *unspecified* for the
 #           caller (topk receives ``end=``); they are filled with ``_MQA_NEG``.
-#
-# Build quirks this code works around (torch_musa 2.9.1, measured during T13k):
-#   * ``Tensor.view(dtype)`` is not byte-faithful (it upcasts to the container width), so scale
-#     bytes are read through numpy on the host -- the grids are D/32-wide and small;
-#   * a uint8 scale grids aliasing int32 storage ties one *int32 word* (four ue8m0 codes) to 32
-#     payload elements, so one payload row carries four codes, not 32;
-#   * a broadcast through a non-contiguous operand can reshape to a zero-size leading dim.
 # ---------------------------------------------------------------------------------------------
 _MQA_NEG = -1.0e30
 _MQA_WORD = 32          # payload values covered by one ue8m0 code
 
-# Per-call arguments the upstream kernel reads from its schedule metadata, which the replacement
-# schedule does not carry: the caller stashes them right before each call.
+# Per-call arguments the upstream kernel reads from its schedule metadata, which the empty
+# replacement schedule does not carry. ``index_attn.py`` stashes the candidate ids right before
+# every call that consumes them; block tables and the index head dim are only produced by the
+# decode path, so they are recorded by ``MQA`` itself (and by the decode call as a fallback).
 _MQA_BT: list = [None]     # block_tables [int32, T x max_blocks] of the current decode call
 _MQA_CAND: list = [None]   # candidate block ids [int32, T x n_candidate_blocks] of the current call
 _MQA_DIM: list = [None]    # index head dim of the current call (MQA.head_dim), else None
 
-
-def stored_dim(q: torch.Tensor) -> int:
-    """Values stored per row of a 1-byte payload: two per byte for a packed e2m1 word.
-
-    Kept for the probes only. Dense/sparse derive D from the *call-site* argument
-    (``MQA.head_dim``) and paged derives it from the cache record width; a 1-byte dtype does not by
-    itself say the payload is e2m1 (e4m3 is 1 byte holding one value)."""
-    return int(q.shape[-1]) * 2 if q.dtype in (torch.uint8, torch.int8) else int(q.shape[-1])
+_MQA_E4M3_EXP = (2.0 ** -7, 2.0 ** -6, 2.0 ** -5, 2.0 ** -4, 2.0 ** -3, 2.0 ** -2, 2.0 ** -1, 2.0 ** 0,
+                 2.0 ** 1, 2.0 ** 2, 2.0 ** 3, 2.0 ** 4, 2.0 ** 5, 2.0 ** 6, 2.0 ** 7, 2.0 ** 8)
+_MQA_E4M3_MIN_SUB = 2.0 ** -9
 
 
-# T13k2: query/key dequantization for the ``*_mqa_logits`` shim.
-#
-# The cache is e2m1 (``FP4_INDEX_KV_FORMAT``) and the query is quantized through the same cast
-# (``index_attn.py:112`` ``CastArgs.from_cache_format``), yet the entries are named ``fp8_fp4_*`` and
-# the dispatch keys on the payload dtype, so both widths are accepted: a 1-byte payload
-# (int8 / uint8 / e4m3) and 2-byte payloads are handled here.
-#
-# Grid order (asserted, never inferred from byte widths):
-#   q payload [T, H, d] (or [T, 1, H, d] for decode) + q_sf [T, H, d/32] ue8m0 codes;
-#   kv payload [K, d] (or [T * H * d] flat for the dense-prefill e4m3 path) + kv sf [K, d/32].
-# Values come from a 256-entry e4m3 LUT / 16-entry e2m1 LUT through ``index_select``; the ue8m0
-# scale is a gather on ``ue8m0_lut()``. No ``view(torch.uint8)`` of an int8 payload, no 2-D -> 3-D
-# reshape of a scale grid, no ``ldexp`` (all three are broken on this build).
-_MQA_E4M3_LUT: dict = {}   # str(device) -> 256-entry fp32 table
-
-
-def _mqa_e4m3_lut(device: torch.device) -> torch.Tensor:
-    """256-entry e4m3 value table. ``(b & 0x7F) << 20`` is the f32 bit pattern of the magnitude
-    (3-bit mantissa at f32 [22:20], 4-bit exponent at [30:23] with the same bias); the sign bit moves
-    to f32 bit 31. ``0x7F``/``0xFF`` are "out of range" in e4m3fn and are folded to zero.
-
-    Built on the host and only then moved: a ``torch.where`` on the device corrupts neighbouring
-    lanes of the result (T13k2: 0x38 read back as 0 on musa, correct on the host). The host table is
-    asserted against torch's own ``float8_e4m3fn`` -> fp32 cast for all 254 in-range codes, so the
-    LUT cannot drift from the dtype."""
-    key = str(torch.device(device))
-    table = _MQA_E4M3_LUT.get(key)
-    if table is None:
-        # Values are decoded from the byte layout by hand (e4m3fn: 1 sign, 4 exponent with bias 7,
-        # 3 mantissa, subnormals at 2**-6, 0x7F/0xFF out of range -> 0.0). torch's own float8 cast is
-        # *not* used as the oracle: it reports 0xBB as -1.375 on this build, which contradicts the
-        # layout and the formally specified e4m3fn semantics (T13k2).
-        b = np.arange(256, dtype=np.int64)
-        m = b & 0x7F
-        e, man = m >> 3, m & 0x7
-        val = np.where(e == 0, (man / 8.0) * 2.0 ** -6, (2.0 ** (e - 7)) * (1 + man / 8.0))
-        val = np.where(b & 0x80, -val, val).astype(np.float32)
-        val = np.where((m == 0x7F), 0.0, val).astype(np.float32)            # out of range -> 0.0
-        assert val[0x38] == 1.0 and val[0x3C] == 1.5 and val[0x7E] == 448.0 and val[0x01] == 2.0 ** -9
-        table = torch.from_numpy(val).to(device)
-        _MQA_E4M3_LUT[key] = table
-    return table
-
-
-def _mqa_is_fp4(pay: torch.Tensor, sf=None, dim: int | None = None) -> bool:
-    """e2m1 is recognised by its *code* dtype. The shim re-rows 1-byte payloads through ``int32``
-    (a 1-byte dtype view is not byte-faithful here), so a decoded grid can also be ``int32``; the
-    call sites decide by dtype before that re-row and pass the answer along."""
-    codec = getattr(pay, "_mqa_codec", None)
-    if codec is not None:
-        return codec == "e2m1"
-    if dim is not None:
-        # an e2m1 payload stores dim/2 bytes per row, an e4m3 payload dim: that is decidable from
-        # the width alone, also after the code bytes were widened to int32
-        return int(pay.shape[-1]) * 2 == int(dim)
-    return pay.dtype in (torch.uint8, torch.int8)
-
-
-def _mqa_payload(x, name: str) -> tuple[torch.Tensor, list, torch.Tensor | None]:
-    """``(payload, sf)`` -> contiguous 2-D payload ``[rows, stored]``, its shape list, and the sf grid.
-
-    1-byte payloads are read numerically (``int32``) so no dtype view is trusted; wider payloads keep
-    their dtype and are converted to fp32 *after* the scale is applied."""
-    pay, sf = (x[0], x[1]) if isinstance(x, tuple) else (x, None)
-    assert pay is not None, f"mqa_logits: {name} payload missing"
-    shape = list(pay.shape)
-    stored = int(shape[-1])
-    rows = int(pay.numel()) // max(1, stored)
-    src_fp8 = str(pay.dtype) in ("torch.float8_e4m3fn", "torch.float8_e4m3fnuz")
-    if src_fp8:
-        # code bytes, exact: ``view(uint8)`` of a float8 tensor is byte-faithful on this build
-        # (checked on the ascending 0..127 grid and on the multi-call path). Every *value* road
-        # (``to(int64)``/``to(float32)``/numpy of the fp8 dtype) reinterprets by value instead, and a
-        # value->code search is not injective (identical floats occur under several codes) -- T13k2.
-        pay = pay.contiguous().view(torch.uint8).contiguous()
-    if pay.dtype in (torch.uint8, torch.int8):
-        # ``to(int32)`` keeps the code arithmetically (a reinterpret would give 0xDC -> -24)
-        pay = pay.contiguous().reshape(rows, stored).to(torch.int32).contiguous()
-    # the *source* codec, so later stages never have to guess from a re-rowed width
-    pay._mqa_codec = "e4m3" if src_fp8 else None
-    return pay, shape, sf
-
-
-def _mqa_bitand(x: torch.Tensor, mask: int) -> torch.Tensor:
-    """``x & mask`` through the functional bitwise ops.
-
-    The operator forms are not reliable on this build (T13k2, host *and* device): ``i32 & 0x7FFFFFFF``
-    returned the sign bit set, and ``int32 >> 4`` returned ~0 for 0x10. ``bitwise_and`` /
-    ``bitwise_right_shift`` are correct on both, so every byte/nibble extraction goes through them."""
-    return torch.bitwise_and(x.to(torch.int32), torch.tensor(int(mask), dtype=torch.int32, device=x.device))
-
-
-def _mqa_e4m3_codes(pay: torch.Tensor) -> torch.Tensor:
-    """Payload ``[rows, dim]`` -> int64 e4m3 code bytes (the 256-entry ``_MQA_E4M3_LUT`` index).
-
-    The fp8 payload has already been decoded to its code bytes in ``_mqa_payload`` (the only exact
-    road: every device-side view/cast of an fp8 tensor reinterprets by value on this build)."""
-    return _mqa_bitand(pay, 0xFF).to(torch.int64).contiguous()
-
-
-def _mqa_values(pay: torch.Tensor, dim: int, device) -> torch.Tensor:
-    """Payload bytes ``[rows, stored]`` -> exact fp32 values ``[rows, dim]`` (e2m1 or e4m3).
-
-    e4m3 is decoded from the payload's *fp32* bits (a ``float8_e4m3fn`` -> ``float32`` cast keeps the
-    mantissa/exponent by value and is exact for all in-range codes; its bit layout then carries the
-    original code at [30:23], shifted by 20 from the e4m3 byte) and the *sign* is re-applied as a
-    bit XOR, because ``Tensor.view(uint8)`` and ``to(int64)`` both reinterpret an fp8 tensor by
-    value on this build (0x38 read back as 1). e2m1 goes through the 16-entry table on the nibble
-    index. Tables are gathered with ``index_select`` (a long-vector fancy index on a table overruns
-    here)."""
-    rows, stored = int(pay.shape[0]), int(pay.shape[1])
-    if _mqa_is_fp4(pay, dim=dim):
-        assert 2 * stored == dim, f"e2m1 payload holds {2 * stored} values/row but dim={dim}"
-        lut = torch.tensor(_FP4_LUT, dtype=torch.float32, device=device)
-        idx = pay.to(torch.int32)
-        lo = _mqa_bitand(idx, 0xF).reshape(-1)
-        hi = _mqa_bitand(torch.bitwise_right_shift(idx, torch.tensor(4, dtype=torch.int32, device=idx.device)),
-                         0xF).reshape(-1)
-        out = torch.empty((rows, dim), dtype=torch.float32, device=device)
-        out[:, 0::2] = lut.index_select(0, lo.to(torch.int64)).reshape(rows, stored)   # low nibble first
-        out[:, 1::2] = lut.index_select(0, hi.to(torch.int64)).reshape(rows, stored)
-        return out
-    assert stored == dim, f"payload {stored} values/row (dtype {pay.dtype}) but dim={dim}"
-    # The LUT gather crosses to the host. Device-side gathers from this table have returned values of
-    # *other* indices on this build (0xBB read as -1.375 in the multi-call path while the same call
-    # returned -0.0625 in isolation, T13k2); the host road is exact and the index grid is just codes.
-    # the value AS numpy sees it, not a dtype cast: ``to(int32)`` of an already-decoded grid reinterprets
-    codes = np.asarray(pay.detach().float().cpu().numpy(), dtype=np.int64).reshape(-1) & 0xFF
-    lut = np.asarray(_mqa_e4m3_lut(torch.device("cpu")).numpy(), dtype=np.float32)
-    return torch.from_numpy(np.ascontiguousarray(lut[codes].reshape(rows, dim))).to(device=device)
-
-
-def _mqa_dequant(x, dim: int, device, name: str, sf_rows: int | None = None,
-                 pay: torch.Tensor | None = None) -> torch.Tensor:
-    """``(payload, sf)`` -> fp32 ``[rows, dim]``: exact values times their ue8m0 group scale.
-
-    The values come from ``_mqa_values`` (byte LUT on the device). The scale factors are read and
-    applied on the host in fp64: ``codes`` are int64 ue8m0 bytes, ``2**(code-127)`` is formed with
-    ``numpy.ldexp`` (exact for every code), and the result is rounded once to fp32. Device-side
-    chains for the same quantity returned stale or shifted contents on this build (T13k2: a 2-of-8
-    validity mask, a 2**-5 scale shift), and this grid is tiny, so the host road is the reference."""
-    assert dim % _MQA_WORD == 0, f"{name}: dim {dim} is not a multiple of {_MQA_WORD}"
-    groups = dim // _MQA_WORD
-    pay_x, _shape, sf = _mqa_payload(x, name)
-    pay = pay_x if pay is None else pay
-    assert int(pay.shape[-1]) * (2 if _mqa_is_fp4(pay, dim=dim) else 1) == dim, \
-        f"{name}: payload row {tuple(pay.shape)} does not carry dim={dim} values"
-    rows = int(pay.shape[0])
-    vals = _mqa_values(pay, dim, device)                                    # [rows, dim] exact fp32
-    if sf is None:
-        return vals
-    g_sf = int(sf.shape[-1]) if int(sf.dim()) else groups
-    n_sf = sf_rows if sf_rows is not None else int(sf.numel()) // max(1, groups)
-    if sf_rows is not None and g_sf != groups and int(sf.numel()) % (n_sf or 1) == 0:
-        g_sf = groups          # flat 1-D grid: the row length is numel / rows, not ``shape[-1]``
-    assert g_sf == groups, f"{name}: the scale grid carries {g_sf} codes/row, but dim={dim} has {groups}"
-    assert int(sf.numel()) == n_sf * groups, \
-        f"{name}: sf numel {int(sf.numel())} != {n_sf} rows x {groups} codes (row count must be given)"
-    codes = np.asarray(sf.detach().cpu().reshape(-1).to(torch.int64).numpy()[: n_sf * groups],
-                       dtype=np.int64) & 0xFF
-    scales = np.ldexp(1.0, (codes - 127).astype(np.int64)).astype(np.float32).reshape(n_sf, groups)
-    if n_sf < rows:
-        # one scale grid per *token* while the payload is flat [T, H, d]: the heads of a token share
-        # their token's codes (the index-K cache layout); anything else is a contract error.
-        assert rows % n_sf == 0 and rows // n_sf > 1, \
-            f"{name}: {rows} payload rows against {n_sf} scale rows"
-        scales = np.repeat(scales, rows // n_sf, axis=0)                  # [rows, groups]
-    v = vals.float().cpu().numpy().astype(np.float64).reshape(rows, groups, _MQA_WORD)
-    out = (v * scales.astype(np.float64)[:, :, None]).astype(np.float32).reshape(rows, dim)
-    return torch.from_numpy(np.ascontiguousarray(out)).to(device=vals.device)
-
-
-def _mqa_key_rows(pay: torch.Tensor, dim: int, fp4: bool) -> torch.Tensor:
-    """Flat / multi-dim key payload -> contiguous ``[rows, stored]`` with ``stored`` bytes per row.
-
-    ``fp4`` is decided by the caller from the *original* payload dtype, before the 1-byte -> int32
-    re-row (see ``_mqa_is_fp4``)."""
-    stored = dim // 2 if fp4 else dim
-    n = int(pay.numel())
-    assert n % stored == 0, f"kv payload {n} values is not a multiple of {stored} per key"
-    if int(pay.dim()) == 2 and int(pay.shape[1]) == stored:
-        return pay.contiguous()                       # already one key per row
-    return pay.contiguous().reshape(n // stored, stored)
-
-
-
-def _mqa_qk(q, kv) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """-> (query heads ``[P, H, D]`` fp32, keys ``[K, D]`` fp32, D).
-
-    D is the query payload width in *values* (the key payload must agree), and the query grid width
-    /32 states the group count, so a wrong D fails here instead of producing plausible logits."""
-    pay, shape, sf = _mqa_payload(q, "q")
-    groups = int(sf.shape[-1]) if sf is not None else 0
-    # D from the payload width and the *scale grid*: stored * 32 == D * groups holds for e4m3
-    # (stored = D) only, and for e2m1 (stored = D/2) only, so the width tells the codec apart
-    stored_q = int(shape[-1])
-    dim = stored_q if groups and stored_q == _MQA_WORD * groups else 2 * stored_q
-    assert groups and dim == _MQA_WORD * groups, f"q: dim {dim} vs {groups} ue8m0 codes (D/32 expected)"
-    n_q = int(pay.shape[0]) if len(shape) <= 2 else int(shape[0]) * int(shape[-2])
-    qf = _mqa_dequant(q, dim, pay.device, "q", sf_rows=n_q)
-    kpay = kv[0] if isinstance(kv, tuple) else kv
-    k_sf = kv[1] if isinstance(kv, tuple) else None
-    # The dense-prefill KV can arrive flat: ``load_paged_kv_cache`` returns the compact ranged load
-    # ``[segments, block, d]`` while the documented contract is ``K[D_cols]`` (and a per-token cast
-    # grid yields ``[T, H*D]``); ``ks``/``ke`` are *global* key ids. One scale row per key is stated
-    # by the grid's own leading dims where they exist, else by ``numel / (D/32)`` -- never recovered
-    # from a guessed payload shape.
-    kpay_src, _k_shape, _k_sf = _mqa_payload(kv, "kv")
-    fp4 = _mqa_is_fp4(kpay, dim=dim) and getattr(kpay_src, "_mqa_codec", None) != "e4m3"
-    kpay = _mqa_key_rows(kpay, dim, fp4)
-    kpay._mqa_codec = "e2m1" if fp4 else "e4m3"
-    n_k = int(k_sf.numel()) // max(1, dim // _MQA_WORD) if k_sf is not None else int(kpay.shape[0])
-    assert k_sf is None or int(k_sf.numel()) == n_k * (dim // _MQA_WORD), \
-        f"kv: sf numel {int(k_sf.numel())} is not {n_k} keys x {dim // _MQA_WORD} codes"
-    kf = _mqa_dequant(kv, dim, kpay.device, "kv", sf_rows=n_k, pay=kpay)
-    assert int(kf.shape[0]) > 0, "kv: no keys decoded"
-    nh = int(shape[-2])
-    pos = int(qf.shape[0]) // nh
-    assert pos * nh == int(qf.shape[0]), f"q: {int(qf.shape[0])} rows not divisible by {nh} heads"
-    return qf.reshape(pos, nh, dim), kf.reshape(int(kf.shape[0]), dim), dim
-
-
-def _mqa_gather(x: torch.Tensor, offset: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rows of ``x[N, D]`` at ``offset`` (any shape) -> (``[..., D]`` rows, valid mask).
-
-    Runs on the host: the gathered table ``x`` crosses once, the index grid crosses as int64, and
-    ``numpy`` does the selection. Device-side row juggling for this exact step returned stale rows
-    (columns 2..n held column 1 on this build, T13k2) while the values themselves were fine, and the
-    host gather is exact by construction. Out-of-range and negative offsets gather row 0 and are
-    flagged in the mask."""
-    n = int(x.shape[0])
-    tab = np.asarray(x.detach().float().cpu().numpy(), dtype=np.float32)
-    ncol = tab.shape[-1]
-    shape = [int(v) for v in offset.shape]
-    off = np.asarray(offset.detach().cpu().to(torch.int64).numpy(), dtype=np.int64).reshape(-1)
-    ok = (off >= 0) & (off < n)
-    rows = tab[np.where(ok, off, 0)].reshape(shape + [ncol]).astype(np.float32)   # [..., D], host-built
-    return (torch.from_numpy(np.ascontiguousarray(rows)).to(device=x.device),
-            torch.from_numpy(ok.reshape(shape)).to(device=x.device))
-
-
-def _mqa_score(qh: torch.Tensor, kf: torch.Tensor, w: torch.Tensor, ncols: int | None = None) -> torch.Tensor:
-    """[T, N] bf16: ``sum_h relu(q[t,h,:] @ k[t,n,:]) * w[t,h]``, relu per head, fp64 host math.
-
-    ``kf`` is per-row keys ``[T, N, D]`` or shared ``[N, D]``. Both operands cross to the host once
-    (fp32 -> fp64, exact) and the whole score runs in numpy, which keeps this reference free of the
-    device ops that mis-round on this build; the logits leave here as the caller's bf16
-    (``psum_dtype = torch.bfloat16``, ``index_attn.py:88``), rounding once from the fp64 result.
-    Reference cost is host matmul, which is acceptable for a correctness reference and is what the
-    micro bench measures."""
-    T = int(qh.shape[0])
-    q64 = qh.contiguous().to(torch.float64).cpu().numpy()
-    wf = w.to(device=w.device if w.device.type == "cpu" else qh.device, dtype=torch.float64).cpu().numpy()
-    if wf.ndim == 1:
-        wf = wf.reshape(1, -1)
-    wf = wf.reshape(T, -1)
-    assert wf.shape[1] == q64.shape[1], f"weights {wf.shape} vs {q64.shape} heads"
-    if kf.dim() == 2:
-        k64 = kf.contiguous().to(torch.float64).cpu().numpy()              # [N, D] or [T*n, D]
-        if ncols is not None and k64.shape[0] == T * int(ncols):
-            k64 = k64.reshape(T, int(ncols), -1)                           # one key block per query row
-            hd = np.maximum(np.einsum("thd,tnd->thn", q64, k64), 0.0)
+def _mqa_e4m3_lut() -> tuple:
+    """e4m3fn byte -> value: sign, 4-bit exponent (bias 7), 3-bit mantissa; 0x7F/0xFF are NaN.
+    Every step is parenthesised: an unparenthesised ``* 2.0 ** -6`` binds as ``*(2.0 ** (-6 if ...))``."""
+    out = []
+    for c in range(256):
+        sign = -1.0 if c & 0x80 else 1.0
+        e, m = (c >> 3) & 0xF, c & 7
+        if (c & 0x7F) == 0x7F:
+            out.append(float("nan"))
+        elif e == 0:
+            out.append(sign * (m / 8.0) * _MQA_E4M3_MIN_SUB)         # subnormal, 2**-9
         else:
-            hd = np.maximum(np.einsum("thd,nd->thn", q64, k64), 0.0)       # [T, H, N]
+            out.append(sign * (1.0 + m / 8.0) * _MQA_E4M3_EXP[e])    # normal, 2**(e-7) from a table
+    return tuple(out)
+
+
+_MQA_E4M3_LUT = _mqa_e4m3_lut()
+_MQA_FP4_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+# value -> e4m3 code, for a float8 payload handed over as values (``_mqa_code_byte``). The nearest
+# code within half a grid step wins; -0 kept its own code but folds onto +0 here, which is exact.
+_MQA_CODE_OF: dict = {}
+for _c, _v in enumerate(_MQA_E4M3_LUT):
+    if _v == _v:
+        _MQA_CODE_OF.setdefault(float(_v), _c)
+
+
+_MQA_CODE_KEYS = np.array(sorted(_MQA_CODE_OF), dtype=np.float64)
+_MQA_CODE_VALS = np.array([_MQA_CODE_OF[k] for k in sorted(_MQA_CODE_OF)], dtype=np.int64)
+
+
+def _mqa_code_of(v: float) -> int:
+    """Nearest e4m3 code to a payload value, exact whenever the value is on the grid."""
+    i = int(np.searchsorted(_MQA_CODE_KEYS, v))
+    near = [j for j in (i - 1, i) if 0 <= j < len(_MQA_CODE_KEYS)]
+    return int(_MQA_CODE_VALS[min(near, key=lambda j: abs(_MQA_CODE_KEYS[j] - v))])
+
+
+def _mqa_u8(x: torch.Tensor) -> torch.Tensor:
+    """1-byte payload as a CPU uint8 tensor of the same shape (the value is the byte on this build's
+    mapped dtypes; a ``.cpu()`` copy is exact, a *fused* ``detach().reshape().to`` is not)."""
+    return _mqa_cpu(x).reshape(-1).to(torch.int64).to(torch.uint8).reshape(x.shape)
+
+
+def _mqa_code_byte(x: torch.Tensor) -> np.ndarray:
+    """Raw byte per element of a 1-byte payload.
+
+    ``Tensor.view(torch.uint8)`` is not byte-faithful on this build (AGENTS.md §2.15) and numpy has
+    no float8 dtype, so each element's *value* is read on the host: an ``int8``/``uint8`` container
+    holds the packed code as its value, an ``e4m3`` container the value the code stands for, which
+    is mapped back to its code with the decode table."""
+    host = _mqa_cpu(x).reshape(-1)
+    if host.dtype in (torch.uint8, torch.int8):
+        vals = [int(v) for v in host.tolist()]
+        return (np.array(vals, dtype=np.int64) & 0xFF).reshape(x.shape)
+    vals = [float(v) for v in host.to(torch.float64).tolist()]
+    codes = [0x7F if v != v else _mqa_code_of(v) for v in vals]
+    return np.array(codes, dtype=np.int64).reshape(x.shape)
+
+
+def _mqa_decode(pay: torch.Tensor, sf: torch.Tensor | None, rows: int, dim: int, fp4: bool | None = None) -> np.ndarray:
+    """Packed payload -> fp64 [rows, dim]: e4m3 bytes or e2m1 nibbles (low first) times ue8m0 code.
+
+    ``fp4`` is stated by the caller when the payload dtype already says it (both e2m1 and e4m3 ride in
+    a 1-byte container), otherwise it is inferred from the byte width against ``dim``."""
+    stored = int(pay.numel()) // max(1, rows)
+    if fp4 is None:
+        fp4 = stored * 2 == int(dim)
+    raw = _mqa_code_byte(pay).reshape(rows, stored)
+    if fp4:
+        vals = np.stack([raw & 0x0F, (raw >> 4) & 0x0F], axis=-1).reshape(rows, stored * 2)
+        vals = np.asarray(_MQA_FP4_LUT, dtype=np.float64)[vals]
     else:
-        k64 = kf.contiguous().to(torch.float64).cpu().numpy()              # [T, N, D]
-        hd = np.maximum(np.einsum("thd,tnd->thn", q64, k64), 0.0)
-    acc = np.einsum("thn,th->tn", hd, wf)                                  # [T, N] fp64
-    return torch.from_numpy(acc.astype(np.float32)).to(torch.bfloat16).to(qh.device)
+        vals = np.asarray(_MQA_E4M3_LUT, dtype=np.float64)[raw]
+    if sf is not None:
+        g = int(dim) // _MQA_WORD
+        # one code row per stored row (an fp4 query passes one row per head, which repeats), and the
+        # scale is built element by element: an array exponent under ``np.ldexp``/``**`` is wrong here
+        raw_codes = _mqa_code_byte(sf)
+        per_row = int(raw_codes.size) // max(1, rows)          # head-major rows repeat the position row
+        codes = raw_codes.reshape(rows, per_row)[:, :g]
+        scale = np.ones(codes.shape, dtype=np.float64)
+        for e in np.unique(codes):
+            scale[codes == e] = float(2) ** (int(e) - 127)
+        # ``g`` groups *per row*: the row's first g*32 values are already the g groups in order
+        vals = vals.reshape(rows, -1, _MQA_WORD)[:, :g] * scale[:, :, None]
+        vals = vals.reshape(rows, -1)
+    return vals[:, : int(dim)]
 
 
-def _mqa_pad(score: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    """Fill the columns a row must not select with ``_MQA_NEG``."""
-    return score.masked_fill(~valid.to(device=score.device), _MQA_NEG)
+def _mqa_cpu(x: torch.Tensor) -> torch.Tensor:
+    """Host copy of ``x`` (blocking). ``x.detach().reshape(-1).to("cpu", non_blocking=True)`` returns
+    zeros on this build; ``.to("cpu")`` over the whole tensor is exact (measured, T13k3)."""
+    return x.detach().to("cpu")
 
 
-def _mqa_candidates(cand: torch.Tensor, kv_len: int, block: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Column -> logical key position for the candidate-block grid.
+def _mqa_host(x: torch.Tensor) -> np.ndarray:
+    """Host float32 array of a small per-call tensor (bf16 has no numpy dtype on this build)."""
+    return _mqa_cpu(x).reshape(-1).to(torch.float32).numpy()
 
-    ``candidate_blocks`` rows hold sequence-local block ids (negative = absent) and the kernel scores
-    the grid in the *row's own slot order*: ``restore_candidate_indices_inplace`` maps slot ``s`` back
-    with ``candidate_blocks[t, s // block] * block + s % block`` (candidate_blocks.py:180-182). A
-    slot whose position is not below the row's key count is invalid (``_MQA_NEG`` fill)."""
-    T, nb = int(cand.shape[0]), int(cand.shape[1])
-    slots = torch.arange(nb * block, device=cand.device)
-    pos = cand.long().gather(1, (slots // block).reshape(1, -1).expand(T, -1)) * block + slots % block
-    valid = (pos >= 0) & (pos < int(kv_len))
-    return pos.masked_fill(~valid, 0), valid
+
+def _mqa_kv_fp4(kv: Any) -> bool:
+    """Keys are e2m1 exactly when one stored byte holds two values of the head dim (D a multiple of
+    32); the payload dtype alone cannot say it, a 1-byte e4m3 payload is just as common."""
+    kq, ksf = _mqa_split(kv)
+    dim = _mqa_dim(None, kv)
+    return _mqa_payload_dtype(kq) and (int(kq.numel()) // max(1, _mqa_rows(kq))) * 2 == dim
+
+
+def _mqa_rows(x: torch.Tensor) -> int:
+    """Key rows of a payload/scale pair (the payload is ``[K, D/2]`` fp4 or ``[K, D]`` e4m3)."""
+    return int(x.shape[0]) if x.dim() >= 2 else int(x.numel())
+
+
+def _mqa_split(x: Any) -> tuple[Any, Any]:
+    return (x[0], x[1]) if isinstance(x, tuple) else (x, None)
+
+
+def _mqa_payload_dtype(t: torch.Tensor) -> bool:
+    """A 1-byte container carries packed fp4 (the code path in ``_mqa_decode``). ``element_size`` is
+    the storage width and does not move with a dtype conversion on this build, so both are read."""
+    return t.dtype in (torch.uint8, torch.int8) and t.element_size() == 1
+
+
+def _mqa_q(q: Any, dim: int) -> np.ndarray:
+    """Query heads [T, H, dim] fp64 from ``(q_q[T, H, D], q_sf[T, H, D/32])``.
+
+    Every shape fact of a call is read from the scale grid, not from the payload width: an e4m3
+    payload of width ``D`` and a packed e2m1 payload of width ``D/2`` both store one byte per
+    ``D/32`` values, and a 1-byte container does not tell them apart.  A position owns
+    ``D/32`` codes per head, so ``q_sf`` gives H, and ``q_q.numel() / (T * H)`` gives the stored
+    width: ``D`` for e4m3, ``D/2`` for packed e2m1."""
+    qq, qsf = _mqa_split(q)
+    T = int(qq.shape[0]) if qq.dim() >= 2 else 1
+    groups = max(1, int(dim) // _MQA_WORD)
+    H = max(1, int(qsf.numel()) // max(1, T * groups)) if qsf is not None else 1
+    stored = int(qq.numel()) // max(1, T * H)
+    fp4 = stored * 2 == int(dim) and stored != int(dim)
+    return _mqa_decode(qq, qsf, T * H, dim, fp4 and _mqa_payload_dtype(qq)).reshape(T, H, int(dim))
+
+
+def _mqa_dim(q: Any, kv: Any, rec_bytes: int = 0) -> int:
+    """D in *values*: the index head dim of the call, else the key row width, else the cache record
+    width of a paged call (``rec = D/2 + D/32`` bytes for FP4_INDEX_KV_FORMAT)."""
+    hd = _MQA_DIM[0]
+    if hd:
+        return int(hd)
+    if kv is None:
+        return _mqa_dim_from_rec(rec_bytes)
+    kq, ksf = _mqa_split(kv)
+    if ksf is not None:
+        return int(ksf.numel()) // max(1, int(ksf.shape[0])) * _MQA_WORD
+    stored = int(kq.numel()) // max(1, int(kq.shape[0]))
+    return stored * 2 if _mqa_payload_dtype(kq) else stored
+
+
+def _mqa_dim_from_rec(rec: int) -> int:
+    """``rec = D/2 + D/32`` solved for D; a valid record is exact, a padded one rounds down to a
+    multiple of 32. Only a fallback: ``MQA.head_dim`` is normally published by ``index_attn.Key``."""
+    return max(_MQA_WORD, (int(rec) * 32 // 33) // 2 * 64)
+
+
+def _mqa_score(qh: np.ndarray, keys: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """[T, N] fp64: sum_h relu(q[t,h,:] @ k[t,n,:]) * w[t,h] (``keys`` [T, N, D] or [N, D])."""
+    if keys.ndim == 3:                       # one key block per query row
+        hd = np.einsum("thd,tnd->thn", qh, keys)
+    else:                                    # a shared key set, broadcast over the rows explicitly
+        hd = np.einsum("thd,nd->thn", qh, np.broadcast_to(keys, (qh.shape[0],) + keys.shape))
+    return np.einsum("thn,th->tn", np.maximum(hd, 0.0), w)
+
+
+def _mqa_out(score: np.ndarray, valid: np.ndarray | None, device: torch.device) -> torch.Tensor:
+    if valid is not None:
+        score = np.where(valid, score, _MQA_NEG)
+    host = torch.from_numpy(np.ascontiguousarray(score.astype(np.float32))).to(torch.bfloat16)
+    return host.to(device, non_blocking=True)
 
 
 def get_sparse_mqa_logits_metadata(ks, ke, num_kv_tokens, absolute_candidate_blocks, q_dtype, candidate_block_size, use_unaligned_ks=False) -> torch.Tensor:
@@ -618,30 +504,112 @@ def get_paged_mqa_logits_metadata(context_lens, block_size, num_sms=None, *, ind
 
 
 def get_paged_sparse_mqa_logits_metadata(context_lens, block_tables, query_indices, block_size, candidate_blocks, q_dtype, candidate_block_size) -> torch.Tensor:
+    _MQA_BT[0:1] = [block_tables.contiguous()]
     return torch.empty(0, dtype=torch.int32, device=context_lens.device)
 
 
 def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.Tensor:
-    """Prefill, dense: the keys live in the global coordinates of ``kv``, row t reads [ks[t], ke[t]).
-
-    Args (upstream ``index_attn.py:299``): ``q = (q_q[T, H, D], q_sf[T, H, D/32])``, ``kv =
-    (K[D_cols], k_sf)``, ``weights[T, H]`` bf16, ``ks``/``ke`` int32 global K coordinates. Returns
-    ``[T, max(ke - ks)]`` bf16 (the caller passes ``end=ke-ks`` to topk, so columns past a row's own
-    window are unspecified and are filled with ``_MQA_NEG``). ``max_seqlen_k`` only caps the width."""
-    qh, kf, _dim = _mqa_qk(q, kv)                                           # [T, H, D], [K, D]
+    """Prefill, dense: key ``t`` of a row is the global key ``ks[t] + j``, column ``j``."""
+    qq, _ = _mqa_split(q)
+    dim = _mqa_dim(q, kv)
+    qh = _mqa_q(q, dim)
+    kq, ksf = _mqa_split(kv)
     T = min(int(qh.shape[0]), int(ks.shape[0]))
-    assert T > 0, "fp8_fp4_mqa_logits: empty query chunk"
-    klen = (ke[:T].long() - ks[:T].long())
-    klen = klen.to(kf.device)
-    n = int(klen.max())
-    assert n > 0, f"fp8_fp4_mqa_logits: every row has klen<=0 ({klen.tolist()[:8]})"
-    cols = torch.arange(n, device=kf.device).reshape(1, -1)
-    off = ks[:T].long().to(kf.device).reshape(T, 1) + cols                 # [T, n] global key ids
-    valid_h = cols.reshape(1, -1).cpu().numpy() < klen.reshape(T, 1).cpu().numpy()   # [T, n] bool
-    keys, _ok = _mqa_gather(kf, off.reshape(-1))                            # [T*n, D]; row t reads t*n..t*n+n
-    score = _mqa_score(qh[:T], keys, weights[:T], n).float().cpu().numpy()  # bf16 has no numpy dtype
-    score = np.where(valid_h, score.astype(np.float32), _MQA_NEG).astype(np.float32)
-    return torch.from_numpy(score).to(torch.bfloat16).to(kf.device)
+    ks_n, ke_n = _mqa_cpu(ks[:T]).numpy().astype(np.int64), _mqa_cpu(ke[:T]).numpy().astype(np.int64)
+    klen = ke_n - ks_n
+    n = int(klen.max()) if T else 0
+    assert n > 0, f"fp8_fp4_mqa_logits: every row has klen<=0 ({klen[:8].tolist()})"
+    keys = _mqa_decode(kq, ksf, _mqa_rows(kq), dim, _mqa_kv_fp4(kv))
+    rows = np.clip(ks_n[:, None] + np.arange(n)[None, :], 0, int(keys.shape[0]) - 1)
+    valid = np.arange(n)[None, :] < klen[:, None]
+    w = _mqa_host(weights[:T]).astype(np.float64).reshape(T, -1)
+    return _mqa_out(_mqa_score(qh[:T], keys[rows].reshape(T, n, -1), w), valid, qq.device)
+
+
+def _mqa_restore(cand: torch.Tensor, klen: np.ndarray, block: int) -> tuple[np.ndarray, np.ndarray]:
+    """Candidate grid -> [T, nb * block] logical positions and the valid mask."""
+    c = _mqa_cpu(cand).numpy().astype(np.int64)
+    T, nb = c.shape
+    slot = np.arange(nb * block)
+    pos = c[:, slot // int(block)] * int(block) + slot % int(block)
+    return pos, (pos >= 0) & (pos < klen[:, None])
+
+
+def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_blocks, candidate_block_size, use_unaligned_ks: bool = False) -> torch.Tensor:
+    """Prefill, candidate blocks: one column per (candidate block slot, offset) of the row."""
+    qq, _ = _mqa_split(q)
+    dim = _mqa_dim(q, kv)
+    qh = _mqa_q(q, dim)
+    kq, ksf = _mqa_split(kv)
+    T = int(qh.shape[0])
+    cand = _MQA_CAND[0]
+    assert cand is not None, "fp8_fp4_sparse_mqa_logits: no candidate blocks recorded by the caller"
+    nk = _mqa_rows(kq)
+    keys = _mqa_decode(kq, ksf, nk, dim, _mqa_kv_fp4(kv))
+    klen = np.full((T,), nk, dtype=np.int64)
+    pos, valid = _mqa_restore(cand, klen, int(candidate_block_size))
+    w = _mqa_host(weights[:T]).astype(np.float64).reshape(T, -1)
+    return _mqa_out(_mqa_score(qh[:T], keys[np.clip(pos, 0, nk - 1)], w), valid, qq.device)
+
+
+def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, schedule_metadata, max_context_len, *, indices=None, use_ascend_kv_layout: bool = False) -> torch.Tensor:
+    """Decode, dense: row t scores logical keys [0, klen[t]) through its own block table."""
+    _MQA_BT[0:1] = [block_tables.contiguous()]
+    klen = _mqa_cpu(context_lens).reshape(-1).numpy().astype(np.int64)
+    n = int(klen.max()) if klen.size else 0
+    sel = np.repeat(np.arange(n)[None, :], int(klen.size), axis=0)
+    return _mqa_paged(q, kv_cache, weights, sel, np.arange(n)[None, :] < klen[:, None])
+
+
+def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num_candidate_blocks, candidate_block_size) -> torch.Tensor:
+    """Decode, candidate blocks: the candidate ids are already physical slots.
+
+    The decode path hands its topk to the next layer as cache slots (``convert_kv_index``,
+    ``index_attn.py:533``: ``slot = block_tables[k // blk] * blk + k % blk``) and that layer's
+    candidate source writes those very ids, so a candidate id is the slot of the block's first key:
+    offset ``f`` of the block sits at slot ``id + f``. The shim resolves the slot itself instead of
+    re-deriving a logical key, so a candidate whose slot does not start at its own page still reads
+    the key the caller selected."""
+    cand = _MQA_CAND[0]
+    assert cand is not None, "fp8_fp4_paged_sparse_mqa_logits: no candidate blocks recorded by the caller"
+    B = int(candidate_block_size)
+    c = _mqa_cpu(cand).numpy().astype(np.int64)
+    slot = c[:, np.arange(c.shape[1] * B) // B] + np.arange(c.shape[1] * B) % B     # block id + offset
+    valid = slot >= 0
+    return _mqa_paged(q, kv_cache, weights, np.where(valid, slot, 0), valid, by_slot=True)
+
+
+def _mqa_paged(q, kv_cache, weights, sel: np.ndarray, valid: np.ndarray, by_slot: bool = False) -> torch.Tensor:
+    """``sel[t, w]`` are logical compressed-key positions (mapped through the row's block table) or,
+    with ``by_slot``, the physical slot itself; an absent page reads as zeros."""
+    qq, _ = _mqa_split(q)
+    dim = _mqa_dim(q, None, int(kv_cache.shape[-1]))
+    qh = _mqa_q(q, dim)
+    T, n = int(sel.shape[0]), int(sel.shape[1])
+    per_blk = int(kv_cache.shape[1])
+    bt = _MQA_BT[0]
+    assert bt is not None, "_mqa_paged: no block table recorded for this decode call"
+    bt = _mqa_cpu(bt).numpy().astype(np.int64)
+    slot = sel if by_slot else None
+    blk = np.clip(sel // per_blk, 0, bt.shape[1] - 1)
+    page = bt[np.minimum(np.arange(T), bt.shape[0] - 1)[:, None], blk]
+    slot = sel if by_slot else page * per_blk + sel % per_blk
+    slot = np.where(valid, slot, -1)                            # a -1 entry is an absent page
+    rec = _mqa_u8(kv_cache).numpy().reshape(-1, int(kv_cache.shape[-1])).astype(np.int64)
+    hit = rec[np.clip(slot.reshape(-1), 0, rec.shape[0] - 1)].reshape(T, n, -1).astype(np.float64)
+    hit = np.where(slot.reshape(T, n, 1) >= 0, hit, 0.0)      # an absent page reads as zeros
+    pay_n = int(dim) // 2
+    nb = hit[..., :pay_n].astype(np.int64)                      # int64 before the nibble split
+    vals = np.stack([nb & 0x0F, (nb >> 4) & 0x0F], axis=-1).reshape(T, n, pay_n * 2)
+    vals = np.asarray(_MQA_FP4_LUT, dtype=np.float64)[vals]
+    g = int(dim) // _MQA_WORD
+    scale = np.ones((T, n, g), dtype=np.float64)                # 2**(code-127), built exactly (T13k3)
+    codes = hit[..., pay_n:pay_n + g].astype(np.int64)
+    for e in np.unique(codes):
+        scale[codes == e] = float(2) ** (int(e) - 127)
+    keys = (vals.reshape(T, n, g, _MQA_WORD) * scale[..., None]).reshape(T, n, -1)
+    w = _mqa_host(weights[:T]).astype(np.float64).reshape(T, -1)
+    return _mqa_out(_mqa_score(qh[:T], keys, w), valid, qq.device)
 
 
 class SymmBuffer:
