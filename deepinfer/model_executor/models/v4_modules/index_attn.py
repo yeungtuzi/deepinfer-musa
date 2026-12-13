@@ -53,16 +53,21 @@ def _align_mqa_weights(weights: torch.Tensor) -> torch.Tensor:
     return aligned.copy_(weights)
 
 
-def _remember_candidate_blocks(candidate_blocks: torch.Tensor) -> None:
+def _remember_candidate_blocks(candidate_blocks: torch.Tensor, schedule: torch.Tensor | None = None) -> None:
     """MUSA reference shim (T13k): ``fp8_fp4_{,paged_}sparse_mqa_logits`` receive only
     ``candidate_blocks.shape[1]`` and ``candidate_block_size``, not the block ids, because the
     upstream kernel reads them from ``schedule_metadata`` returned by the ``*_metadata`` producers.
     The replacement schedule carries no payload, so the producing call stashes the ids here. Every
     row is re-produced before it is consumed (``_compute_prefill_p_sum`` ->
-    ``_get_sparse_prefill_metadata``; ``_get_decode_metadata`` -> ``_compute_decode_p_sum``)."""
+    ``_get_sparse_prefill_metadata``; ``_get_decode_metadata`` -> ``_compute_decode_p_sum``).
+
+    ``schedule`` (T13P) is the tensor that consumes the ids; the shim archives them under it, so a
+    consumer whose schedule came from an earlier call still sees its own ids."""
     from deepinfer.musa_ops.shims import deep_gemm_shim
 
     deep_gemm_shim._MQA_CAND[0:1] = [candidate_blocks.contiguous()]
+    if schedule is not None:
+        deep_gemm_shim._MQA_CAND_BY_KEY[schedule] = deep_gemm_shim._MQA_CAND[0]
 
 
 def _remember_index_head_dim(head_dim: int) -> None:
@@ -304,6 +309,8 @@ class MQA(nn.Module):
             # kernel resolves the residual ks % block_size against the raw (unpadded) KV.
             candidate_base = torch.div(ks, candidate_block_size, rounding_mode="floor")
             absolute_candidate_blocks = candidate_blocks[chunk] + candidate_base.unsqueeze(1)
+            # The shim takes the ids from here rather than from the schedule, so this call owns the
+            # ids its schedule is consumed with (T13P); a cache hit re-archives them below.
             sparse_cache[schedule_key] = deep_gemm.get_sparse_mqa_logits_metadata(
                 ks,
                 ke,
@@ -313,7 +320,15 @@ class MQA(nn.Module):
                 candidate_block_size,
                 **({} if PLATFORM.is_npu else {"use_unaligned_ks": True}),
             )
-        _remember_candidate_blocks(absolute_candidate_blocks)
+            _remember_candidate_blocks(absolute_candidate_blocks, sparse_cache[schedule_key])
+        else:
+            # `candidate_blocks` is the one per-call operand the schedule key cannot see: the
+            # cross-layer group rewrites the same tensor in place, and a hit inside a new group would
+            # otherwise pair this call's schedule with the previous group's ids.
+            candidate_base = torch.div(
+                input_metadata.ks[self.ratio_key][chunk], candidate_block_size, rounding_mode="floor"
+            )
+            _remember_candidate_blocks(candidate_blocks[chunk] + candidate_base.unsqueeze(1), sparse_cache[schedule_key])
         return sparse_cache[schedule_key]
 
     def _compute_prefill_p_sum(
@@ -452,6 +467,7 @@ class MQA(nn.Module):
                 q_dtype,
                 candidate_block_size,
             )
+            _remember_candidate_blocks(candidate_blocks, sparse_cache[schedule_key])
         return sparse_cache[schedule_key]
 
     def _compute_decode_p_sum(
