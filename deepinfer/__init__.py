@@ -77,3 +77,20 @@ if os.environ.get("DEEPINFER_ACCELERATOR") == "musa":
         import logging
 
         logging.debug("musa shims activation failed", exc_info=True)
+
+    # T13T2: `torch.cuda.empty_cache()`/`ipc_collect()`/`memory_summary()` are
+    # `is_initialized()`-gated and therefore silent no-ops on a torch_musa build, and their callers
+    # (worker/base.py:217,229, cache_engine.py:928, deepseek.py:320, eplb/__init__.py:198) run far
+    # from `PlatformMusa.on_activate()`. Installing the bridge here keeps them honest from the
+    # first import. Ordering note: the bridge is installed *after* `install_shims`, see
+    # docs/musa/T13T2_EMPTY_CACHE.md §3.1 (install reads `getattr(torch.cuda, name)`, so it does
+    # not import `tile_kernels` itself; wrapping the install in the shim `try` made dynamo
+    # re-enter and fail its duplicate-rule check while `tile_kernels` was half-imported).
+    try:
+        from .musa_ops import torch_cuda_bridge
+
+        torch_cuda_bridge.install()
+    except Exception:  # activation must never break `import deepinfer`
+        import logging
+
+        logging.debug("musa torch.cuda bridge activation failed", exc_info=True)

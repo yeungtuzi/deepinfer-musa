@@ -39,7 +39,15 @@ def allocate_vocab_mask(
     pin_memory: bool,
     fill_with_full_mask: bool = False,
 ) -> torch.Tensor:
-    mask = torch.empty(get_bitmask_shape(batch_size, vocab_size), dtype=bitmask_dtype, pin_memory=pin_memory)
+    # Explicit host placement when a pinned buffer is requested (T13T2): `pin_memory=True` on the
+    # MUSA torch build can return a `musa:N` tensor (AGENTS §2.11). Callers H2D this buffer every
+    # step, so a device-resident mask would break the `so_bitmasks = [m.cuda(...)]` copy stream.
+    mask = torch.empty(
+        get_bitmask_shape(batch_size, vocab_size),
+        dtype=bitmask_dtype,
+        device="cpu",
+        **({"pin_memory": True} if pin_memory else {}),
+    )
     if fill_with_full_mask:
         mask.fill_(_FULL_MASK)
     return mask

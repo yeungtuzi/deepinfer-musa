@@ -187,11 +187,16 @@ def try_concat(tensors: list[torch.Tensor]) -> torch.Tensor | None:
         # with the total size, copy all data in, then do one H2D transfer.
         # This reduces the number of pinned memory allocations.
         total_rows = sum(t.shape[0] for t in tensors)
-        pinned_buf = torch.empty(
-            (total_rows, *unbatched_shape),
-            dtype=tensors[0].dtype,
-            pin_memory=True,
-        )
+        # `device="cpu"` + explicit pin instead of `pin_memory=True`: on the MUSA torch build the pin
+        # request can return a `musa:N` tensor (AGENTS §2.11, T13f), i.e. an 11.45 GiB-sized
+        # "pinned" staging buffer on the device instead of host memory (T13T2).
+        pinned_buf = torch.empty((total_rows, *unbatched_shape), dtype=tensors[0].dtype, device="cpu")
+        try:
+            from deepinfer.platform import get_platform
+
+            get_platform().pin_host_memory(pinned_buf)
+        except Exception:  # pinning is an optimisation; pageable staging still works
+            pass
         offset = 0
         for t in tensors:
             n = t.shape[0]

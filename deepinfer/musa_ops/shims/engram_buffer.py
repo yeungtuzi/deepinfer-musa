@@ -30,6 +30,17 @@ def unpack_ue8m0_sf(sf: torch.Tensor) -> torch.Tensor:
         u8 = sf.view(torch.uint8)
     return ue8m0_lut(sf.device)[u8.long()]
 
+def _host_pinned_uint8(nbytes: int) -> torch.Tensor:
+    """Host-pinned `uint8` staging buffer (T13T2).
+
+    `pin_memory=True` is avoided entirely: on this build it can return a `musa:N` tensor (AGENTS
+    §2.11), and a staging buffer that lives on the device defeats the purpose of the H2D copy.
+    """
+    buf = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
+    assert buf.device.type == "cpu", f"host staging landed on {buf.device}"
+    get_platform().pin_host_memory(buf)
+    return buf
+
 def _alloc_pinned(shape: Sequence[int], dtype: torch.dtype) -> tuple[torch.Tensor, int | None]:
     """Allocate host-pinned storage, and *prove* it is host storage.
 
@@ -38,21 +49,24 @@ def _alloc_pinned(shape: Sequence[int], dtype: torch.dtype) -> tuple[torch.Tenso
     11.45 GiB request, and `OutOfMemoryError` once the card filled up). A device-resident "pinned"
     table is exactly what later makes `fetch()` fail with `Index should be on GPU device`, so the
     placement is asserted here rather than trusted.
+
+    The request is allocated on the host from the start (T13T2). Probing `pin_memory=True` first
+    and `del`-ing the device tensor when it lands on `musa:N` returned the block to the caching
+    allocator, which `torch.cuda.empty_cache()` never released on this build (bridge note,
+    `torch_cuda_bridge._patch_cache_ops`) — two 11.45 GiB tables stayed resident and pushed
+    `kv_cache_size` negative. `device="cpu"` cannot land on the device, and
+    `PlatformMusa.pin_host_memory` (ctypes `musaHostRegister`) supplies the pin.
     """
     nbytes = dtype.itemsize
     for d in shape:
         nbytes *= int(d)
-    try:
-        raw = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
-        if raw.device.type == "cpu":
-            return raw.view(dtype).view(*shape), None
-        # Pinned allocation landed on the device: drop it and take the host path below.
-        del raw
-    except Exception:
-        pass
     t = torch.empty(tuple(shape), dtype=dtype, device="cpu")
     pinned = bool(get_platform().pin_host_memory(t))
     assert t.device.type == "cpu", f"host staging landed on {t.device}"
+    # `pin_host_memory` falls back to pageable memory only on a nonzero musaHostRegister rc; a
+    # pageable table would make every `fetch()` staging copy synchronous, so it is reported.
+    if not pinned:
+        logger.warning("engram: host table %s (%.2f GiB) not pinned; H2D staging stays pageable", tuple(shape), nbytes / 2**30)
     return t, (t.data_ptr() if pinned else None)
 
 _CPU_GROUP: dict[str, Any] = {}
@@ -246,10 +260,12 @@ class HostEngramBuffer:
 
     def _get_stage(self, nbytes: int) -> torch.Tensor:
         if not self._stages:
-            self._stages = [torch.empty(max(nbytes, 65536), dtype=torch.uint8, pin_memory=True) for _ in range(4)]
+            # `device="cpu"` + explicit pin: `pin_memory=True` can land on `musa:N` (T13f), and the
+            # H2D staging buffer must stay host-resident (T13T2).
+            self._stages = [_host_pinned_uint8(max(nbytes, 65536)) for _ in range(4)]
         idx = self._stage_idx; self._stage_idx = (idx + 1) & 3
         if self._stages[idx].numel() < nbytes:
-            self._stages[idx] = torch.empty(max(nbytes, self._stages[idx].numel() * 2), dtype=torch.uint8, pin_memory=True)
+            self._stages[idx] = _host_pinned_uint8(max(nbytes, self._stages[idx].numel() * 2))
         return self._stages[idx]
 
     def _map_global_rows(self, flat: torch.Tensor, lid: int) -> tuple[torch.Tensor, torch.Tensor | None]:

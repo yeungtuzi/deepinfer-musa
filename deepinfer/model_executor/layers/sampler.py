@@ -397,7 +397,10 @@ class Sampler(nn.Module):
             self.so_copy_stream.wait_event(copy_after)
             so_bitmasks = [m.cuda(non_blocking=True) for m in self.bitmasks_cpu]
             so_indices = [
-                torch.tensor(indices, dtype=torch.int32, device="cpu", pin_memory=True).cuda(non_blocking=True)
+                # `device="cpu"` already forces placement; `pin_memory=True` is dropped because it can
+                # hand back a `musa:N` tensor on this build (AGENTS §2.11 / T13T2), and the explicit
+                # `device="cpu"` makes the pin redundant for correctness.
+                torch.tensor(indices, dtype=torch.int32, device="cpu").pin_memory().cuda(non_blocking=True)
                 for indices in so_indices_cpu
             ]
             so_mask_ready = torch.cuda.Event()

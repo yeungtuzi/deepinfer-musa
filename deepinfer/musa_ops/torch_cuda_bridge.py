@@ -437,6 +437,51 @@ def _patch_cuda_memory() -> bool:
     return True
 
 
+def _patch_cache_ops() -> list[str]:
+    """Route the allocator cache-release calls at `torch.musa` (T13T2).
+
+    `torch.cuda.empty_cache()` (torch 2.9.1) is `if is_initialized(): torch._C._cuda_emptyCache()`.
+    A torch_musa build has no CUDA runtime, so `torch.cuda.is_initialized()` is permanently False
+    (measured: False right after a `musa` allocation) and the call is a silent no-op. Every
+    `empty_cache()` in the runtime (`worker/base.py:217,229`, `cache_engine.py:928`,
+    `deepseek.py:320`, `eplb/__init__.py:198`) then leaves its blocks in the caching allocator,
+    which is what makes `worker/base.py:250` compute `non_torch=29 GiB` out of released memory.
+    `torch.cuda.ipc_collect()` and `torch.cuda.memory_summary()` are gated the same way.
+    """
+    import torch
+    from torch.cuda import memory as cuda_memory
+
+    done: list[str] = []
+
+    def empty_cache() -> None:
+        torch.musa.empty_cache()
+
+    def ipc_collect() -> bool:
+        # Device-to-device IPC handles are not what `torch.cuda.ipc_collect` would close on MUSA;
+        # `torch.musa.ipc_collect` exists (measured), so it is the honest forward.
+        torch.musa.ipc_collect()
+        return True
+
+    def memory_summary(device: object = None, *args: object, **kwargs: object) -> str:
+        return torch.musa.memory_summary(device, *args, **kwargs)
+
+    empty_cache.__deepinfer_bridge__ = "empty_cache"  # type: ignore[attr-defined]
+    ipc_collect.__deepinfer_bridge__ = "ipc_collect"  # type: ignore[attr-defined]
+    memory_summary.__deepinfer_bridge__ = "memory_summary"  # type: ignore[attr-defined]
+    for target, name, fn in (
+        (torch.cuda, "empty_cache", empty_cache),
+        (cuda_memory, "empty_cache", empty_cache),
+        (torch.cuda, "ipc_collect", ipc_collect),
+        (torch.cuda, "memory_summary", memory_summary),
+    ):
+        if getattr(getattr(target, name, None), "__deepinfer_bridge__", None) == name:
+            done.append(name)
+            continue
+        setattr(target, name, fn)
+        done.append(name)
+    return done
+
+
 def _patch_c_private() -> list[str]:
     """`torch.cuda.current_device()`/`set_device()` call `torch._C._cuda_*`, which a MUSA build lacks."""
     import torch
@@ -513,6 +558,7 @@ def install() -> list[str]:
         )
         _patch_c_private()
         _patch_cuda_memory()
+        patched.extend(_patch_cache_ops())
         _patch_device_properties()
         _fix_cuda_factory_defaults()
         _patch_device_context()
