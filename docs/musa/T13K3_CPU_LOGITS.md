@@ -217,3 +217,97 @@ ValueError: Size of label 'h' for operand 1 (8) does not match previous terms (3
 门禁在本轮**没有机会**执行到前向，因此「门禁通过」这一判据本轮**不成立**，不能据此宣称端到端可用。
 
 按纪律（同一子步骤 2 次失败即停），门禁第 3 次未执行。
+
+## 10. T13k6：门禁上限校准与复跑（加载 240 s / 前向 180 s）
+
+### 10.1 起点
+
+T13k5 结论（§9.6）是「硬上限 120 s 短于单次加载」，本轮只改门禁的**硬上限与判据**，
+不动 `deep_gemm_shim.py` 的数值逻辑。开工基线：`scripts/t13d_gate.sh` md5
+`0341d753…`（容器内为权威副本，与宿主镜像副本不同，见 §10.4）。
+
+### 10.2 闸门改动（150 行，+23；`0391665`、`fe3d747`、`bde4267`）
+
+| 项 | 旧 | 新 |
+|---|---|---|
+| `GATE_HARD_CAP_S` | 120 | **420**（兜底，未触发） |
+| 加载阶段 | 无独立判据 | `GATE_LOAD_CAP_S=240`：从启动计 240 s 内不见加载完成标记即停 |
+| 前向阶段 | 无 | `GATE_FWD_CAP_S=180`：从**加载完成标记出现时**重新起算 |
+| 超时动作 | 先 SIGABRT 让 faulthandler 落盘，再 SIGTERM | 不变（保持） |
+| `T13_FAULTHANDLER_SEC` | 600 | 120（超时 dump 不再等 400 s） |
+
+阶段的观测点：加载完成 = `base.py:209` 的 `RANK<N> loading model costs …`；前向结束 = `model_runner.py:504`
+之后的 `Memory profiling results: duration=`。落地过程中修掉三个门禁自身缺陷：
+
+1. 标记串未加引号 ⇒ `set -u` 下 `LOAD_MARK: unbound variable`，监控循环直接退出、runner 失去上限监管
+   （第 1 次试跑，已按 PID 逐个终止，见 §10.4）；
+2. 同一 prefix 上次尝试留下的 `t13k6_rank*.log` 仍含加载标记 ⇒ 监控在 **+0 s 就宣布加载完成**，
+   180 s 前向预算被提前消耗；改为在 `mkdir -p "$LOG_DIR"` 之后先删本 prefix 的 rank 日志；
+3. 加载阶段分支原先会 `stage="load"` 复位，导致 `load complete` 行每 5 s 重复一次。
+
+验证方式：用桩 runner 在容器内跑完整生命周期，覆盖 ① 加载→前向切换（`load complete at +0s`）、
+② 前向超限（`GATE_FWD_CAP_S=10` ⇒ `FORWARD stage exceeded 10s` + `runner_rc=124`）、
+③ 残留日志被删除、④ 无 unbound 变量。
+
+### 10.3 复跑（阶段 1：profiling 前向）—— **未通过，154.4 s 自退，非超时**
+
+命令：`T13_LOG_PREFIX=t13k6 bash scripts/t13d_gate.sh`（`GATE_HARD_CAP_S=420`）。
+
+| 项 | 实测 |
+|---|---|
+| 门禁判定 | `load complete at +120s -- forward stage, 180s cap`；`runner_rc=1 timed_out=0`（**未触发任何上限**） |
+| 8 rank 退出 | 全部 `EXIT code=1 wall=154.4s`（154.4–154.5 s 一致） |
+| 单 rank 加载 | 102.19–107.48 s（`RANK7 102.19s` / `RANK2 107.48s`） |
+| profiling 前向 | 已进入（`Allocating temporary kvcache for profile run: num_blocks=33`，8/8 rank），约 32 s 后断言失败 |
+| 存活时长 vs 上限 | 154 s < 加载豁免 240 s、前向上限 180 s ⇒ **本轮失败与上限无关** |
+
+栈顶（`notes/t13k6_rank0.log`，8 rank 一致）：
+
+```text
+model_runner.py:511 profile_run → :286 execute_model_profile_run → :329 execute_main_model
+deepseek_vl.py:234 → deepseek.py:384 → :210 → decoder_layer.py:155
+attn.py:802 forward → :558 _compute_kv_ca_index
+index_attn.py:612 forward → :395 _topk_prefill → :247 _topk_candidate_block
+  assert 0 < topk_blocks <= (p_sum.shape[1] + block_size - 1) // block_size
+AssertionError
+```
+
+### 10.4 根因与判定
+
+该断言**上游逐字相同**（`/root/lvllm/data/refs/deepinfer/deepinfer/deepinfer/model_executor/models/v4_modules/
+index_attn.py:213`，HEAD `8b16149`）⇒ 不是移植引入的缺陷。触发量级：
+
+- 配置：`candidate_topk_blocks=2048`、`candidate_block_size=8`、`index_topk=512`（`config.json` `text_config`）；
+  `cross_layer.py:238` 的 `candidate_capacity = 2048*8 = 16384 ≥ 512` 成立，故上游配置自洽；
+- 本次入口：`max_num_batched_tokens=4096`、CP=8 ⇒ profiling 的 query 宽 `p_sum.shape[1] = 4096/8 = 512`；
+  `topk_blocks=2048 > ceil(512/8) = 64` ⇒ 断言失败。上游单 rank（CP=1）下同式成立。
+
+⇒ **只改门禁上限不可能拿到端到端输出**：加载 102–107 s 与 154.4 s 自退都发生在 420 s 之内。
+两次复跑之间唯一会变的是端口与日志残留，不构成差异，故第 2 次复跑未执行（失败一致 ⇒ 重试无信息量）；
+**阶段 2（`max_tokens=16`、`temperature=0`、prompt「请用一句话介绍我自己」）未执行**，因此本轮
+`first_token_latency` / decode `ms/token` / 输出文本三项**无数据**。
+
+清理：第 1 次试跑（10:24:57）落后 runner 与 8 rank + 8 孙进程按 `/proc/<pid>/cwd` 与
+`spawn_main` 命令行逐个核对后 SIGTERM；门禁后 `t13d_memcheck.py` ⇒ 8 卡 0.59 GiB（`over_1gib=0`），
+无 `core*`，无 `t13_ep8_entry`/`spawn_main` 残留。
+
+### 10.5 下一轮的候选（未在本轮执行，需决策）
+
+1. **CP 感知的 `max_num_batched_tokens` 下界**：入口设 32768 ⇒ query 宽 4096，断言满足（不改 shim）；
+   代价是 profiling 的 KV 侧长度随之到 `max_model_len`，前向工作量上升，需重估前向上限。
+2. **只对共享模块打断言**：`index_attn.py:247` 的 `p_sum` 宽度属于本模块自己的 wait 侧
+   （`self.topk_tokens`），但候选块由 source 层（第 20 层，ratio 2）写入 `cross_layer_runtime.block_candidate_idxs`
+   并被下游 `_get_candidate_inputs` 按 `candidate_topk_block` 消费。放宽本处断言需先确认下游
+   `restore_candidate_indices` 是否仍按 source 宽度解释，属语义决定，不属本轮范围。
+
+### 10.6 记账过程中的环境事实（复用）
+
+- **容器内为权威副本**：宿主 `repos/deepinfer-musa` 无 `.git`，git 与 GPU 都在 worker 的 `deepinfer-musa`
+  容器内；宿主 `scripts/t13d_gate.sh` 是旧快照（无 `GATE_HARD_CAP_S`），改门禁必须改容器内副本。
+- **本会话宿主 → worker → 容器的大文件写入均不可靠**：`docker cp /dev/stdin`、`ssh … < file`、
+  `bash -c 'cat > f'`，甚至 worker 侧 `base64 -d` 落到容器内均得到 **0 字节文件**（md5
+  `d41d8cd9…`）。可用路径是：宿主 `scp` 到 worker → `docker cp` 到容器 `/tmp` → 容器内用
+  `base64 -d` **在 worker 上**还原，或直接在 worker 上 `cat > file <<'EOF'` 写脚本、再 `docker cp` 进容器。
+  每一步都做两侧 `md5sum` 对账（`AGENTS.md` §2.13 的同类问题，这次连 `docker cp` 也命中了）。
+- **本地 heredoc 写文件在多轮复制中会被重建为空**：本轮首版补丁脚本两次丢失内容，凡脚本一律先落
+  `scp` 上传再核对 md5。
