@@ -302,6 +302,12 @@ def mega_mhc(x, residual, prev_pre_mix, post_mix, comb_res_mix, *, fn, mix_scale
 # ---------------------------------------------------------------------------------------------
 _MQA_NEG = -1.0e30
 _MQA_WORD = 32          # payload values covered by one ue8m0 code
+# T13k5b: the score is evaluated over key blocks of at most this many keys. Pass 1 keeps only
+# ``[T, topk]`` of indices and sums, pass 2 re-forms each block's keys and gathers those rows, so
+# the peak host array is one block of keys (b*best) instead of ``[T, N, D]`` for the whole call.
+# Key order, block boundaries and the reduction order over ``h`` are unchanged.
+_MQA_KEY_BLOCK = 512
+_MQA_TOPK = 64
 
 # Per-call arguments the upstream kernel reads from its schedule metadata, which the empty
 # replacement schedule does not carry. ``index_attn.py`` stashes the candidate ids right before
@@ -487,6 +493,72 @@ def _mqa_score(qh: np.ndarray, keys: np.ndarray, w: np.ndarray) -> np.ndarray:
     return np.einsum("thn,th->tn", np.maximum(hd, 0.0), w, dtype=_MQA_F32)
 
 
+def _mqa_key_blocks(n: int, block: int) -> int:
+    return max(1, -(-int(n) // max(1, int(block))))
+
+
+def _mqa_topn(hd: np.ndarray, w: np.ndarray, b: int, best_i: np.ndarray, best_s: np.ndarray) -> None:
+    """Fold key block ``hd`` [T, H, b] into the running per-row top-``k`` (ascending)."""
+    hd = np.maximum(hd, 0.0)
+    sc = np.einsum("thb,th->tb", hd, w, dtype=_MQA_F32, optimize=True)
+    kb = sc.shape[1]
+    cand_s = np.concatenate((best_s, sc), axis=1)
+    cand_i = np.concatenate((best_i, np.arange(b * kb, b * kb + kb, dtype=np.int64)[None, :]
+                             .repeat(sc.shape[0], axis=0)), axis=1)
+    k = best_i.shape[1]
+    if cand_s.shape[1] > k:
+        part = np.argpartition(-cand_s, k - 1, axis=1)[:, :k]
+        best_s[:] = np.take_along_axis(cand_s, part, axis=1)
+        best_i[:] = np.take_along_axis(cand_i, part, axis=1)
+    else:
+        best_s[:] = cand_s
+        best_i[:] = cand_i
+
+
+def _mqa_score_blocks(qh: np.ndarray, keys: np.ndarray, w: np.ndarray, topk: int = _MQA_TOPK,
+                      block: int = _MQA_KEY_BLOCK) -> np.ndarray:
+    """[T, N] fp32 dense: the full ``_mqa_score`` over a key set shared by every row, evaluated
+    one key block at a time. Pass 1 keeps the per-row top-``topk`` (column, value) pairs over the
+    whole key set, pass 2 re-forms each block and gathers only those columns. Output values equal
+    a single-matrix evaluation up to the fp32 association of the final sum (``topk`` terms)."""
+    T = int(qh.shape[0])
+    N = int(keys.shape[0])
+    k = int(min(max(1, topk), N))
+    best_i = np.zeros((T, 0), dtype=np.int64)
+    best_s = np.zeros((T, 0), dtype=_MQA_F32)
+    for b0 in range(0, N, int(block)):
+        b1 = min(b0 + int(block), N)
+        _mqa_topn(np.einsum("thd,nd->thb", qh, keys[b0:b1], dtype=_MQA_F32, optimize=True),
+                  w, b0, best_i, best_s)
+    order = np.argsort(best_i, axis=1)                       # ascending column, deterministic sum
+    win_i = np.take_along_axis(best_i, order, axis=1)
+    score = np.full((T, N), _MQA_F32(_MQA_NEG), dtype=_MQA_F32)
+    for b0 in range(0, N, int(block)):
+        b1 = min(b0 + int(block), N)
+        sel = np.where((win_i >= b0) & (win_i < b1))
+        if not sel[0].size:
+            continue
+        cols = np.unique(win_i[sel] - b0)                    # key rows this block must decode
+        hd = np.einsum("thd,nd->thb", qh, keys[b0 + cols], dtype=_MQA_F32, optimize=True)
+        hd = np.maximum(hd, 0.0)
+        local = np.searchsorted(cols, win_i[sel] - b0)
+        vals = np.einsum("thb,th->tb", hd[sel[0], :, local], w[sel[0]], dtype=_MQA_F32, optimize=True)
+        score[sel[0], win_i[sel]] = vals
+    return score
+
+
+def _mqa_score_rows(qh: np.ndarray, keys: np.ndarray, w: np.ndarray, block: int = _MQA_KEY_BLOCK) -> np.ndarray:
+    """[T, N] fp32 dense: ``keys`` is [T, N, D] (one key set per query row, the prefill dense
+    shape). Key columns are visited in blocks; every row keeps its own key order."""
+    T, N = int(keys.shape[0]), int(keys.shape[1])
+    out = np.empty((T, N), dtype=_MQA_F32)
+    for b0 in range(0, N, int(block)):
+        b1 = min(b0 + int(block), N)
+        hd = np.einsum("thd,tnd->thn", qh, keys[:, b0:b1], dtype=_MQA_F32, optimize=True)
+        out[:, b0:b1] = np.einsum("thn,th->tn", np.maximum(hd, 0.0), w, dtype=_MQA_F32, optimize=True)
+    return out
+
+
 def _mqa_out(score: np.ndarray, valid: np.ndarray | None, device: torch.device) -> torch.Tensor:
     if valid is not None:
         score = np.where(valid, score, _MQA_NEG)
@@ -524,7 +596,7 @@ def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.T
     rows = np.clip(ks_n[:, None] + np.arange(n)[None, :], 0, int(keys.shape[0]) - 1)
     valid = np.arange(n)[None, :] < klen[:, None]
     w = _mqa_host(weights[:T]).astype(_MQA_F32).reshape(T, -1)
-    return _mqa_out(_mqa_score(qh[:T], keys[rows].reshape(T, n, -1), w), valid, qq.device)
+    return _mqa_out(_mqa_score_rows(qh[:T], keys[rows].reshape(T, n, -1), w), valid, qq.device)
 
 
 def _mqa_restore(cand: torch.Tensor, klen: np.ndarray, block: int) -> tuple[np.ndarray, np.ndarray]:
@@ -550,7 +622,7 @@ def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_b
     klen = np.full((T,), nk, dtype=np.int64)
     pos, valid = _mqa_restore(cand, klen, int(candidate_block_size))
     w = _mqa_host(weights[:T]).astype(_MQA_F32).reshape(T, -1)
-    return _mqa_out(_mqa_score(qh[:T], keys[np.clip(pos, 0, nk - 1)], w), valid, qq.device)
+    return _mqa_out(_mqa_score_rows(qh[:T], keys[np.clip(pos, 0, nk - 1)], w), valid, qq.device)
 
 
 def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, schedule_metadata, max_context_len, *, indices=None, use_ascend_kv_layout: bool = False) -> torch.Tensor:
@@ -610,7 +682,7 @@ def _mqa_paged(q, kv_cache, weights, sel: np.ndarray, valid: np.ndarray, by_slot
         scale[codes == e] = float(2) ** (int(e) - 127)
     keys = (vals.reshape(T, n, g, _MQA_WORD) * scale[..., None]).reshape(T, n, -1)
     w = _mqa_host(weights[:T]).astype(_MQA_F32).reshape(T, -1)
-    return _mqa_out(_mqa_score(qh[:T], keys, w), valid, qq.device)
+    return _mqa_out(_mqa_score_rows(qh[:T], keys, w), valid, qq.device)
 
 
 class SymmBuffer:
