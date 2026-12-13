@@ -9,6 +9,16 @@ P7 之前每一条都必须有 GPU 化计划或明确的降级说明。
 | # | 算子 / 入口 | 位置 | 引入轮次 | 当前实现 | 触发原因（实测依据） | 状态 |
 |---|---|---|---|---|---|---|
 | 1 | `fp8_fp4_mqa_logits`<br>`fp8_fp4_sparse_mqa_logits`<br>`fp8_fp4_paged_mqa_logits`<br>`fp8_fp4_paged_sparse_mqa_logits`<br>（含 3 个 `get_*_mqa_logits_metadata`）| `deepinfer/musa_ops/shims/deep_gemm_shim.py`（`# T13k3` 段） | T13k3 | 宿主机 NumPy fp64 参考实现：e4m3/e2m1 LUT 解码 + ue8m0 码 `2**(code-127)` 逐元素展开，`sum_h relu(q@k)·w`，结果仅 bf16 回传设备 | `AGENTS.md` §2.15 四条：设备侧 `view(float8)` 误读 0xBB–0xF7；float8 张量 `to(int32)` 按值重解释；逐元素 `reshape`/`index_select` 拼出的张量保留陈旧内容；`expand`+`reshape` 广播不可用。T13k2 已证明单点（payload / LUT / scale）各自正确而端到端 cos 0.02–0.70 | `to-be-GPU-ized`<br>P7 前处理<br>当前单次耗时 **5492 ms**（T=4096,H=8,D=128,klen=4096 dense fp8，T13k5 实测） |
+| 2 | `fused_sample_tl`（含 `_filter` / `_logprobs` / `_sample_host` 三段） | `deepinfer/model_executor/layers/tilelang_ops/musa/fused_sample_ops.py` | T13S | 宿主机 NumPy fp64 计算：top-p/top-k 阈值（`floor(p*2**31)+1` 单位），保留集内 `x - lse` 重归一化，按行 CDF 反演 + curand 抽取；回传仅 mask / logprobs / token id | 本构建：μDNN 拒绝 fp64（`Softmax only support float32… got: DOUBLE`、`Cum::Run Unsupported dtype…DOUBLE`、`UnaryCall MUDNN failed in: Run Floor`）；设备上整条 logprob 流水线出错误值（`4.2786488-4.2786488` 得 `1e30`/`+4.16`，单算子隔离×3 次均正确） | `to-be-GPU-ized`<br>P7 前处理<br>当前 <1 s / 次调用（4×129280） |
+
+## GPU 化计划（2 号项，T13S）
+
+1. 先修 §2.15 的三个构建缺陷（μDNN fp64、设备 `where` 结果上的错误值、导入钩子吞 `torch.*` 关键字）；
+   未修之前任何"设备端整链"实现都不可信（T13S 实测：单算子正确、整链错误）。
+2. 修好后把三段迁出：`_filter` → 降序阈值 + 秩/并列预算（可用 `torch.sort` + `cumsum`，全 fp32）；
+   `_logprobs` → 行内 `x - max` 与 `sum exp`（fp32，误差 1 ulp 内）；`_sample_host` → 行 CDF 归约 + 均匀数反演。
+3. 对拍口径沿用 `tests/musa/test_fused_sample_musa.py`：`cos ≥ 0.9995`、`allclose(atol=1e-5)`、
+   token 一致率 ≥0.9、同种子逐位相同、TV 距离 <0.1，不放宽。
 
 ## 1 号项的性能事实（T13k3 实测）
 
