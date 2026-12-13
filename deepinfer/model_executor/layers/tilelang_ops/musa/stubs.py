@@ -17,13 +17,10 @@ def _unavailable(name: str) -> Any:
 _STUB_NAMES = (
     "compute_seqlens_k_zos_tl",
     "confidence_head_fused_tl",
-    "dflash_input_store_tl",
-    "copy_dflash_decode_input_tl",
     "fused_sample_tl",
     "gather_engram_tokens_zos_tl",
     "gather_input_ids_zos_tl",
     "load_kv_index_tl",
-    "get_fused_dflash_get_input_tl",
     "replace_input_embeds_tl",
     "rgb_pad_to_patches_tl",
     "batch_downsample_tl",
