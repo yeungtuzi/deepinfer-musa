@@ -54,33 +54,56 @@ def main():
     torch.musa.synchronize()
     total_ms = timed(call, 5)
     print("WARMUP done; median_ms over 5 timed calls: total_median_ms=%.3f" % total_ms)
-    d2h_ms = h2d_ms = comp_ms = float("nan")
+    d2h_ms = comp_ms = out_d2h_ms = float("nan")
     try:
         d2h_ms = timed(lambda: (dg._mqa_cpu(q[0]), dg._mqa_cpu(q[1]),
                                 dg._mqa_cpu(kv[0]), dg._mqa_cpu(kv[1])), 3)
-        out = call()                        # a produced bf16 output for the H2D round-trip
+        print("TRANSPORT in-D2H (4 inputs) = %.3f ms" % d2h_ms)
+        out = call()                        # a bf16 output to time its own D2H
         torch.musa.synchronize()
-        h2d_ms = timed(lambda: torch.empty_like(out.cpu()).to(DEV, non_blocking=True), 3)
+        out_d2h_ms = timed(lambda: out.cpu(), 3)          # the real output copy (T13k7)
+        print("TRANSPORT out-D2H (%s bf16) = %.3f ms" % (tuple(out.shape), out_d2h_ms))
+
         # informational: the host decode + score chain the call is built from
         t0 = time.perf_counter()
-        qh = dg._mqa_q(q, D)
-        keys = dg._mqa_decode(kv[0], kv[1], K, D, True)
-        dg._mqa_score(qh, keys, dg._mqa_host(w).astype(np.float64).reshape(T, H))
+        t1 = time.perf_counter()
+        try:
+            qh = dg._mqa_q(q, D)
+        except Exception as qe:
+            print("SEGMENT q FAILED: %r" % (qe,))
+            raise
+        t2 = time.perf_counter()
+        try:
+            keys = dg._mqa_dec(kv[0], kv[1], K, D, True)  # T13k7: torch host tensor, not numpy
+        except Exception as kde:
+            print("SEGMENT k_decode FAILED: %r" % (kde,))
+            raise
+        t3 = time.perf_counter()
+        wf = torch.from_numpy(dg._mqa_host(w).astype(np.float32).reshape(T, H))
+        dg._mqa_threads(True)
+        try:
+            # the search path shares one key set over the rows, so its score takes [1, K, D]
+            dg._mqa_score_rows(torch.from_numpy(np.ascontiguousarray(qh, dtype=np.float32)),
+                               keys.unsqueeze(0).expand(T, -1, -1), wf)
+        finally:
+            dg._mqa_threads(False)
+        t4 = time.perf_counter()
         torch.musa.synchronize()
+        print("SEGMENTS q=%.1f ms k_decode=%.1f ms score=%.1f ms (threads=%d)"
+              % ((t2 - t1) * 1e3, (t3 - t2) * 1e3, (t4 - t3) * 1e3, dg._MQA_THREADS))
         print("HELPER host decode+score chain (informational): %.3f ms"
               % ((time.perf_counter() - t0) * 1e3))
         comp_ms = total_ms - d2h_ms
         print("ARITHMETIC compute_ms = total_median_ms - d2h_ms = %.3f - %.3f = %.3f ms;"
               " only the four input _mqa_cpu D2H copies are subtracted, so the H2D part"
-              " stays inside compute and h2d_ms is reported separately for reference."
+              " stays inside compute; the output D2H is reported separately."
               % (total_ms, d2h_ms, comp_ms))
     except Exception as exc:
         print("FALLBACK: segment/helper timing failed (%r); reporting total/d2h only." % (exc,))
     pct_c = 100.0 * comp_ms / total_ms if comp_ms == comp_ms else float("nan")
     pct_p = 100.0 * d2h_ms / total_ms if d2h_ms == d2h_ms else float("nan")
-    print("RESULT total_median_ms=%.3f d2h_ms=%.3f h2d_ms=%.3f compute_ms=%.3f"
-          " pct_compute=%.1f pct_copy=%.1f"
-          % (total_ms, d2h_ms, h2d_ms, comp_ms, pct_c, pct_p))
+    print("RESULT total_median_ms=%.3f d2h_ms=%.3f out_d2h_ms=%.3f compute_ms=%.3f pct_compute=%.1f"
+          % (total_ms, d2h_ms, out_d2h_ms, comp_ms, pct_c))
 
 
 if __name__ == "__main__":
