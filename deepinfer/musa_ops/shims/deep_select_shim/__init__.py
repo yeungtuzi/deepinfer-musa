@@ -49,6 +49,7 @@ def topk(
     output_idx=None,
     output_idx_offset=None,
     idx_oob_fill_value: int | None = None,
+    value_oob_fill_value: float = -INF,  # T13V: upstream default deep_select.py:217
     return_value: bool = True,
     **unused,  # e.g. the ``topk=`` keyword used by the upstream npu_ops adapter
 ):
@@ -56,7 +57,7 @@ def topk(
     rows, n = scores.shape[:-1], scores.shape[-1]
     if end is not None and end.numel():
         live = torch.arange(n, device=scores.device) < end.reshape(*rows, 1).to(scores.device)
-        scores = torch.where(live, scores, torch.full_like(scores, -INF))
+        scores = torch.where(live, scores, torch.full_like(scores, value_oob_fill_value))
         oob = n if idx_oob_fill_value is None else idx_oob_fill_value  # masked lanes are out of range
         out_of_range = ~live
     else:
@@ -68,7 +69,7 @@ def topk(
         idx = idx.sort(-1).values
     idx = idx.to(indices_type)
     if idx.shape[-1] < k:  # short row: values pad with -inf, indices are out of range
-        vals = torch.cat([vals, vals.new_full((*rows, k - idx.shape[-1]), -INF)], -1)
+        vals = torch.cat([vals, vals.new_full((*rows, k - idx.shape[-1]), value_oob_fill_value)], -1)
         idx = torch.cat([idx, idx.new_full((*rows, k - idx.shape[-1]), n)], -1)
     if output_idx_offset is not None:
         idx = idx + output_idx_offset.reshape(*rows, 1).to(idx.dtype, copy=False)
@@ -78,4 +79,6 @@ def topk(
     if output_idx is not None:
         output_idx.copy_(idx)
         idx = output_idx
-    return (vals, idx) if return_value else None
+    # T13V: upstream's contract is `-> tuple[Tensor | None, Tensor]` (npu_ops/deep_select.py:21) and
+    # `return_value=False` only skips the *values*: index_attn.py:503 reads ``[1]`` off this call.
+    return (vals if return_value else None), idx

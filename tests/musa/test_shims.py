@@ -78,7 +78,9 @@ def test_topk_edges(registry):
     assert idx.tolist() == [[1, 0, -1, -1]] and vals[0, 2:].tolist() == [-INF, -INF]
     assert topk(x, 4, True, end=torch.tensor([2]))[1].tolist() == [[1, 0, 4, 4]]  # default: index == n
     out = torch.full((1, 2), -7, dtype=torch.int32)  # in-place output_idx
-    assert topk(torch.tensor([[1.0, 4.0, 2.0]]), 2, True, output_idx=out, return_value=False) is None
+    # T13V: return_value=False skips only the values; the return remains a 2-tuple.
+    vals, idx = topk(torch.tensor([[1.0, 4.0, 2.0]]), 2, True, output_idx=out, return_value=False)
+    assert vals is None and idx.data_ptr() == out.data_ptr()
     assert out.tolist() == [[1, 2]]
 
 
