@@ -179,7 +179,8 @@ class ModelMetadata:
         args.dense_compress_ratios = self.dense_compress_ratios
         args.sparse_compress_ratios = self.sparse_compress_ratios
         ret_dict = prepare_func(args) if metadata_zos is None else prepare_func(args, metadata_zos)
-        if self.is_vl and is_prompt:
+        if self.is_vl and is_prompt and getattr(args, "multi_modal", None):  # text-only prompt: no VL metadata
+
             multi_modal_dict = prepare_input_metadata_vl(
                 seq_metadata_list,
                 self.aligner_downsample_ratio,

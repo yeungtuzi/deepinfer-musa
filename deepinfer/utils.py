@@ -202,7 +202,8 @@ def try_concat(tensors: list[torch.Tensor]) -> torch.Tensor | None:
             n = t.shape[0]
             pinned_buf[offset : offset + n].copy_(t)
             offset += n
-        tensor = pinned_buf.to("cuda", non_blocking=True)
+        # With no CUDA build the bridge has no "cuda" device: stage on the MUSA device instead.
+        tensor = pinned_buf.to("cuda" if torch.cuda.is_available() else "musa", non_blocking=True)
 
     return tensor if tensor.numel() else None
 

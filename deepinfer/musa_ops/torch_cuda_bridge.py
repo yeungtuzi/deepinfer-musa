@@ -325,6 +325,26 @@ class _MusaTorchModule(types.ModuleType):
             _MusaTorchModule._CACHE[name] = cached
         return cached
 
+    # The wrapper above makes every attribute read run ``inspect.signature`` on the torch object. On the
+    # MUSA build that lands in ``PyThreadState_Get`` with the GIL released (SIGSEGV in
+    # ``inspect._signature_from_builtin``, T13Y gate t13z5), so the common factories are bound as
+    # class attributes once, under the GIL, and never go through ``__getattribute__`` again.
+    _PREBOUND = (
+        "arange", "empty", "empty_like", "full", "full_like", "linspace", "ones", "ones_like", "rand", "randint",
+        "randn", "tensor", "zeros", "zeros_like", "from_numpy", "as_tensor", "scalar_tensor", "eye", "logspace",
+        "randperm",
+    )
+
+    def prebind_factories(self) -> None:
+        """Bind the wrapped common factories as attributes (runs under the GIL, once per install)."""
+        for _name in self._PREBOUND:
+            _obj = self.__dict__.get(_name) or types.ModuleType.__getattribute__(self, _name)
+            if _takes_device(_obj) and not getattr(_obj, "__deepinfer_cuda_defaults__", False):
+                _wrapped = _cuda_default_wrapper(_obj)
+                _wrapped.__wrapped__ = _obj
+                self._CACHE[_name] = _wrapped
+                self.__dict__[_name] = _wrapped  # found before ``__getattribute__`` runs
+
 
 def _takes_device(fn: object) -> bool:
     """True for the torch tensor factories that accept a `device=`/`device` argument."""
@@ -368,6 +388,7 @@ def install_cuda_defaults() -> bool:
     _TORCH_MODULE = torch
     module = _MusaTorchModule("torch")
     module.__dict__.update(torch.__dict__)
+    module.prebind_factories()
     sys.modules["torch"] = module
     return True
 
