@@ -17,7 +17,6 @@ def _unavailable(name: str) -> Any:
 _STUB_NAMES = (
     "compute_seqlens_k_zos_tl",
     "confidence_head_fused_tl",
-    "fused_sample_tl",
     "gather_engram_tokens_zos_tl",
     "gather_input_ids_zos_tl",
     "load_kv_index_tl",
