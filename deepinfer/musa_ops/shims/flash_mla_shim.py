@@ -25,7 +25,8 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 import torch
 
-_KV_CHUNK = 4096
+_KV_CHUNK = 128
+_MAX_TILE_WORKSET_BYTES = 128 * 1024 * 1024
 
 
 class FlashMLASchedMeta:
@@ -81,6 +82,17 @@ def _finalize_attn(
     return out.to(out_dtype), m_max, lse
 
 
+def _pick_q_tile(total_q: int, H_q: int, H_kv: int, D: int, d_v: int, kv_chunk: int) -> int:
+    if total_q <= 1:
+        return max(1, total_q)
+    per_row = (
+        H_q * (d_v + D + d_v + 3 * kv_chunk) * 4
+        + H_kv * kv_chunk * (D + d_v) * 4
+        + H_kv * kv_chunk * D * 2
+    )
+    return max(1, min(total_q, 128, _MAX_TILE_WORKSET_BYTES // max(1, per_row)))
+
+
 def _run_chunked_attn(q: torch.Tensor, k_chunks: Any, d_v: int, sm_scale: float, attn_sink: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Chunked online-softmax attention over [N, H_q, D] queries (supports MQA & GQA without KV repeat)."""
     N, H_q, D = q.shape
@@ -97,7 +109,10 @@ def _run_chunked_attn(q: torch.Tensor, k_chunks: Any, d_v: int, sm_scale: float,
         G = H_q // H_kv
         q_g = q.view(N * H_kv, G, D).float()
         k_g = k_blk.transpose(1, 2).reshape(N * H_kv, K, D).float()
-        v_g = v_blk.transpose(1, 2).reshape(N * H_kv, K, d_v).float()
+        if v_blk.data_ptr() == k_blk.data_ptr() and d_v == D and v_blk.shape == k_blk.shape:
+            v_g = k_g
+        else:
+            v_g = v_blk.transpose(1, 2).reshape(N * H_kv, K, d_v).float()
         logits = torch.bmm(q_g, k_g.transpose(-1, -2)).view(N, H_q, K) * sm_scale
         mask = valid_blk.unsqueeze(1) if valid_blk.ndim == 2 else valid_blk
         has_val = mask.any(dim=-1)
@@ -121,24 +136,40 @@ def flash_mla_sparse_fwd(
     d_v: int | None = None, attn_sink: torch.Tensor | None = None, topk_length: torch.Tensor | None = None, **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sparse prefill MLA attention over gathered BF16/FP16/FP32 KV."""
-    total_q, _, head_dim = query.shape
+    total_q, H_q, head_dim = query.shape
     dv = head_dim if d_v is None else int(d_v)
     scale = (head_dim**-0.5) if sm_scale is None else float(sm_scale)
     idx = indices.squeeze(1) if indices.ndim == 3 else indices
     topk = idx.shape[-1]
     ar_k = torch.arange(topk, device=idx.device, dtype=torch.int32).unsqueeze(0)
+    out = torch.empty((total_q, H_q, dv), dtype=query.dtype, device=query.device)
+    max_logits = torch.empty((total_q, H_q), dtype=torch.float32, device=query.device)
+    lse = torch.empty((total_q, H_q), dtype=torch.float32, device=query.device)
+    if total_q == 0:
+        return out, max_logits, lse
+    kv_chunk = min(_KV_CHUNK, max(1, topk))
+    q_tile = _pick_q_tile(total_q, H_q, int(kv.shape[1]), head_dim, dv, kv_chunk)
+    tlen_col = topk_length.view(total_q, 1) if topk_length is not None else None
 
-    def _chunks():
-        for s in range(0, max(1, topk), _KV_CHUNK):
-            e = min(s + _KV_CHUNK, topk)
-            sub = idx[:, s:e]
-            valid = sub >= 0
-            if topk_length is not None:
-                valid = valid & (ar_k[:, s:e] < topk_length.view(total_q, 1))
-            kv_blk = kv[sub.clamp_min(0).to(torch.int64)]
-            yield kv_blk, kv_blk[..., :dv], valid
+    for qs in range(0, total_q, q_tile):
+        qe = min(qs + q_tile, total_q)
 
-    return _run_chunked_attn(query, _chunks, dv, scale, attn_sink)
+        def _tile_chunks():
+            for s in range(0, max(1, topk), _KV_CHUNK):
+                e = min(s + _KV_CHUNK, topk)
+                sub = idx[qs:qe, s:e]
+                valid = sub >= 0
+                if tlen_col is not None:
+                    valid = valid & (ar_k[:, s:e] < tlen_col[qs:qe])
+                kv_blk = kv[sub.clamp_min(0).to(torch.int64)]
+                yield kv_blk, kv_blk[..., :dv], valid
+
+        t_out, t_max, t_lse = _run_chunked_attn(query[qs:qe], _tile_chunks, dv, scale, attn_sink)
+        out[qs:qe].copy_(t_out)
+        max_logits[qs:qe].copy_(t_max)
+        lse[qs:qe].copy_(t_lse)
+
+    return out, max_logits, lse
 
 
 def flash_mla_with_kvcache(
@@ -152,54 +183,81 @@ def flash_mla_with_kvcache(
     if q.ndim != 4:
         raise ValueError(f"q must be 4D [B, s_q, H_q, D], got {tuple(q.shape)}")
     B, s_q, H_q, D = q.shape
+    N = B * s_q
     dv = D if head_dim_v is None else int(head_dim_v)
     scale = (D**-0.5) if softmax_scale is None else float(softmax_scale)
-    q_flat = q.reshape(B * s_q, H_q, D)
+    q_flat = q.reshape(N, H_q, D)
     kv_dt = torch.float32 if (is_fp8_kvcache or k_cache.dtype == torch.uint8) else q.dtype
+    H_kv = int(k_cache.shape[2])
+    out = torch.empty((N, H_q, dv), dtype=q.dtype, device=q.device)
+    lse = torch.empty((N, H_q), dtype=torch.float32, device=q.device)
 
     if indices is not None:
-        srcs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = [(k_cache, indices.reshape(B * s_q, -1), topk_length)]
+        if N == 0:
+            return out.view(B, s_q, H_q, dv), lse.view(B, s_q, H_q).transpose(1, 2).contiguous()
+        srcs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = [(k_cache, indices.reshape(N, -1), topk_length)]
         if extra_k_cache is not None and extra_indices_in_kvcache is not None:
-            srcs.append((extra_k_cache, extra_indices_in_kvcache.reshape(B * s_q, -1), extra_topk_length))
+            srcs.append((extra_k_cache, extra_indices_in_kvcache.reshape(N, -1), extra_topk_length))
+        max_tk = max((int(s[1].shape[-1]) for s in srcs), default=1)
+        q_tile = _pick_q_tile(N, H_q, H_kv, D, dv, min(_KV_CHUNK, max(1, max_tk)))
 
-        def _sparse_chunks():
-            for cache_src, idx_t, tlen in srcs:
-                tk = idx_t.shape[-1]
-                ar = torch.arange(tk, device=idx_t.device, dtype=torch.int32).unsqueeze(0)
-                for s in range(0, max(1, tk), _KV_CHUNK):
-                    e = min(s + _KV_CHUNK, tk)
-                    vals, val = _gather_slots(cache_src, idx_t[:, s:e], D, is_fp8_kvcache, kv_dt)
-                    if tlen is not None:
-                        val = val & (ar[:, s:e] < tlen.reshape(B * s_q, 1))
-                    yield vals, vals[..., :dv], val
+        for qs in range(0, N, q_tile):
+            qe = min(qs + q_tile, N)
 
-        out, _, lse = _run_chunked_attn(q_flat, _sparse_chunks, dv, scale, attn_sink)
+            def _sparse_tile_chunks():
+                for cache_src, idx_t, tlen in srcs:
+                    tk = idx_t.shape[-1]
+                    ar = torch.arange(tk, device=idx_t.device, dtype=torch.int32).unsqueeze(0)
+                    tlen_sub = tlen.reshape(N, 1)[qs:qe] if tlen is not None else None
+                    for s in range(0, max(1, tk), _KV_CHUNK):
+                        e = min(s + _KV_CHUNK, tk)
+                        vals, val = _gather_slots(cache_src, idx_t[qs:qe, s:e], D, is_fp8_kvcache, kv_dt)
+                        if tlen_sub is not None:
+                            val = val & (ar[:, s:e] < tlen_sub)
+                        yield vals, vals[..., :dv], val
+
+            t_out, _, t_lse = _run_chunked_attn(q_flat[qs:qe], _sparse_tile_chunks, dv, scale, attn_sink)
+            out[qs:qe].copy_(t_out)
+            lse[qs:qe].copy_(t_lse)
         return out.view(B, s_q, H_q, dv), lse.view(B, s_q, H_q).transpose(1, 2).contiguous()
 
     if block_table is None or cache_seqlens is None:
         raise NotImplementedError("flash_mla_with_kvcache requires indices or both block_table and cache_seqlens")
+    if N == 0:
+        return out.view(B, s_q, H_q, dv), lse.view(B, s_q, H_q).transpose(1, 2).contiguous()
 
     block_size = k_cache.shape[1]
-    max_seq = int(cache_seqlens.max().item()) if cache_seqlens.numel() > 0 else 0
     q_pos = torch.arange(s_q, device=q.device, dtype=torch.int32).view(1, s_q, 1)
-    q_lim = (cache_seqlens.to(torch.int32).view(B, 1, 1) - (s_q - 1 - q_pos)) if (causal and s_q > 1) else cache_seqlens.to(torch.int32).view(B, 1, 1)
+    q_tile = _pick_q_tile(N, H_q, H_kv, D, dv, _KV_CHUNK)
+    b_tile = max(1, q_tile // max(1, s_q))
 
-    def _paged_chunks():
-        if max_seq == 0:
-            yield q_flat.new_zeros((B * s_q, 1, k_cache.shape[2], D), dtype=kv_dt), q_flat.new_zeros((B * s_q, 1, k_cache.shape[2], dv), dtype=kv_dt), torch.zeros((B * s_q, 1), dtype=torch.bool, device=q.device)
-            return
-        for s in range(0, max_seq, _KV_CHUNK):
-            e = min(s + _KV_CHUNK, max_seq)
-            t_pos = torch.arange(s, e, device=q.device, dtype=torch.int32)
-            blk_ids = block_table[:, torch.div(t_pos, block_size, rounding_mode="floor").clamp_max(block_table.shape[1] - 1).long()]
-            raw = k_cache[blk_ids.clamp_min(0).long(), (t_pos % block_size).long().unsqueeze(0)]
-            vals = _dequant_v41_kv(raw, D, kv_dt) if (is_fp8_kvcache or raw.dtype == torch.uint8) else raw.to(kv_dt)
-            vals = vals.unsqueeze(1).expand(B, s_q, -1, -1, -1).reshape(B * s_q, e - s, k_cache.shape[2], D)
-            valid = (blk_ids.unsqueeze(1) >= 0) & (t_pos.view(1, 1, -1) < q_lim)
-            valid = valid.unsqueeze(2).expand(B, s_q, H_q, e - s).reshape(B * s_q, H_q, e - s) if (causal and s_q > 1) else valid.reshape(B * s_q, e - s)
-            yield vals, vals[..., :dv], valid
+    for b0 in range(0, B, b_tile):
+        b1 = min(b0 + b_tile, B)
+        bn = b1 - b0
+        sl_sub = cache_seqlens[b0:b1]
+        bt_sub = block_table[b0:b1]
+        max_seq = int(sl_sub.max().item()) if sl_sub.numel() > 0 else 0
+        q_lim = (sl_sub.to(torch.int32).view(bn, 1, 1) - (s_q - 1 - q_pos)) if (causal and s_q > 1) else sl_sub.to(torch.int32).view(bn, 1, 1)
 
-    out, _, lse = _run_chunked_attn(q_flat, _paged_chunks, dv, scale, attn_sink)
+        def _paged_tile_chunks():
+            if max_seq == 0:
+                yield q_flat.new_zeros((bn * s_q, 1, H_kv, D), dtype=kv_dt), q_flat.new_zeros((bn * s_q, 1, H_kv, dv), dtype=kv_dt), torch.zeros((bn * s_q, 1), dtype=torch.bool, device=q.device)
+                return
+            for s in range(0, max_seq, _KV_CHUNK):
+                e = min(s + _KV_CHUNK, max_seq)
+                t_pos = torch.arange(s, e, device=q.device, dtype=torch.int32)
+                blk_ids = bt_sub[:, torch.div(t_pos, block_size, rounding_mode="floor").clamp_max(bt_sub.shape[1] - 1).long()]
+                raw = k_cache[blk_ids.clamp_min(0).long(), (t_pos % block_size).long().unsqueeze(0)]
+                vals = _dequant_v41_kv(raw, D, kv_dt) if (is_fp8_kvcache or raw.dtype == torch.uint8) else raw.to(kv_dt)
+                vals = vals.unsqueeze(1).expand(bn, s_q, -1, -1, -1).reshape(bn * s_q, e - s, H_kv, D)
+                valid = (blk_ids.unsqueeze(1) >= 0) & (t_pos.view(1, 1, -1) < q_lim)
+                valid = valid.unsqueeze(2).expand(bn, s_q, H_q, e - s).reshape(bn * s_q, H_q, e - s) if (causal and s_q > 1) else valid.reshape(bn * s_q, e - s)
+                yield vals, vals[..., :dv], valid
+
+        t_out, _, t_lse = _run_chunked_attn(q_flat[b0 * s_q : b1 * s_q], _paged_tile_chunks, dv, scale, attn_sink)
+        out[b0 * s_q : b1 * s_q].copy_(t_out)
+        lse[b0 * s_q : b1 * s_q].copy_(t_lse)
+
     return out.view(B, s_q, H_q, dv), lse.view(B, s_q, H_q).transpose(1, 2).contiguous()
 
 

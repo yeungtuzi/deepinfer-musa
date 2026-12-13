@@ -10,6 +10,9 @@ import triton
 import triton.language as tl
 
 _WORD = 32
+_Q_TILE = 512
+_K_TILE = 4096
+_FILL_VAL = float("-inf")
 _LUT_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
 
@@ -78,30 +81,32 @@ def _dequant_paged_kv_k(kv_ptr, out_ptr, val_lut, sf_lut, n_blk, blk_size, dim, 
 
 
 @triton.jit
-def _mqa_score_dense_shared_k(q_ptr, k_ptr, w_ptr, ke_ptr, out_ptr, T, N, K, ks0, w_stride_t, ke_stride,
+def _mqa_score_dense_shared_k(q_ptr, k_ptr, w_ptr, ke_ptr, out_ptr, T, N, K, ks0, k_offset, w_stride_t, ke_stride, out_stride_t,
                               H: tl.constexpr, D: tl.constexpr, H_PAD: tl.constexpr, D_PAD: tl.constexpr,
-                              BLOCK_T: tl.constexpr, BLOCK_N: tl.constexpr):
+                              BLOCK_T: tl.constexpr, BLOCK_N: tl.constexpr, FILL_VAL: tl.constexpr):
     pid_t, pid_n = tl.program_id(0), tl.program_id(1)
     t_offs, n_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T), pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_col = k_offset + n_offs
     d_offs, h_offs, th_offs = tl.arange(0, D_PAD), tl.arange(0, H_PAD), tl.arange(0, BLOCK_T * H_PAD)
     q_t, q_h = pid_t * BLOCK_T + (th_offs // H_PAD), th_offs % H_PAD
     q = tl.load(q_ptr + (q_t[:, None] * H + q_h[:, None]) * D + d_offs[None, :],
                 mask=(q_t[:, None] < T) & (q_h[:, None] < H) & (d_offs[None, :] < D), other=0.0)
-    k_idx = ks0 + n_offs
+    k_idx = ks0 + n_col
     k = tl.load(k_ptr + k_idx[:, None] * D + d_offs[None, :],
                 mask=(n_offs[:, None] < N) & (k_idx[:, None] >= 0) & (k_idx[:, None] < K) & (d_offs[None, :] < D), other=0.0)
     acc = tl.reshape(tl.maximum(tl.dot(q, tl.trans(k), out_dtype=tl.float32), 0.0), (BLOCK_T, H_PAD, BLOCK_N))
     w = tl.load(w_ptr + t_offs[:, None] * w_stride_t + h_offs[None, :], mask=(t_offs[:, None] < T) & (h_offs[None, :] < H), other=0.0).to(tl.float32)
     res = tl.sum(acc * w[:, :, None], axis=1)
     ke = tl.load(ke_ptr + t_offs * ke_stride, mask=t_offs < T, other=0)
-    valid = (n_offs[None, :] < (ke[:, None] - ks0)) & (k_idx[None, :] >= 0) & (k_idx[None, :] < K)
-    res = tl.where(valid, res, -1.0e30)
-    tl.store(out_ptr + t_offs[:, None] * N + n_offs[None, :], res.to(tl.bfloat16), mask=(t_offs[:, None] < T) & (n_offs[None, :] < N))
+    valid = (n_col[None, :] < (ke[:, None] - ks0)) & (k_idx[None, :] >= 0) & (k_idx[None, :] < K)
+    res = tl.where(valid, res, FILL_VAL)
+    tl.store(out_ptr + t_offs[:, None] * out_stride_t + n_offs[None, :], res.to(tl.bfloat16), mask=(t_offs[:, None] < T) & (n_offs[None, :] < N))
 
 
 @triton.jit
-def _mqa_score_indexed_k(q_ptr, k_ptr, w_ptr, idx_ptr, out_ptr, T, N, w_stride_t,
-                         H: tl.constexpr, D: tl.constexpr, H_PAD: tl.constexpr, D_PAD: tl.constexpr, BLOCK_N: tl.constexpr):
+def _mqa_score_indexed_k(q_ptr, k_ptr, w_ptr, idx_ptr, out_ptr, T, N, w_stride_t, out_stride_t,
+                         H: tl.constexpr, D: tl.constexpr, H_PAD: tl.constexpr, D_PAD: tl.constexpr,
+                         BLOCK_N: tl.constexpr, FILL_VAL: tl.constexpr):
     t, n_offs = tl.program_id(0), tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     h_offs, d_offs, n_m = tl.arange(0, H_PAD), tl.arange(0, D_PAD), n_offs < N
     idx = tl.load(idx_ptr + t * N + n_offs, mask=n_m, other=-1)
@@ -111,49 +116,50 @@ def _mqa_score_indexed_k(q_ptr, k_ptr, w_ptr, idx_ptr, out_ptr, T, N, w_stride_t
     k = tl.load(k_ptr + safe_idx[:, None] * D + d_offs[None, :], mask=valid_k[:, None] & (d_offs[None, :] < D), other=0.0)
     acc = tl.maximum(tl.dot(q, tl.trans(k), out_dtype=tl.float32), 0.0)
     w = tl.load(w_ptr + t * w_stride_t + h_offs, mask=h_offs < H, other=0.0).to(tl.float32)
-    res = tl.where(idx == -1, -1.0e30, tl.sum(acc * w[:, None], axis=0))
-    tl.store(out_ptr + t * N + n_offs, res.to(tl.bfloat16), mask=n_m)
+    res = tl.where(idx == -1, FILL_VAL, tl.sum(acc * w[:, None], axis=0))
+    tl.store(out_ptr + t * out_stride_t + n_offs, res.to(tl.bfloat16), mask=n_m)
 
 
 @triton.jit
-def _build_dense_idx_k(ks_ptr, ke_ptr, idx_ptr, N, K, ks_s, ke_s, BLOCK_N: tl.constexpr):
+def _build_dense_idx_k(ks_ptr, ke_ptr, idx_ptr, N, K, k_offset, ks_s, ke_s, BLOCK_N: tl.constexpr):
     t, n_offs = tl.program_id(0), tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     ks, ke = tl.load(ks_ptr + t * ks_s), tl.load(ke_ptr + t * ke_s)
-    pos = ks + n_offs
-    tl.store(idx_ptr + t * N + n_offs, tl.where((n_offs < (ke - ks)) & (pos >= 0) & (pos < K), pos, -1), mask=n_offs < N)
+    n_col = k_offset + n_offs
+    pos = ks + n_col
+    tl.store(idx_ptr + t * N + n_offs, tl.where((n_col < (ke - ks)) & (pos >= 0) & (pos < K), pos, -1), mask=n_offs < N)
 
 
 @triton.jit
-def _build_sparse_idx_k(cand_ptr, idx_ptr, N, K, nb, B, c_s0, c_s1, BLOCK_N: tl.constexpr):
+def _build_sparse_idx_k(cand_ptr, idx_ptr, N, K, k_offset, nb, B, c_s0, c_s1, BLOCK_N: tl.constexpr):
     t, n_offs = tl.program_id(0), tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    m = n_offs < N
-    bid = tl.load(cand_ptr + t * c_s0 + (n_offs // B) * c_s1, mask=m & ((n_offs // B) < nb), other=-1)
-    pos = bid * B + (n_offs % B)
+    m, n_col = n_offs < N, k_offset + n_offs
+    bid = tl.load(cand_ptr + t * c_s0 + (n_col // B) * c_s1, mask=m & ((n_col // B) < nb), other=-1)
+    pos = bid * B + (n_col % B)
     tl.store(idx_ptr + t * N + n_offs, tl.where((bid >= 0) & (pos >= 0) & (pos < K), pos, -1), mask=m)
 
 
 @triton.jit
-def _build_paged_idx_k(lens_ptr, bt_ptr, qidx_ptr, idx_ptr, N, blk_size, bt_rows, bt_cols, l_s, bt_s0, bt_s1,
+def _build_paged_idx_k(lens_ptr, bt_ptr, qidx_ptr, idx_ptr, N, k_offset, t_offset, blk_size, bt_rows, bt_cols, l_s, bt_s0, bt_s1,
                        HAS_QIDX: tl.constexpr, BLOCK_N: tl.constexpr):
     t, n_offs = tl.program_id(0), tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    m, klen = n_offs < N, tl.load(lens_ptr + t * l_s)
-    t_bt = tl.minimum(tl.maximum(tl.load(qidx_ptr + t) if HAS_QIDX else t, 0), bt_rows - 1)
-    blk = n_offs // blk_size
+    m, n_col, klen = n_offs < N, k_offset + n_offs, tl.load(lens_ptr + t * l_s)
+    t_bt = tl.minimum(tl.maximum(tl.load(qidx_ptr + t) if HAS_QIDX else (t + t_offset), 0), bt_rows - 1)
+    blk = n_col // blk_size
     page = tl.load(bt_ptr + t_bt * bt_s0 + tl.minimum(blk, bt_cols - 1) * bt_s1, mask=m & (blk < bt_cols), other=-1)
-    tl.store(idx_ptr + t * N + n_offs, tl.where(n_offs >= klen, -1, tl.where((page >= 0) & (blk < bt_cols), page * blk_size + (n_offs % blk_size), -2)), mask=m)
+    tl.store(idx_ptr + t * N + n_offs, tl.where(n_col >= klen, -1, tl.where((page >= 0) & (blk < bt_cols), page * blk_size + (n_col % blk_size), -2)), mask=m)
 
 
 @triton.jit
-def _build_paged_sparse_idx_k(cand_ptr, bt_ptr, idx_ptr, N, nb, B, blk_size, total_slots, bt_rows, bt_cols, c_s0, c_s1, bt_s0, bt_s1,
+def _build_paged_sparse_idx_k(cand_ptr, bt_ptr, idx_ptr, N, k_offset, t_offset, nb, B, blk_size, total_slots, bt_rows, bt_cols, c_s0, c_s1, bt_s0, bt_s1,
                               USE_BT: tl.constexpr, BLOCK_N: tl.constexpr):
     t, n_offs = tl.program_id(0), tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    m = n_offs < N
-    bid = tl.load(cand_ptr + t * c_s0 + (n_offs // B) * c_s1, mask=m & ((n_offs // B) < nb), other=-1)
-    off = n_offs % B
+    m, n_col = n_offs < N, k_offset + n_offs
+    bid = tl.load(cand_ptr + t * c_s0 + (n_col // B) * c_s1, mask=m & ((n_col // B) < nb), other=-1)
+    off = n_col % B
     if USE_BT:
         pos = bid * B + off
         blk = pos // blk_size
-        page = tl.load(bt_ptr + tl.minimum(t, bt_rows - 1) * bt_s0 + tl.minimum(blk, bt_cols - 1) * bt_s1, mask=m & (bid >= 0) & (blk < bt_cols), other=-1)
+        page = tl.load(bt_ptr + tl.minimum(t + t_offset, bt_rows - 1) * bt_s0 + tl.minimum(blk, bt_cols - 1) * bt_s1, mask=m & (bid >= 0) & (blk < bt_cols), other=-1)
         slot = page * blk_size + (pos % blk_size)
         out = tl.where((bid < 0) | (pos < 0), -1, tl.where((page >= 0) & (blk < bt_cols) & (slot < total_slots), slot, -2))
     else:
@@ -167,37 +173,72 @@ def _split(x: Any) -> tuple[torch.Tensor, torch.Tensor | None]: return (x[0], x[
 def _infer_dim(q: Any, kv: Any = None, dim: int | None = None) -> int:
     if dim is not None: return int(dim)
     qq, qsf = _split(q)
-    if qsf is not None: return int(qsf.shape[-1]) * _WORD
-    if kv is not None and _split(kv)[1] is not None: return int(_split(kv)[1].shape[-1]) * _WORD
+    if qq.dim() == 4: qq = qq.squeeze(1)
+    if qsf is not None:
+        q_rows = max(1, int(qq.numel()) // max(1, int(qq.shape[-1])))
+        return ((int(qsf.numel()) * int(qsf.element_size())) // q_rows) * _WORD
+    if kv is not None and _split(kv)[1] is not None:
+        kq, ksf = _split(kv)
+        return ((int(ksf.numel()) * int(ksf.element_size())) // max(1, int(kq.shape[0]))) * _WORD
     return int(qq.shape[-1])
 
 def _dequant_2d(pay: torch.Tensor, sf: torch.Tensor | None, dim: int) -> torch.Tensor:
     e4m3_lut, e2m1_lut, sf_lut = _get_luts(pay.device)
     p2 = pay.reshape(-1, pay.shape[-1])
+    if not p2.is_contiguous():
+        p2 = p2.contiguous()
     rows, stored = int(p2.shape[0]), int(p2.shape[1])
     out = torch.empty((rows, dim), dtype=torch.bfloat16, device=pay.device)
     if rows > 0:
-        has_sf, s2 = sf is not None, (sf.reshape(-1, sf.shape[-1]) if sf is not None else p2)
+        has_sf = sf is not None
+        if has_sf:
+            s_c = sf if sf.is_contiguous() else sf.contiguous()
+            sf_sr = (int(s_c.numel()) * int(s_c.element_size())) // max(1, rows)
+            sf_sc = 1
+        else:
+            s_c, sf_sr, sf_sc = p2, 0, 0
         is_fp4 = (stored * 2 == dim) and (stored != dim) and (p2.element_size() == 1)
-        _dequant_2d_k[(rows,)](p2, s2, out, e2m1_lut if is_fp4 else e4m3_lut, sf_lut, rows, dim, stored,
-                               p2.stride(0), p2.stride(1), s2.stride(0), s2.stride(1),
+        _dequant_2d_k[(rows,)](p2, s_c, out, e2m1_lut if is_fp4 else e4m3_lut, sf_lut, rows, dim, stored,
+                               p2.stride(0), p2.stride(1), sf_sr, sf_sc,
                                IS_FP4=is_fp4, HAS_SF=has_sf, BLOCK_C=max(16, triton.next_power_of_2(stored)), num_warps=4, num_stages=2)
     return out
 
 def _prepare_q_w(q: Any, weights: torch.Tensor, dim: int) -> tuple[torch.Tensor, torch.Tensor, int, int]:
     qq, qsf = _split(q)
-    if qq.dim() == 4: qq, qsf = qq.squeeze(1), (qsf.squeeze(1) if qsf is not None and qsf.dim() == 4 else qsf)
+    if qq.dim() == 4:
+        qq = qq.squeeze(1)
+        if qsf is not None and qsf.dim() >= 3 and int(qsf.shape[1]) == 1:
+            qsf = qsf.squeeze(1)
     T, H = int(qq.shape[0]), int(qq.shape[1])
     return _dequant_2d(qq, qsf, dim).view(T, H, dim), (weights if weights.stride(-1) == 1 else weights.contiguous()), T, H
 
-def _run_indexed_score(q_bf: torch.Tensor, k_bf: torch.Tensor, w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-    T, H, D, N = *q_bf.shape, int(idx.shape[1])
-    out = torch.empty((T, N), dtype=torch.bfloat16, device=q_bf.device)
+def _run_indexed_score(q_bf: torch.Tensor, k_bf: torch.Tensor, w: torch.Tensor, idx: torch.Tensor,
+                       out: torch.Tensor | None = None) -> torch.Tensor:
+    T, H, D = q_bf.shape
+    N = int(idx.shape[1])
+    if out is None:
+        out = torch.empty((T, N), dtype=torch.bfloat16, device=q_bf.device)
     if T > 0 and N > 0:
         _mqa_score_indexed_k[(T, triton.cdiv(N, 64))](
-            q_bf, k_bf, w, idx, out, T, N, w.stride(0),
-            H=H, D=D, H_PAD=max(16, triton.next_power_of_2(H)), D_PAD=max(16, triton.next_power_of_2(D)), BLOCK_N=64, num_warps=4, num_stages=2)
+            q_bf, k_bf, w, idx, out, T, N, w.stride(0), out.stride(0),
+            H=H, D=D, H_PAD=max(16, triton.next_power_of_2(H)), D_PAD=max(16, triton.next_power_of_2(D)),
+            BLOCK_N=64, FILL_VAL=_FILL_VAL, num_warps=4, num_stages=2)
     return out
+
+
+def _resolve_out_width(req_len: int | None, klen_max: int, name: str) -> int:
+    if req_len is None or int(req_len) == 0:
+        return max(0, klen_max)
+    w = int(req_len)
+    if w < 0 or w < klen_max:
+        raise ValueError(f"{name} ({w}) < max valid key length ({klen_max})")
+    return w
+
+
+def _alloc_out(T: int, width: int, klen_max: int, device: torch.device) -> torch.Tensor:
+    if width > klen_max and T > 0:
+        return torch.full((T, width), _FILL_VAL, dtype=torch.bfloat16, device=device)
+    return torch.empty((T, width), dtype=torch.bfloat16, device=device)
 
 def _dequant_paged_cache(kv_cache: torch.Tensor, dim: int) -> torch.Tensor:
     n_blk, blk_size, _, rec = kv_cache.shape
@@ -222,28 +263,46 @@ def _resolve_cand(schedule_metadata: torch.Tensor, candidate_blocks: torch.Tenso
 
 
 def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0, *, dim: int | None = None) -> torch.Tensor:
-    """Dense MQA logits: sum_h relu(q[t,h,:] @ k[ks[t]+j,:]) * weights[t,h] -> [T, klen_max] bf16."""
+    """Dense MQA logits: sum_h relu(q[t,h,:] @ k[ks[t]+j,:]) * weights[t,h] -> [T, W] bf16."""
     D = _infer_dim(q, kv, dim)
     q_bf, w, T, H = _prepare_q_w(q, weights, D)
     kq, ksf = _split(kv)
     K, ks, ke = int(kq.shape[0]), ks.reshape(-1), ke.reshape(-1)
     if T == 0:
-        return torch.empty((0, 0), dtype=torch.bfloat16, device=q_bf.device)
+        w_out = _resolve_out_width(max_seqlen_k, 0, "max_seqlen_k")
+        return torch.empty((0, w_out), dtype=torch.bfloat16, device=q_bf.device)
     ks_min, ks_max, klen_max = [int(v) for v in torch.stack([ks[:T].min(), ks[:T].max(), (ke[:T] - ks[:T]).max()]).tolist()]
-    if klen_max <= 0:
+    w_out = _resolve_out_width(max_seqlen_k, max(0, klen_max), "max_seqlen_k")
+    if w_out == 0:
         return torch.empty((T, 0), dtype=torch.bfloat16, device=q_bf.device)
-    k_bf = _dequant_2d(kq, ksf, D)
-    if ks_min == ks_max:
-        out = torch.empty((T, klen_max), dtype=torch.bfloat16, device=q_bf.device)
-        H_PAD = max(2, triton.next_power_of_2(H))
-        BLOCK_T, BLOCK_N = max(16 // H_PAD, min(16, 128 // H_PAD)), (128 if klen_max >= 128 else 64)
-        _mqa_score_dense_shared_k[(triton.cdiv(T, BLOCK_T), triton.cdiv(klen_max, BLOCK_N))](
-            q_bf, k_bf, w, ke, out, T, klen_max, K, ks_min, w.stride(0), ke.stride(0),
-            H=H, D=D, H_PAD=H_PAD, D_PAD=max(16, triton.next_power_of_2(D)), BLOCK_T=BLOCK_T, BLOCK_N=BLOCK_N, num_warps=4, num_stages=2)
+    out = _alloc_out(T, w_out, max(0, klen_max), q_bf.device)
+    if klen_max <= 0:
         return out
-    idx = torch.empty((T, klen_max), dtype=torch.int32, device=q_bf.device)
-    _build_dense_idx_k[(T, triton.cdiv(klen_max, 256))](ks, ke, idx, klen_max, K, ks.stride(0), ke.stride(0), BLOCK_N=256)
-    return _run_indexed_score(q_bf, k_bf, w, idx)
+    k_bf = _dequant_2d(kq, ksf, D)
+    shared = (ks_min == ks_max)
+    H_PAD = max(2, triton.next_power_of_2(H))
+    D_PAD = max(16, triton.next_power_of_2(D))
+    BLOCK_T = max(16 // H_PAD, min(16, 128 // H_PAD))
+    for q0 in range(0, T, _Q_TILE):
+        q1 = min(q0 + _Q_TILE, T)
+        tq = q1 - q0
+        for k0 in range(0, klen_max, _K_TILE):
+            k1 = min(k0 + _K_TILE, klen_max)
+            nk = k1 - k0
+            if shared:
+                bn = 128 if nk >= 128 else 64
+                _mqa_score_dense_shared_k[(triton.cdiv(tq, BLOCK_T), triton.cdiv(nk, bn))](
+                    q_bf[q0:q1], k_bf, w[q0:q1], ke[q0:q1], out[q0:q1, k0:k1], tq, nk, K, ks_min, k0,
+                    w.stride(0), ke.stride(0), out.stride(0),
+                    H=H, D=D, H_PAD=H_PAD, D_PAD=D_PAD, BLOCK_T=BLOCK_T, BLOCK_N=bn, FILL_VAL=_FILL_VAL,
+                    num_warps=4, num_stages=2)
+            else:
+                idx = torch.empty((tq, nk), dtype=torch.int32, device=q_bf.device)
+                _build_dense_idx_k[(tq, triton.cdiv(nk, 256))](
+                    ks[q0:q1], ke[q0:q1], idx, nk, K, k0, ks.stride(0), ke.stride(0), BLOCK_N=256)
+                _run_indexed_score(q_bf[q0:q1], k_bf, w[q0:q1], idx, out[q0:q1, k0:k1])
+                del idx
+    return out
 
 
 def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_blocks, candidate_block_size,
@@ -257,9 +316,21 @@ def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_b
     N = nb * B
     if T == 0 or N == 0:
         return torch.empty((T, N), dtype=torch.bfloat16, device=q_bf.device)
-    idx = torch.empty((T, N), dtype=torch.int32, device=q_bf.device)
-    _build_sparse_idx_k[(T, triton.cdiv(N, 256))](cand, idx, N, int(kq.shape[0]), nb, B, cand.stride(0), cand.stride(1), BLOCK_N=256)
-    return _run_indexed_score(q_bf, _dequant_2d(kq, ksf, D), w, idx)
+    k_bf = _dequant_2d(kq, ksf, D)
+    K = int(kq.shape[0])
+    out = torch.empty((T, N), dtype=torch.bfloat16, device=q_bf.device)
+    for q0 in range(0, T, _Q_TILE):
+        q1 = min(q0 + _Q_TILE, T)
+        tq = q1 - q0
+        for k0 in range(0, N, _K_TILE):
+            k1 = min(k0 + _K_TILE, N)
+            nk = k1 - k0
+            idx = torch.empty((tq, nk), dtype=torch.int32, device=q_bf.device)
+            _build_sparse_idx_k[(tq, triton.cdiv(nk, 256))](
+                cand[q0:q1], idx, nk, K, k0, nb, B, cand.stride(0), cand.stride(1), BLOCK_N=256)
+            _run_indexed_score(q_bf[q0:q1], k_bf, w[q0:q1], idx, out[q0:q1, k0:k1])
+            del idx
+    return out
 
 
 def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, schedule_metadata, max_context_len,
@@ -268,14 +339,31 @@ def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, s
     D = _infer_dim(q, None, dim)
     q_bf, w, T, _ = _prepare_q_w(q, weights, D)
     lens = context_lens.reshape(-1)
-    N = int(lens[:T].max().item()) if T else 0
-    if T == 0 or N <= 0:
-        return torch.empty((T, max(0, N)), dtype=torch.bfloat16, device=q_bf.device)
-    idx, qidx = torch.empty((T, N), dtype=torch.int32, device=q_bf.device), (indices.reshape(-1) if indices is not None else lens)
-    _build_paged_idx_k[(T, triton.cdiv(N, 256))](
-        lens, block_tables, qidx, idx, N, int(kv_cache.shape[1]), int(block_tables.shape[0]), int(block_tables.shape[1]),
-        lens.stride(0), block_tables.stride(0), block_tables.stride(1), HAS_QIDX=(indices is not None), BLOCK_N=256)
-    return _run_indexed_score(q_bf, _dequant_paged_cache(kv_cache, D), w, idx)
+    klen_max = int(lens[:T].max().item()) if T else 0
+    w_out = _resolve_out_width(max_context_len, max(0, klen_max), "max_context_len")
+    if T == 0 or w_out == 0:
+        return torch.empty((T, w_out), dtype=torch.bfloat16, device=q_bf.device)
+    out = _alloc_out(T, w_out, max(0, klen_max), q_bf.device)
+    if klen_max <= 0:
+        return out
+    k_bf = _dequant_paged_cache(kv_cache, D)
+    qidx = indices.reshape(-1) if indices is not None else lens
+    has_qidx = indices is not None
+    blk_size, bt_rows, bt_cols = int(kv_cache.shape[1]), int(block_tables.shape[0]), int(block_tables.shape[1])
+    for q0 in range(0, T, _Q_TILE):
+        q1 = min(q0 + _Q_TILE, T)
+        tq = q1 - q0
+        qidx_slice = qidx[q0:q1] if has_qidx else lens[q0:q1]
+        for k0 in range(0, klen_max, _K_TILE):
+            k1 = min(k0 + _K_TILE, klen_max)
+            nk = k1 - k0
+            idx = torch.empty((tq, nk), dtype=torch.int32, device=q_bf.device)
+            _build_paged_idx_k[(tq, triton.cdiv(nk, 256))](
+                lens[q0:q1], block_tables, qidx_slice, idx, nk, k0, q0, blk_size, bt_rows, bt_cols,
+                lens.stride(0), block_tables.stride(0), block_tables.stride(1), HAS_QIDX=has_qidx, BLOCK_N=256)
+            _run_indexed_score(q_bf[q0:q1], k_bf, w[q0:q1], idx, out[q0:q1, k0:k1])
+            del idx
+    return out
 
 
 def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num_candidate_blocks, candidate_block_size,
@@ -288,11 +376,25 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num
     N = nb * B
     if T == 0 or N == 0:
         return torch.empty((T, N), dtype=torch.bfloat16, device=q_bf.device)
-    k_bf, idx, bt = _dequant_paged_cache(kv_cache, D), torch.empty((T, N), dtype=torch.int32, device=q_bf.device), (block_tables if block_tables is not None else cand)
-    _build_paged_sparse_idx_k[(T, triton.cdiv(N, 256))](
-        cand, bt, idx, N, nb, B, int(kv_cache.shape[1]), int(k_bf.shape[0]), int(bt.shape[0]), int(bt.shape[1]),
-        cand.stride(0), cand.stride(1), bt.stride(0), bt.stride(1), USE_BT=(block_tables is not None), BLOCK_N=256)
-    return _run_indexed_score(q_bf, k_bf, w, idx)
+    k_bf = _dequant_paged_cache(kv_cache, D)
+    bt = block_tables if block_tables is not None else cand
+    use_bt = block_tables is not None
+    blk_size, total_slots = int(kv_cache.shape[1]), int(k_bf.shape[0])
+    bt_rows, bt_cols = int(bt.shape[0]), int(bt.shape[1])
+    out = torch.empty((T, N), dtype=torch.bfloat16, device=q_bf.device)
+    for q0 in range(0, T, _Q_TILE):
+        q1 = min(q0 + _Q_TILE, T)
+        tq = q1 - q0
+        for k0 in range(0, N, _K_TILE):
+            k1 = min(k0 + _K_TILE, N)
+            nk = k1 - k0
+            idx = torch.empty((tq, nk), dtype=torch.int32, device=q_bf.device)
+            _build_paged_sparse_idx_k[(tq, triton.cdiv(nk, 256))](
+                cand[q0:q1], bt, idx, nk, k0, q0, nb, B, blk_size, total_slots, bt_rows, bt_cols,
+                cand.stride(0), cand.stride(1), bt.stride(0), bt.stride(1), USE_BT=use_bt, BLOCK_N=256)
+            _run_indexed_score(q_bf[q0:q1], k_bf, w[q0:q1], idx, out[q0:q1, k0:k1])
+            del idx
+    return out
 
 
 __all__ = ["fp8_fp4_mqa_logits", "fp8_fp4_sparse_mqa_logits", "fp8_fp4_paged_mqa_logits", "fp8_fp4_paged_sparse_mqa_logits"]

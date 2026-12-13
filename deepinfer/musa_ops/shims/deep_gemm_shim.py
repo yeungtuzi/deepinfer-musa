@@ -331,6 +331,24 @@ _MQA_THREADS_PREV: list = [None]
 _MQA_BT: list = [None]     # block_tables [int32, T x max_blocks] of the current decode call
 _MQA_CAND: list = [None]   # candidate block ids [int32, T x n_candidate_blocks] of the current call
 _MQA_DIM: list = [None]    # index head dim of the current call (MQA.head_dim), else None
+# T13P: the same ids archived under the schedule they were produced for. The caller hands the
+# schedule object back to the sparse entries, so those entries read the ids of *that* schedule
+# rather than the last call's, which a cross-layer candidate rewrite can turn stale. The schedule is
+# its own key: the producers return an empty tensor and the caller's cache holds that very object.
+# An empty schedule (a caller outside ``index_attn.py``) falls back to ``_MQA_CAND``. The archive
+# stays bounded because a key repeats instead of accumulating; ``index_attn.py`` drops a stale entry
+# when the candidate source clears the schedule cache.
+_MQA_CAND_BY_KEY: dict = {}
+
+
+def _mqa_cand(schedule_metadata: Any = None) -> Any:
+    """Candidate ids archived for ``schedule_metadata``, else the last ids recorded by the caller."""
+    if isinstance(schedule_metadata, torch.Tensor) and schedule_metadata.numel() == 0:
+        archived = _MQA_CAND_BY_KEY.get(schedule_metadata)
+        if archived is not None:
+            return archived
+    return _MQA_CAND[0]
+
 
 _MQA_E4M3_EXP = (2.0 ** -7, 2.0 ** -6, 2.0 ** -5, 2.0 ** -4, 2.0 ** -3, 2.0 ** -2, 2.0 ** -1, 2.0 ** 0,
                  2.0 ** 1, 2.0 ** 2, 2.0 ** 3, 2.0 ** 4, 2.0 ** 5, 2.0 ** 6, 2.0 ** 7, 2.0 ** 8)
@@ -657,12 +675,41 @@ def get_paged_sparse_mqa_logits_metadata(context_lens, block_tables, query_indic
     return torch.empty(0, dtype=torch.int32, device=context_lens.device)
 
 
-def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.Tensor:
-    """Prefill, dense: key ``j`` of a row is the global key ``ks[t] + j``.
+def _mqa_use_gpu(qq: torch.Tensor) -> bool:
+    return qq.device.type == "musa" and os.environ.get("DEEPINFER_MQA_FORCE_CPU", "0") != "1"
 
-    T13k7: the host decode and the score are torch on the host (multi-threaded BLAS); the key-set
-    placement above (``ks``/``klen``) and the output contract are unchanged from T13k3."""
-    qq, _ = _mqa_split(q)
+
+def _mqa_dim_hint(qq: torch.Tensor, qsf: torch.Tensor | None) -> int | None:
+    hd = _MQA_DIM[0]
+    if hd is not None and (qsf is None or int(qq.shape[-1]) in (int(hd), int(hd) // 2)):
+        return int(hd)
+    return None
+
+
+def _mqa_resolve_width(req_len: int | None, klen_max: int, name: str) -> int:
+    if req_len is None or int(req_len) == 0:
+        return max(0, klen_max)
+    w = int(req_len)
+    if w < 0 or w < klen_max:
+        raise ValueError(f"{name} ({w}) < max valid key length ({klen_max})")
+    return w
+
+
+def _mqa_pad_width(out: torch.Tensor, width: int) -> torch.Tensor:
+    if out.shape[1] == width:
+        return out
+    res = torch.full((out.shape[0], width), float("-inf"), dtype=out.dtype, device=out.device)
+    if out.shape[1] > 0:
+        res[:, : out.shape[1]] = out
+    return res
+
+
+def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.Tensor:
+    """Prefill, dense: key ``j`` of a row is the global key ``ks[t] + j``."""
+    qq, qsf = _mqa_split(q)
+    if _mqa_use_gpu(qq):
+        from deepinfer.musa_ops.kernels import mqa_logits_musa
+        return mqa_logits_musa.fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k=max_seqlen_k, dim=_mqa_dim_hint(qq, qsf))
     dim = _mqa_dim(q, kv)
     qh = _mqa_q(q, dim)                     # numpy: key-set placement, unchanged (T13k5b)
     kq, ksf = _mqa_split(kv)
@@ -670,7 +717,9 @@ def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.T
     ks_n, ke_n = _mqa_cpu(ks[:T]).numpy().astype(np.int64), _mqa_cpu(ke[:T]).numpy().astype(np.int64)
     klen = ke_n - ks_n
     n = int(klen.max()) if T else 0
-    assert n > 0, f"fp8_fp4_mqa_logits: every row has klen<=0 ({klen[:8].tolist()})"
+    w_out = _mqa_resolve_width(max_seqlen_k, max(0, n), "max_seqlen_k")
+    if T == 0 or n <= 0:
+        return torch.full((T, w_out), float("-inf"), dtype=torch.bfloat16, device=qq.device)
     keys_t = _mqa_dec(kq, ksf, _mqa_rows(kq), dim, _mqa_kv_fp4(kv))
     keys_t = keys_t.contiguous().clone() if isinstance(keys_t, torch.Tensor) else \
         torch.from_numpy(np.ascontiguousarray(_mqa_np(keys_t)))
@@ -689,7 +738,7 @@ def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.T
     finally:
         _mqa_threads(False)
     valid = torch.from_numpy(np.arange(n)[None, :] < klen[:, None])
-    return _mqa_out(score, valid, qq.device)
+    return _mqa_pad_width(_mqa_out(score, valid, qq.device), w_out)
 
 
 def _mqa_restore(cand: torch.Tensor, klen: np.ndarray, block: int) -> tuple[np.ndarray, np.ndarray]:
@@ -703,13 +752,19 @@ def _mqa_restore(cand: torch.Tensor, klen: np.ndarray, block: int) -> tuple[np.n
 
 def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_blocks, candidate_block_size, use_unaligned_ks: bool = False) -> torch.Tensor:
     """Prefill, candidate blocks: one column per (candidate block slot, offset) of the row."""
-    qq, _ = _mqa_split(q)
+    qq, qsf = _mqa_split(q)
+    cand = _mqa_cand(schedule_metadata)
+    assert cand is not None, "fp8_fp4_sparse_mqa_logits: no candidate blocks recorded by the caller"
+    if _mqa_use_gpu(qq):
+        from deepinfer.musa_ops.kernels import mqa_logits_musa
+        return mqa_logits_musa.fp8_fp4_sparse_mqa_logits(
+            q, kv, weights, schedule_metadata, num_candidate_blocks, candidate_block_size,
+            use_unaligned_ks=use_unaligned_ks, candidate_blocks=cand, dim=_mqa_dim_hint(qq, qsf),
+        )
     dim = _mqa_dim(q, kv)
     qh = _mqa_q(q, dim)
     kq, ksf = _mqa_split(kv)
     T = int(qh.shape[0])
-    cand = _MQA_CAND[0]
-    assert cand is not None, "fp8_fp4_sparse_mqa_logits: no candidate blocks recorded by the caller"
     nk = _mqa_rows(kq)
     keys = _mqa_dec(kq, ksf, nk, dim, _mqa_kv_fp4(kv))
     klen = np.full((T,), nk, dtype=np.int64)
@@ -728,10 +783,20 @@ def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_b
 def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, schedule_metadata, max_context_len, *, indices=None, use_ascend_kv_layout: bool = False) -> torch.Tensor:
     """Decode, dense: row t scores logical keys [0, klen[t]) through its own block table."""
     _MQA_BT[0:1] = [block_tables.contiguous()]
+    qq, qsf = _mqa_split(q)
+    if _mqa_use_gpu(qq):
+        from deepinfer.musa_ops.kernels import mqa_logits_musa
+        return mqa_logits_musa.fp8_fp4_paged_mqa_logits(
+            q, kv_cache, weights, context_lens, block_tables, schedule_metadata, max_context_len,
+            indices=indices, use_ascend_kv_layout=use_ascend_kv_layout, dim=_mqa_dim_hint(qq, qsf),
+        )
     klen = _mqa_cpu(context_lens).reshape(-1).numpy().astype(np.int64)
     n = int(klen.max()) if klen.size else 0
+    w_out = _mqa_resolve_width(max_context_len, max(0, n), "max_context_len")
+    if int(klen.size) == 0 or n <= 0:
+        return torch.full((int(klen.size), w_out), float("-inf"), dtype=torch.bfloat16, device=qq.device)
     sel = np.repeat(np.arange(n)[None, :], int(klen.size), axis=0)
-    return _mqa_paged(q, kv_cache, weights, sel, np.arange(n)[None, :] < klen[:, None])
+    return _mqa_pad_width(_mqa_paged(q, kv_cache, weights, sel, np.arange(n)[None, :] < klen[:, None]), w_out)
 
 
 def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num_candidate_blocks, candidate_block_size) -> torch.Tensor:
@@ -743,8 +808,15 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num
     offset ``f`` of the block sits at slot ``id + f``. The shim resolves the slot itself instead of
     re-deriving a logical key, so a candidate whose slot does not start at its own page still reads
     the key the caller selected."""
-    cand = _MQA_CAND[0]
+    cand = _mqa_cand(schedule_metadata)
     assert cand is not None, "fp8_fp4_paged_sparse_mqa_logits: no candidate blocks recorded by the caller"
+    qq, qsf = _mqa_split(q)
+    if _mqa_use_gpu(qq):
+        from deepinfer.musa_ops.kernels import mqa_logits_musa
+        return mqa_logits_musa.fp8_fp4_paged_sparse_mqa_logits(
+            q, kv_cache, weights, schedule_metadata, num_candidate_blocks, candidate_block_size,
+            candidate_blocks=cand, dim=_mqa_dim_hint(qq, qsf),
+        )
     B = int(candidate_block_size)
     c = _mqa_cpu(cand).numpy().astype(np.int64)
     slot = c[:, np.arange(c.shape[1] * B) // B] + np.arange(c.shape[1] * B) % B     # block id + offset
