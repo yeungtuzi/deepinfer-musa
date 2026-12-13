@@ -595,6 +595,7 @@ def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.T
     rows = np.clip(ks_n[:, None] + np.arange(n)[None, :], 0, int(keys.shape[0]) - 1)
     valid = np.arange(n)[None, :] < klen[:, None]
     w = _mqa_host(weights[:T]).astype(_MQA_F32).reshape(T, -1)
+    w = w[:, :int(qh.shape[1])]
     return _mqa_out(_mqa_score_rows(qh[:T], keys[rows].reshape(T, n, -1), w), valid, qq.device)
 
 
@@ -621,6 +622,7 @@ def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_b
     klen = np.full((T,), nk, dtype=np.int64)
     pos, valid = _mqa_restore(cand, klen, int(candidate_block_size))
     w = _mqa_host(weights[:T]).astype(_MQA_F32).reshape(T, -1)
+    w = w[:, :int(qh.shape[1])]
     return _mqa_out(_mqa_score_rows(qh[:T], keys[np.clip(pos, 0, nk - 1)], w), valid, qq.device)
 
 
@@ -681,6 +683,7 @@ def _mqa_paged(q, kv_cache, weights, sel: np.ndarray, valid: np.ndarray, by_slot
         scale[codes == e] = float(2) ** (int(e) - 127)
     keys = (vals.reshape(T, n, g, _MQA_WORD) * scale[..., None]).reshape(T, n, -1)
     w = _mqa_host(weights[:T]).astype(_MQA_F32).reshape(T, -1)
+    w = w[:, :int(qh.shape[1])]
     return _mqa_out(_mqa_score_rows(qh[:T], keys, w), valid, qq.device)
 
 
