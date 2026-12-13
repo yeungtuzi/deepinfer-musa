@@ -18,7 +18,13 @@ WALL="${1:-${T13D_WALL_SEC:-720}}"
 # Hard cap: the runner is stopped this many seconds after start, *before* WALL. Default 120 s
 # so a hung 8-rank collective (T13h: ~520 s) costs a fifth of the wall clock and still leaves
 # a stack trace behind. `GATE_HARD_CAP_S=0` disables the cap.
-HARD_CAP="${GATE_HARD_CAP_S:-120}"
+HARD_CAP="${GATE_HARD_CAP_S:-420}"
+# Staged monitoring: one 120 s cap fired before the forward started (a rank spends ~103 s in
+# `loading model`). Only the forward is bounded; its clock starts at the load-complete marker.
+STAGE_LOAD_S="${GATE_LOAD_CAP_S:-240}"
+STAGE_FWD_S="${GATE_FWD_CAP_S:-180}"
+LOAD_MARK=loading model costs
+FWD_MARK=Allocating temporary kvcache for profile run
 STAMP="$(date +%Y%m%d_%H%M%S)"
 PREFIX="${T13_LOG_PREFIX:-t13d}"
 LOG_DIR="$REPO_ROOT/notes"
@@ -42,13 +48,30 @@ nohup bash scripts/run_ep8_eager.sh >"$RUNNER" 2>&1 &
 RUNNER_PID=$!
 echo "[t13d_gate] runner pid=$RUNNER_PID" | tee -a "$STATUS"
 
-deadline=$(( $(date +%s) + WALL ))
-hard_deadline=$(( $(date +%s) + HARD_CAP ))
+start_epoch=$(date +%s)
+deadline=$(( start_epoch + WALL ))
+hard_deadline=$(( start_epoch + HARD_CAP ))
 [ "$HARD_CAP" -le 0 ] && hard_deadline=$(( deadline + 1 ))
 timed_out=0
+stage="load"
+loaded_at=""  # epoch when the load-complete marker first appears
 hard_capped=0
+# Bounded greps: rank logs are append-only, so -m 1 is enough to learn "marker seen".
 while kill -0 "$RUNNER_PID" 2>/dev/null; do
   now=$(date +%s)
+  if [ "$stage" = "load" ] && grep -qhm1 "$LOAD_MARK" "$LOG_DIR/${PREFIX}_rank"*.log 2>/dev/null; then
+    stage="forward"; loaded_at=$now
+    echo "[t13d_gate] load complete at +$(( now - start_epoch ))s -- forward stage, ${STAGE_FWD_S}s cap" | tee -a "$STATUS"
+  fi
+  if [ -n "$loaded_at" ] && [ "$STAGE_FWD_S" -gt 0 ] && [ $(( now - loaded_at )) -ge "$STAGE_FWD_S" ] && ! grep -qhm1 "$FWD_MARK" "$LOG_DIR/${PREFIX}_rank"*.log 2>/dev/null; then
+    stage="forward"; hard_capped=1
+    echo "[t13d_gate] FORWARD stage exceeded ${STAGE_FWD_S}s without a profiling result" >>"$STATUS"; break
+  fi
+  if [ -z "$loaded_at" ] && [ "$STAGE_LOAD_S" -gt 0 ] && [ $(( now - start_epoch )) -ge "$STAGE_LOAD_S" ] \
+    && ! grep -qhm1 "$FWD_MARK" "$LOG_DIR/${PREFIX}_rank"*.log 2>/dev/null; then
+    stage="load"; hard_capped=1
+    echo "[t13d_gate] LOAD stage exceeded ${STAGE_LOAD_S}s without a load-complete marker" >>"$STATUS"; break
+  fi
   if [ "$now" -ge "$hard_deadline" ]; then
     hard_capped=1
     break
@@ -63,7 +86,7 @@ done
 # Hard cap: dump first, terminate second. Each rank has PYTHONFAULTHANDLER=1 and writes fd 2 to
 # its own log, so SIGABRT lands the stacks there; the grace period lets the write finish.
 if [ "$hard_capped" -eq 1 ]; then
-  echo "[t13d_gate] HARD CAP ${HARD_CAP}s EXPIRED -- faulthandler dump, then stop" | tee -a "$STATUS"
+  echo "[t13d_gate] CAP EXPIRED in ${stage} stage (hard ${HARD_CAP}s) -- faulthandler dump, then stop" | tee -a "$STATUS"
   { echo "=== hard-cap live processes ==="; ps -eo pid,ppid,stat,etime,wchan:20,args \
       | grep -F "t13_ep8_entry" | grep -v grep; } >>"$STATUS"
   abort_pids=$(ps -eo pid,args | grep -F "t13_ep8_entry" | grep -v grep | awk '{print $1}')
