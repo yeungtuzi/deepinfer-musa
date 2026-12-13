@@ -342,7 +342,8 @@ for _c, _v in enumerate(_MQA_E4M3_LUT):
         _MQA_CODE_OF.setdefault(float(_v), _c)
 
 
-_MQA_CODE_KEYS = np.array(sorted(_MQA_CODE_OF), dtype=np.float64)
+_MQA_F32 = np.float32
+_MQA_CODE_KEYS = np.array(sorted(_MQA_CODE_OF), dtype=np.float32)
 _MQA_CODE_VALS = np.array([_MQA_CODE_OF[k] for k in sorted(_MQA_CODE_OF)], dtype=np.int64)
 
 
@@ -386,9 +387,9 @@ def _mqa_decode(pay: torch.Tensor, sf: torch.Tensor | None, rows: int, dim: int,
     raw = _mqa_code_byte(pay).reshape(rows, stored)
     if fp4:
         vals = np.stack([raw & 0x0F, (raw >> 4) & 0x0F], axis=-1).reshape(rows, stored * 2)
-        vals = np.asarray(_MQA_FP4_LUT, dtype=np.float64)[vals]
+        vals = np.asarray(_MQA_FP4_LUT, dtype=_MQA_F32)[vals]
     else:
-        vals = np.asarray(_MQA_E4M3_LUT, dtype=np.float64)[raw]
+        vals = np.asarray(_MQA_E4M3_LUT, dtype=_MQA_F32)[raw]
     if sf is not None:
         g = int(dim) // _MQA_WORD
         # one code row per stored row (an fp4 query passes one row per head, which repeats), and the
@@ -396,7 +397,7 @@ def _mqa_decode(pay: torch.Tensor, sf: torch.Tensor | None, rows: int, dim: int,
         raw_codes = _mqa_code_byte(sf)
         per_row = int(raw_codes.size) // max(1, rows)          # head-major rows repeat the position row
         codes = raw_codes.reshape(rows, per_row)[:, :g]
-        scale = np.ones(codes.shape, dtype=np.float64)
+        scale = np.ones(codes.shape, dtype=_MQA_F32)
         for e in np.unique(codes):
             scale[codes == e] = float(2) ** (int(e) - 127)
         # ``g`` groups *per row*: the row's first g*32 values are already the g groups in order
@@ -440,7 +441,7 @@ def _mqa_payload_dtype(t: torch.Tensor) -> bool:
 
 
 def _mqa_q(q: Any, dim: int) -> np.ndarray:
-    """Query heads [T, H, dim] fp64 from ``(q_q[T, H, D], q_sf[T, H, D/32])``.
+    """Query heads [T, H, dim] fp32 from ``(q_q[T, H, D], q_sf[T, H, D/32])``.
 
     Every shape fact of a call is read from the scale grid, not from the payload width: an e4m3
     payload of width ``D`` and a packed e2m1 payload of width ``D/2`` both store one byte per
@@ -478,12 +479,12 @@ def _mqa_dim_from_rec(rec: int) -> int:
 
 
 def _mqa_score(qh: np.ndarray, keys: np.ndarray, w: np.ndarray) -> np.ndarray:
-    """[T, N] fp64: sum_h relu(q[t,h,:] @ k[t,n,:]) * w[t,h] (``keys`` [T, N, D] or [N, D])."""
+    """[T, N] fp32: sum_h relu(q[t,h,:] @ k[t,n,:]) * w[t,h] (``keys`` [T, N, D] or [N, D])."""
     if keys.ndim == 3:                       # one key block per query row
-        hd = np.einsum("thd,tnd->thn", qh, keys)
+        hd = np.einsum("thd,tnd->thn", qh, keys, dtype=_MQA_F32, optimize=True)
     else:                                    # a shared key set, broadcast over the rows explicitly
-        hd = np.einsum("thd,nd->thn", qh, np.broadcast_to(keys, (qh.shape[0],) + keys.shape))
-    return np.einsum("thn,th->tn", np.maximum(hd, 0.0), w)
+        hd = np.einsum("thd,nd->thn", qh, keys, dtype=_MQA_F32, optimize=True)
+    return np.einsum("thn,th->tn", np.maximum(hd, 0.0), w, dtype=_MQA_F32)
 
 
 def _mqa_out(score: np.ndarray, valid: np.ndarray | None, device: torch.device) -> torch.Tensor:
@@ -522,7 +523,7 @@ def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0) -> torch.T
     keys = _mqa_decode(kq, ksf, _mqa_rows(kq), dim, _mqa_kv_fp4(kv))
     rows = np.clip(ks_n[:, None] + np.arange(n)[None, :], 0, int(keys.shape[0]) - 1)
     valid = np.arange(n)[None, :] < klen[:, None]
-    w = _mqa_host(weights[:T]).astype(np.float64).reshape(T, -1)
+    w = _mqa_host(weights[:T]).astype(_MQA_F32).reshape(T, -1)
     return _mqa_out(_mqa_score(qh[:T], keys[rows].reshape(T, n, -1), w), valid, qq.device)
 
 
@@ -548,7 +549,7 @@ def fp8_fp4_sparse_mqa_logits(q, kv, weights, schedule_metadata, num_candidate_b
     keys = _mqa_decode(kq, ksf, nk, dim, _mqa_kv_fp4(kv))
     klen = np.full((T,), nk, dtype=np.int64)
     pos, valid = _mqa_restore(cand, klen, int(candidate_block_size))
-    w = _mqa_host(weights[:T]).astype(np.float64).reshape(T, -1)
+    w = _mqa_host(weights[:T]).astype(_MQA_F32).reshape(T, -1)
     return _mqa_out(_mqa_score(qh[:T], keys[np.clip(pos, 0, nk - 1)], w), valid, qq.device)
 
 
@@ -596,19 +597,19 @@ def _mqa_paged(q, kv_cache, weights, sel: np.ndarray, valid: np.ndarray, by_slot
     slot = sel if by_slot else page * per_blk + sel % per_blk
     slot = np.where(valid, slot, -1)                            # a -1 entry is an absent page
     rec = _mqa_u8(kv_cache).numpy().reshape(-1, int(kv_cache.shape[-1])).astype(np.int64)
-    hit = rec[np.clip(slot.reshape(-1), 0, rec.shape[0] - 1)].reshape(T, n, -1).astype(np.float64)
+    hit = rec[np.clip(slot.reshape(-1), 0, rec.shape[0] - 1)].reshape(T, n, -1).astype(_MQA_F32)
     hit = np.where(slot.reshape(T, n, 1) >= 0, hit, 0.0)      # an absent page reads as zeros
     pay_n = int(dim) // 2
     nb = hit[..., :pay_n].astype(np.int64)                      # int64 before the nibble split
     vals = np.stack([nb & 0x0F, (nb >> 4) & 0x0F], axis=-1).reshape(T, n, pay_n * 2)
-    vals = np.asarray(_MQA_FP4_LUT, dtype=np.float64)[vals]
+    vals = np.asarray(_MQA_FP4_LUT, dtype=_MQA_F32)[vals]
     g = int(dim) // _MQA_WORD
-    scale = np.ones((T, n, g), dtype=np.float64)                # 2**(code-127), built exactly (T13k3)
+    scale = np.ones((T, n, g), dtype=_MQA_F32)                  # 2**(code-127), a power of two: exact in fp32
     codes = hit[..., pay_n:pay_n + g].astype(np.int64)
     for e in np.unique(codes):
         scale[codes == e] = float(2) ** (int(e) - 127)
     keys = (vals.reshape(T, n, g, _MQA_WORD) * scale[..., None]).reshape(T, n, -1)
-    w = _mqa_host(weights[:T]).astype(np.float64).reshape(T, -1)
+    w = _mqa_host(weights[:T]).astype(_MQA_F32).reshape(T, -1)
     return _mqa_out(_mqa_score(qh[:T], keys, w), valid, qq.device)
 
 
