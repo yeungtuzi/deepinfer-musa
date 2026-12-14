@@ -20,14 +20,14 @@ def _scatter_slots(
     values: torch.Tensor,
     block_size: int,
 ) -> None:
-    valid = slots >= 0
-    if not bool(valid.any()):
+    idx = torch.nonzero(slots >= 0, as_tuple=False).reshape(-1)
+    if idx.numel() == 0:
         return
-    v_slots = slots[valid].to(torch.int64)
+    v_slots = slots.index_select(0, idx).to(torch.int64)
     blk, off = v_slots // block_size, v_slots % block_size
     c_view = cache.view(torch.uint8) if cache.dtype == torch.float8_e4m3fn else cache
     v_view = values.view(torch.uint8) if values.dtype == torch.float8_e4m3fn else values
-    c_view[blk, off] = v_view[valid]
+    c_view[blk, off] = v_view.index_select(0, idx)
 
 
 def _gather_segments(

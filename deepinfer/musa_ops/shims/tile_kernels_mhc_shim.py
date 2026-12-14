@@ -11,13 +11,26 @@ from typing import Any, Optional
 import torch
 
 
-def _sinkhorn(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
+def _sinkhorn_body(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
     y = torch.softmax(x.float(), dim=-1) + float(eps)
     y = y / (y.sum(dim=-2, keepdim=True) + float(eps))
     for _ in range(max(0, int(repeat) - 1)):
         y = y / (y.sum(dim=-1, keepdim=True) + float(eps))
         y = y / (y.sum(dim=-2, keepdim=True) + float(eps))
     return y
+
+
+def _sinkhorn(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
+    if x.device.type == "musa":
+        cur = torch.musa.current_stream(x.device)
+        dflt = torch.musa.default_stream(x.device)
+        if cur != dflt:
+            dflt.wait_stream(cur)
+            with torch.musa.stream(dflt):
+                out = _sinkhorn_body(x, repeat, eps)
+            cur.wait_stream(dflt)
+            return out
+    return _sinkhorn_body(x, repeat, eps)
 
 
 def _split_mixes(
