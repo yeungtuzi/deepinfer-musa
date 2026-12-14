@@ -74,15 +74,23 @@ state ring 4 例、`store_mtp_info` 4 例（slot 0）、bitmask 6 例（`step` 0
 - 下一步：`alive/accept/is_final` 改走"宿主逐行算 + 标量写回"（与 `gather_input_ids_zos_host` 同一模式，
   已验证该模式下设备写可落盘），代价 `req_cnt*num_steps` 行、每行 `<16` 次标量运算。
 
-## 4.1 `gather_input_ids_zos`：工厂闭包内设备写被丢弃（已绕过）
+## 4.1 `gather_input_ids_zos`：缺设备实现，改由宿主实现承担（T14C 改写理由）
 
-`probe/t13y_gather5.py` 的最小复现：一个普通工厂闭包内执行 `out[0] = 4242`，闭包内读回 `4242`，
-但调用方张量在 `synchronize()` 与 `.cpu()` 之后仍是原值；**同样的写从顶层函数发起则正常落盘**。
-⇒ 任何"由 `*_tl` 工厂返回的 kernel 直接写设备缓冲"的算子在本构建上都不可信（`_write`/`_ref` 辅助路径例外，
-它们把计算放回调用方的顶层帧）。当前处理：`gather_input_ids_zos` 改为 `spec_ops.gather_input_ids_zos_host`
-（顶层函数，逐位置标量写），并由 `musa/gather_patch.py` 在 MUSA 后端导入时把 `tilelang_ops.gather_input_ids_zos`
-入口改指向它（`musa/__init__.py::apply_patches()`；只换符号，不改上游源码）。
-**本轮 9 个门禁前的 T13Y `*_tl` 算子是否需要同样改道，取决于 `t13z5` 之后的 gate 结果 —— 卡 0 被占，尚未验证。**
+**原表述（T13Y）**：`probe/t13y_gather5.py` 显示"工厂闭包内 `out[0] = 4242` 在闭包内可读到，调用方 `synchronize()`
+后仍是原值"，据此推断"由 `*_tl` 工厂返回的 kernel 写设备缓冲不可信"，并把 `gather_input_ids_zos` 改道到
+`spec_ops.gather_input_ids_zos_host`。
+
+**该推断不成立**（`docs/musa/T14A_CLOSURE_WRITE.md`，逐写法 16/16 PASS）：同一探针原文在卡 1、卡 2 上重跑，
+**调用方读到 4242**；`copy_` / 切片赋值 / 标量写 / `fill_` / `index_copy_` / 非连续视图 / 两种张量来源 /
+`no_grad` / op 工厂闭包封装，全部落盘。原探针里的 `ops.gather_input_ids_zos_tl(...)` 一行在本构建上**
+直接抛异常**（当时是 `RuntimeError`，T14C 起为 `gather_input_ids_zos_tl: unavailable on MUSA`），其输出从未被执行到，
+不能作为"闭包写丢失"的证据。跨卡"当前设备"不匹配也单独隔离过（T14A §2 因素 B1），写仍落盘。
+
+**真因**：`gather_input_ids_zos` 在 MUSA 后端**从未有设备实现**（只有抛异常的 `*_tl` 槽位）。改道到宿主函数是
+**补缺失实现**，不是"绕过"任何构建缺陷；代价是每 request/position 一次设备标量读（这些量本来就是索引数据）。
+
+`gather_engram_tokens_zos` 同理（T13Z 引入）：缺设备实现，宿主函数承担；其 `max_seqlen_q` 语义在 T14C 改为
+**使用调用方传入值**（原先由 `win_compressed.shape[1]` 反推），见 `docs/musa/T14C_REVIEW_FIXES.md` §3。
 
 ## 5. 门禁（`P4_LOG_PREFIX=t13y bash scripts/gates/p4.sh --run`）
 
