@@ -16,7 +16,7 @@ COS_MIN, MAX_ULP, ULP = 0.9995, 2.0, 0.0079
 E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
 E4M3 = np.array([
     0.0 if (c & 0x7F) == 0x7F else
-    (-1.0 if (c & 0x80) else 1.0) * (((c & 7) / 8.0) * 2.0 ** -9 if ((c >> 3) & 0xF) == 0 else (1.0 + (c & 7) / 8.0) * 2.0 ** (((c >> 3) & 0xF) - 7))
+    (-1.0 if (c & 0x80) else 1.0) * (((c & 7) / 8.0) * 2.0 ** -6 if ((c >> 3) & 0xF) == 0 else (1.0 + (c & 7) / 8.0) * 2.0 ** (((c >> 3) & 0xF) - 7))
     for c in range(256)
 ], dtype=np.float64)
 
@@ -131,7 +131,8 @@ def test_paged_dense_and_sparse(dev):
         q, _, w, qv, _, wv = _mk_inputs(T, H, D, 16, dev, seed, False, True, W=32)
         q4 = (q[0].unsqueeze(1), q[1].unsqueeze(1))
         pay, sf = rnd.randint(0, 256, (nb, blk, D // 2), dtype=np.uint8), rnd.randint(126, 129, (nb, blk, D // 32), dtype=np.uint8)
-        cache = torch.from_numpy(np.concatenate([pay, sf], axis=-1).reshape(nb, blk, 1, D // 2 + D // 32)).to(dev)
+        cache_bytes = np.concatenate([pay.reshape(nb, blk * (D // 2)), sf.reshape(nb, blk * (D // 32))], axis=-1)
+        cache = torch.from_numpy(cache_bytes.reshape(nb, blk, 1, D // 2 + D // 32).copy()).to(dev)
         kv_dec = _decode_np(pay, sf, D, True).reshape(nb, blk, D)
         bt = torch.tensor([[1, -1], [-1, 0], [2, 3], [0, 1]], dtype=torch.int32, device=dev)
         lens = torch.tensor([[6], [8], [5], [8]], dtype=torch.int32, device=dev)
@@ -155,3 +156,69 @@ def test_paged_dense_and_sparse(dev):
         assert bool((out_s.float().cpu().numpy()[~valid_s] < -1e29).all())
         outs_s.append(out_s)
     assert not torch.equal(outs_d[0], outs_d[1]) and not torch.equal(outs_s[0], outs_s[1])
+
+
+def test_paged_sparse_block_tables_and_strided_cache(dev, monkeypatch):
+    """End-to-end check for block-wide FP4_INDEX_KV_FORMAT with padded stride(0) + logical candidate_blocks."""
+    from deepinfer.musa_ops.shims import deep_gemm_shim as dg
+
+    T, H, D, blk, nb, B = 3, 4, 128, 16, 4, 8
+    rec = D // 2 + D // 32
+    rnd = np.random.RandomState(99)
+    q, _, w, qv, _, wv = _mk_inputs(T, H, D, 16, dev, 99, False, True, W=H)
+    q4 = (q[0].unsqueeze(1), q[1].unsqueeze(1))
+    pay = rnd.randint(0, 256, (nb, blk, D // 2), dtype=np.uint8)
+    sf = rnd.randint(125, 129, (nb, blk, D // 32), dtype=np.uint8)
+    block_bytes = blk * rec
+    padded_stride = ((block_bytes + 127) // 128) * 128
+    raw_storage = np.zeros((nb, padded_stride), dtype=np.uint8)
+    raw_storage[:, : blk * (D // 2)] = pay.reshape(nb, -1)
+    raw_storage[:, blk * (D // 2) : block_bytes] = sf.reshape(nb, -1)
+    storage_t = torch.from_numpy(raw_storage).to(dev)
+    cache = storage_t[:, :block_bytes].view(nb, blk, 1, rec)
+    assert cache.stride(0) == padded_stride and cache.stride(1) == rec
+
+    kv_dec = _decode_np(pay, sf, D, True).reshape(nb, blk, D)
+    bt = torch.tensor([[2, 0, -1], [3, 1, 2]], dtype=torch.int32, device=dev)  # 2 sequences
+    qidx = torch.tensor([0, 1, 0], dtype=torch.int32, device=dev)
+    klen = torch.tensor([24, 38, 12], dtype=torch.int32, device=dev)
+    # Candidate block IDs are logical blocks (each block covers B=8 compressed tokens; blk=16 spans 2 blocks/page)
+    cand = torch.tensor([[2, 0, -1, 5], [1, 3, 4, -1], [0, 1, 2, -1]], dtype=torch.int32, device=dev)
+    dg._MQA_DIM[0] = D
+    dg._MQA_CAND[0] = cand
+    sched = dg.get_paged_sparse_mqa_logits_metadata(klen, bt, qidx, blk, cand, torch.int8, B)
+
+    bt_np, qidx_np, klen_np, c_np = bt.cpu().numpy(), qidx.cpu().numpy(), klen.cpu().numpy(), cand.cpu().numpy()
+    n = cand.shape[1] * B
+    ref = np.zeros((T, n))
+    finite_mask = np.zeros((T, n), bool)
+    for t in range(T):
+        seq_row = int(qidx_np[t])
+        for j in range(n):
+            bid = int(c_np[t, j // B])
+            pos = bid * B + (j % B)
+            if bid < 0 or pos < 0 or pos >= int(klen_np[t]):
+                continue
+            finite_mask[t, j] = True
+            page = int(bt_np[seq_row, pos // blk]) if (pos // blk) < bt_np.shape[1] else -1
+            if 0 <= page < nb:
+                ref[t, j] = _score_np(qv[t : t + 1], kv_dec[page : page + 1, (pos % blk) : (pos % blk) + 1], wv[t : t + 1])[0, 0]
+
+    for use_cpu in ("0", "1"):
+        monkeypatch.setenv("DEEPINFER_MQA_FORCE_CPU", use_cpu)
+        out_s = dg.fp8_fp4_paged_sparse_mqa_logits(q4, cache, w, sched, cand.shape[1], B)
+        _assert_close(out_s, ref, finite_mask, f"paged_sparse_bt(cpu={use_cpu})")
+        assert bool((out_s.float().cpu().numpy()[~finite_mask] < -1e29).all())
+
+        out_d = dg.fp8_fp4_paged_mqa_logits(q4, cache, w, klen.unsqueeze(1), bt, torch.empty(0, dtype=torch.int32, device=dev), 40, indices=qidx)
+        ref_d = np.zeros((T, 40))
+        mask_d = np.zeros((T, 40), bool)
+        for t in range(T):
+            seq_row = int(qidx_np[t])
+            for pos in range(int(klen_np[t])):
+                mask_d[t, pos] = True
+                page = int(bt_np[seq_row, pos // blk]) if (pos // blk) < bt_np.shape[1] else -1
+                if 0 <= page < nb:
+                    ref_d[t, pos] = _score_np(qv[t : t + 1], kv_dec[page : page + 1, (pos % blk) : (pos % blk) + 1], wv[t : t + 1])[0, 0]
+        _assert_close(out_d, ref_d, mask_d, f"paged_dense_strided(cpu={use_cpu})")
+        assert bool((out_d.float().cpu().numpy()[~mask_d] < -1e29).all())

@@ -186,3 +186,89 @@ def test_segment_row_helpers_match_cartesian_form(dst, lens) -> None:
     empty = torch.zeros(2, dtype=torch.int64, device=DEV)
     assert _segment_dst_offsets(empty, empty).numel() == 0
     assert _segment_src_offsets(empty, empty).numel() == 0
+
+
+def test_compress_decode_zero_context_len_and_convert_kv_index_negative() -> None:
+    torch.manual_seed(42)
+    dim, ratio, state_tok = 128, 2, 4
+    state_cache = torch.full((3, state_tok, 2, dim), float("nan"), device=DEV, dtype=torch.float32)
+    # Row 1 has clen=2 (reads slots 0 and 1 -> pre-populate slot 0 clean); Row 2 has clen=1 (writes slot 0 only); Row 0 has clen=0 (dummy)
+    state_cache[1, 0].zero_()
+    score = torch.randn((3, dim), device=DEV, dtype=torch.float32)
+    latent = torch.randn((3, dim), device=DEV, dtype=torch.float32)
+    sidx = torch.tensor([0, 1, 2], device=DEV, dtype=torch.int32)
+    clens = torch.tensor([0, 2, 1], device=DEV, dtype=torch.int32)
+
+    kv_out = compress_and_update_state_decode(score, latent, state_cache, sidx, clens, 1, compress_ratio=ratio)
+    assert torch.isnan(kv_out).sum().item() == 0
+    assert torch.all(kv_out[0] == 0)
+    assert torch.all(kv_out[2] == 0)
+    assert torch.isnan(state_cache[0]).all()  # clen=0 dummy row must not write/touch state_cache
+
+    bt = torch.tensor([[3, 5, -1], [2, -1, 1]], device=DEV, dtype=torch.int32)
+    topk_idx = torch.tensor([[[0, 9, -1, 20, 1]], [[8, -1, 4, 2, 0]]], device=DEV, dtype=torch.int32)
+    cl = torch.tensor([[4], [4]], device=DEV, dtype=torch.int32)
+    convert_kv_index(topk_idx, 8, cl, bt)
+    # Row 0: idx 0 -> 24, idx 9 -> 41, -1 preserved, idx 20 -> bt[0,2]=-1 -> -1, col4 >= cl -> -1
+    # Row 1: idx 8 -> bt[1,1]=-1 -> -1, -1 preserved, idx 4 -> 20, idx 2 -> 18, col4 >= cl -> -1
+    assert topk_idx.tolist() == [[[24, 41, -1, -1, -1]], [[-1, -1, 20, 18, -1]]]
+
+
+def test_store_kv_cache_fp4_index_end_to_end_with_paged_mqa_logits() -> None:
+    from deepinfer.model_executor.layers.tilelang_ops.cache_common import KVCacheTensors, ref_cast_to_bf16
+    from deepinfer.musa_ops.shims import deep_gemm_shim as dg
+
+    torch.manual_seed(7)
+    T, H, D, blk, nb, B = 2, 8, 128, 8, 3, 4
+    cache = alloc_kv_cache(FP4_INDEX_KV_FORMAT, nb, blk, device=DEV)
+    cache.zero_()
+    bt = torch.tensor([[2, 0], [1, 2]], dtype=torch.int32, device=DEV)
+    # Populate logical positions 0..10 for seq 0 (slots on pages 2,0) and 0..9 for seq 1 (pages 1,2)
+    xk = torch.randn((11, 1, D), device=DEV, dtype=torch.bfloat16)
+    slots = torch.tensor([2 * blk + i for i in range(blk)] + [0 * blk + i for i in range(3)], dtype=torch.int32, device=DEV)
+    store_kv_cache(xk, cache, slots)
+
+    q_bf = torch.randn((T, H, D), device=DEV, dtype=torch.bfloat16)
+    q_fmt = FP4_INDEX_KV_FORMAT
+    # Reuse ref_cast_from_bf16 with an unpacked scale layout view (e2m1/32, ue8m0)
+    enc_q = ref_cast_from_bf16(q_bf.reshape(-1, D), q_fmt)
+    sf_q_u8 = enc_q.sf_data.clone(memory_format=torch.contiguous_format).view(torch.uint8).view(T, H, D // 32)
+    q_pair = (enc_q.quantized_data.view(torch.uint8).view(T, 1, H, D // 2), sf_q_u8.unsqueeze(1))
+
+    w = torch.randn((T, H), device=DEV, dtype=torch.bfloat16)
+    klen = torch.tensor([11, 6], dtype=torch.int32, device=DEV)
+    qidx = torch.tensor([0, 1], dtype=torch.int32, device=DEV)
+    cand = torch.tensor([[0, 2, -1], [1, 0, -1]], dtype=torch.int32, device=DEV)
+
+    dg._MQA_DIM[0] = D
+    dg._MQA_CAND[0] = cand
+    sched = dg.get_paged_sparse_mqa_logits_metadata(klen, bt, qidx, blk, cand, torch.uint8, B)
+    out_sparse = dg.fp8_fp4_paged_sparse_mqa_logits(q_pair, cache, w, sched, cand.shape[1], B)
+
+    # Reconstruct dequantized keys from stored xk and compare row 0 (positions mapped by bt[0]=[2,0])
+    _, sp = split_kv_cache(cache, FP4_INDEX_KV_FORMAT)
+    k_sf_f32 = (sp.sf_data.to(torch.int32) * (1 << 23)).view(torch.float32)
+    k_deq_blks = ref_cast_to_bf16(
+        KVCacheTensors(sp.quantized_data, k_sf_f32, None),
+        FP4_INDEX_KV_FORMAT,
+    ).float()
+    q_sf_f32 = (sf_q_u8.reshape(T * H, D // 32).to(torch.int32) * (1 << 23)).view(torch.float32)
+    q_deq = ref_cast_to_bf16(
+        KVCacheTensors(enc_q.quantized_data, q_sf_f32, None),
+        q_fmt,
+    ).view(T, H, D).float()
+    for b_slot, bid in enumerate(cand[0].tolist()):
+        if bid < 0:
+            assert torch.all(out_sparse[0, b_slot * B : (b_slot + 1) * B].float() < -1e29)
+            continue
+        for off in range(B):
+            pos = bid * B + off
+            col = b_slot * B + off
+            if pos >= int(klen[0]):
+                assert out_sparse[0, col].float().item() < -1e29
+            else:
+                pg = int(bt[0, pos // blk].item())
+                k_vec = k_deq_blks[pg, pos % blk]
+                ref_val = (torch.relu(q_deq[0] @ k_vec) * w[0].float()).sum().item()
+                assert abs(out_sparse[0, col].float().item() - ref_val) <= 0.05 * max(1.0, abs(ref_val))
+

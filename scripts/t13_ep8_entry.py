@@ -69,6 +69,11 @@ def main(dp_size: int, dp_rank: int) -> None:
 
     from deepinfer.entrypoints.llm import LLM  # noqa: E402
 
+    if os.environ.get("DEEPINFER_MUSA_ALIGN_NAN") == "1":
+        from deepinfer.musa_ops.align_hooks import install_on_model_runner  # noqa: E402
+
+        install_on_model_runner(rank)
+
     t_import = time.perf_counter() - t_import
 
     t_build = time.perf_counter()

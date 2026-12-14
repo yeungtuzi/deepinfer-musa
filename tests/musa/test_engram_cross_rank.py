@@ -194,5 +194,80 @@ def test_cross_rank_fetch_device_sf_shard():
     assert codes == [0] * ENP, f"child exit codes {codes}"
 
 
+def _run_interleaved_4rank_child(rank, world, port):
+    cards = [c for c in (os.environ.get("MUSA_VISIBLE_DEVICES") or "").replace(" ", ",").split(",") if c]
+    if len(cards) >= world:
+        os.environ["MUSA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"] = cards[rank]
+    import torch.distributed as dist
+    from deepinfer.musa_ops.shims.engram_buffer import HostEngramBuffer
+
+    per, h, layers = 1024, 64, 2
+    padded = world * per
+    g = torch.Generator().manual_seed(123)
+    w = torch.randn(layers, padded, h, generator=g).to(torch.float8_e4m3fn)
+    sf = torch.randint(1, 250, (layers, padded, 1), generator=g, dtype=torch.uint8)
+    init = {"init_method": f"tcp://127.0.0.1:{port}", "rank": rank, "world_size": world,
+            "timeout": __import__("datetime").timedelta(seconds=120)}
+    dist.init_process_group("gloo", **init)
+    try:
+        lo, hi = rank * per, (rank + 1) * per
+        buf = HostEngramBuffer(group=dist.group.WORLD)
+        buf.padded_rows_per_layer = [padded] * layers
+        buf.write([w[lid, lo:hi].contiguous() for lid in range(layers)],
+                  sfs=[sf[lid, lo:hi].contiguous() for lid in range(layers)])
+
+        # Deliberately uneven per-owner counts & interleaved order (Catches fixed [:n] offset
+        # and owner-order placement bugs that ENP=2 misses).
+        per_rank_hashes = {
+            0: [
+                [3 * per + 5, 1 * per + 11, 2 * per + 7, rank * per + 1, 2 * per + 99, 3 * per + 400, 2 * per + 3, -1],
+                [2 * per + 10, 3 * per + 20, 1 * per + 30, 0 * per + 2, 3 * per + 21, 1 * per + 31, 2 * per + 12, 3 * per + 22],
+            ],
+            1: [
+                [0 * per + 17, 3 * per + 88, 0 * per + 5, 2 * per + 61, 1 * per + 4, 0 * per + 900, 3 * per + 12, 2 * per + 45],
+                [3 * per + 50, 0 * per + 60, 2 * per + 70, 0 * per + 61, 3 * per + 51, 1 * per + 9, -1, 0 * per + 62],
+            ],
+            2: [
+                [1 * per + 44, 0 * per + 33, 3 * per + 22, 1 * per + 45, 0 * per + 34, 2 * per + 8, 1 * per + 46, 0 * per + 35],
+                [0 * per + 77, 1 * per + 88, 3 * per + 99, 1 * per + 89, 2 * per + 1, 3 * per + 100, 0 * per + 78, 1 * per + 90],
+            ],
+            3: [
+                [2 * per + 15, 0 * per + 25, 1 * per + 35, 3 * per + 45, 2 * per + 16, 1 * per + 36, 0 * per + 26, 2 * per + 17],
+                [-1, 2 * per + 250, 1 * per + 150, 0 * per + 50, 1 * per + 151, 2 * per + 251, 1 * per + 152, 0 * per + 51],
+            ],
+        }
+        hashes = per_rank_hashes[rank]
+        hooks = buf.fetch(torch.tensor(hashes, dtype=torch.int32))
+        for lid, hook in enumerate(hooks):
+            emb, sfc = hook()
+            got_w = emb.cpu().view(torch.uint8)
+            got_sf = sfc.cpu().view(torch.uint8)
+            for pos, hid in enumerate(hashes[lid]):
+                if hid < 0:
+                    assert torch.all(got_w[pos] == 0), f"rank={rank} L{lid} pos={pos}: expected 0 for -1"
+                    assert torch.all(got_sf[pos] == 127), f"rank={rank} L{lid} pos={pos}: expected 127 sf for -1"
+                else:
+                    assert torch.equal(got_w[pos], w[lid, hid].view(torch.uint8)), f"rank={rank} L{lid} pos={pos} hid={hid}: weight mismatch"
+                    assert torch.equal(got_sf[pos], sf[lid, hid].view(torch.uint8)), f"rank={rank} L{lid} pos={pos} hid={hid}: sf mismatch"
+        buf.destroy()
+        print(f"CHILD_OK_4RANK rank={rank}")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_cross_rank_fetch_interleaved_4ranks():
+    import torch.multiprocessing as mp
+    port = 29730 + (os.getpid() % 40)
+    ctx = mp.get_context("spawn")
+    world = 4
+    procs = [ctx.Process(target=_run_interleaved_4rank_child, args=(r, world, port)) for r in range(world)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(300)
+    codes = [p.exitcode for p in procs]
+    assert codes == [0] * world, f"4-rank child exit codes {codes}"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q", "-s"]))

@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure-torch stand-in for ``deep_select`` (only ``deep_select.interface.topk`` is used).
 
-Call sites: ``layers/sampler.py:12`` (``sorted=True``, top-logprob rows), ``layers/sampler_utils.py:4``
-(``sorted=False``), ``models/v4_modules/index_attn.py:361`` (``end``, ``output_idx``,
-``return_value=False``). Top-k is over the largest scores along ``-1``; ``sorted=True`` means
-descending order (logprob rank).
+Call sites: ``layers/sampler.py:646`` (``sorted=True``, top-logprob rows), ``layers/sampler_utils.py:68``
+(``sorted=False``), ``models/v4_modules/index_attn.py:255/411/547`` (``sorted=False, sorted_index=True,
+end``, ``output_idx``, ``return_value=False``). Top-k is over the largest scores along ``-1``:
+- ``sorted=True`` keeps values in descending order with ties broken by ascending index.
+- ``sorted_index=True`` keeps selected live indices in ascending index order (mutually exclusive
+  with ``sorted=True`` per upstream ``deep_select.py:245-246`` and CUDA kernel ``Config::sorted_index``),
+  leaving OOB lanes past ``min(k, end)`` at the tail filled with ``idx_oob_fill_value``.
+- ``sorted=False, sorted_index=False/None`` returns the top-k set without guaranteeing order.
 
 The package split mirrors the end-user syntax: ``from deep_select.interface import topk`` needs a
 real module node, so ``interface.py`` serves it and this file holds the implementation.
@@ -47,6 +51,8 @@ def topk(
     return_value: bool = True,
     **unused,  # e.g. the ``topk=`` keyword used by the upstream npu_ops adapter
 ):
+    if sorted and sorted_index:
+        raise RuntimeError("sorted and sorted_index cannot both be True")
     scores = input.float() if input.dtype in (torch.float16, torch.bfloat16) else input
     rows, n = scores.shape[:-1], scores.shape[-1]
     if end is not None and end.numel():
@@ -58,7 +64,7 @@ def topk(
         end_col, oob = None, n
     k = int(k)
     idx = _ranked(scores)[..., : min(max(k, 0), n)]
-    if not (sorted or sorted_index):
+    if sorted_index and idx.shape[-1] > 1:
         idx = idx.sort(-1).values
     vals = scores.gather(-1, idx)
     invalid = (idx >= end_col) if end_col is not None else None

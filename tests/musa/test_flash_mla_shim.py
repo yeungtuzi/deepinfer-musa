@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import os
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -149,3 +150,99 @@ def test_sched_meta_register_and_not_implemented(dev):
         fm.flash_mla_with_kvcache(torch.randn((1, 1, 64, 512), dtype=torch.bfloat16, device=dev), torch.zeros((1, 16, 1, 304), dtype=torch.uint8, device=dev), indices=torch.zeros((1, 1, 4), dtype=torch.int32, device=dev), is_fp8_kvcache=True)
     with pytest.raises(NotImplementedError):
         fm.flash_mla_with_kvcache(torch.randn((1, 1, 64, 512), dtype=torch.bfloat16, device=dev), torch.zeros((1, 16, 1, 512), dtype=torch.bfloat16, device=dev))
+
+
+def test_sparse_fwd_triton_matches_fallback_with_edges(dev, monkeypatch):
+    T, K, H, D, dv, C = 16, 256, 64, 512, 448, 128
+    outs = []
+    for seed in (11, 22):
+        g = torch.Generator("cpu").manual_seed(seed)
+        q = (torch.randn(T, H, D, generator=g) * 0.5).to(device=dev, dtype=torch.bfloat16)
+        kv = (torch.randn(K, 1, D, generator=g) * 0.5).to(device=dev, dtype=torch.bfloat16)
+        idx = torch.randint(-5, K + 6, (T, 1, C), generator=g, dtype=torch.int32).to(dev)
+        idx[0] = -1  # all invalid
+        idx[1, :, :64] = -1  # first block invalid, second valid
+        tlen = torch.full((T,), C, dtype=torch.int32, device=dev)
+        tlen[2] = 0
+        tlen[3] = 17
+        sink = torch.randn(H, generator=g, dtype=torch.float32).to(dev)
+
+        for use_sink in (None, sink):
+            monkeypatch.delenv("DEEPINFER_MUSA_DISABLE_FAST_SPARSE_MLA", raising=False)
+            o_fast, mx_fast, lse_fast = fm.flash_mla_sparse_fwd(q, kv, idx, sm_scale=D**-0.5, d_v=dv, attn_sink=use_sink, topk_length=tlen)
+            monkeypatch.setenv("DEEPINFER_MUSA_DISABLE_FAST_SPARSE_MLA", "1")
+            o_ref, mx_ref, lse_ref = fm.flash_mla_sparse_fwd(q, kv, idx, sm_scale=D**-0.5, d_v=dv, attn_sink=use_sink, topk_length=tlen)
+            assert _cos(o_fast, o_ref) >= 0.9999
+            assert torch.allclose(lse_fast.cpu().nan_to_num(neginf=-999.0), lse_ref.cpu().nan_to_num(neginf=-999.0), atol=5e-3, rtol=5e-3)
+            if use_sink is None:
+                assert torch.all(o_fast[0] == 0) and torch.all(o_fast[2] == 0)
+            outs.append(o_fast.clone())
+    assert not torch.allclose(outs[0], outs[2])
+
+
+def test_sparse_fwd_triton_v41_fp8_kvcache(dev, monkeypatch):
+    T, K, H, D, dv, C = 8, 128, 64, 512, 448, 64
+    g = torch.Generator("cpu").manual_seed(33)
+    q = (torch.randn(T, H, D, generator=g) * 0.5).to(device=dev, dtype=torch.bfloat16)
+    kc, _ = _make_v41_fp8_cache(torch.randn(K, 1, D, generator=g, dtype=torch.bfloat16).to(dev), 32, dev)
+    kc_flat = kc.contiguous().view(K, 1, -1)
+    idx = torch.randint(-2, K, (T, 1, C), generator=g, dtype=torch.int32).to(dev)
+    sink = torch.linspace(-1.0, 1.0, H, dtype=torch.float32, device=dev)
+    monkeypatch.delenv("DEEPINFER_MUSA_DISABLE_FAST_SPARSE_MLA", raising=False)
+    o_fast, _, lse_fast = fm.flash_mla_sparse_fwd(q, kc_flat, idx, sm_scale=D**-0.5, d_v=dv, attn_sink=sink)
+    monkeypatch.setenv("DEEPINFER_MUSA_DISABLE_FAST_SPARSE_MLA", "1")
+    o_ref, _, lse_ref = fm.flash_mla_sparse_fwd(q, kc_flat, idx, sm_scale=D**-0.5, d_v=dv, attn_sink=sink)
+    assert _cos(o_fast, o_ref) >= 0.9999
+    assert torch.allclose(lse_fast.cpu(), lse_ref.cpu(), atol=5e-3, rtol=5e-3)
+
+
+def test_decode_with_poisoned_block0_invalid_slots(dev):
+    """Uninitialized cache[0, 0] bytes (0xFF -> FP8 NaN) must never poison decode outputs via -1 or topk_length masking."""
+    B, s_q, H_q, D, dv, bs = 2, 1, 64, 512, 448, 16
+    g = torch.Generator("cpu").manual_seed(77)
+    q = (torch.randn(B, s_q, H_q, D, generator=g) * 0.4).to(device=dev, dtype=torch.bfloat16)
+    kv_vals = (torch.randn(bs, 1, D, generator=g) * 0.4).to(device=dev, dtype=torch.bfloat16)
+    blk1, _ = _make_v41_fp8_cache(kv_vals, bs, dev)
+
+    kc_poison = torch.full((2, bs, 1, D + D // 32), 0xFF, dtype=torch.uint8, device=dev)
+    kc_poison[1] = blk1.view(bs, 1, -1)
+    ekc_poison = kc_poison.clone()
+
+    kc_clean = kc_poison.clone()
+    kc_clean[0].zero_()
+    ekc_clean = kc_clean.clone()
+
+    idx = torch.tensor(
+        [
+            [[bs + 0, bs + 1, -1, -1, bs + 2, -1]],
+            [[bs + 3, -1, bs + 4, bs + 5, -1, -1]],
+        ],
+        dtype=torch.int32,
+        device=dev,
+    )
+    eidx = torch.tensor(
+        [
+            [[bs + 6, -1, bs + 7, -1]],
+            [[-1, -1, -1, -1]],
+        ],
+        dtype=torch.int32,
+        device=dev,
+    )
+    tlen = torch.tensor([5, 3], dtype=torch.int32, device=dev)
+    etlen = torch.tensor([1, 0], dtype=torch.int32, device=dev)
+    sink = torch.linspace(-0.5, 0.5, H_q, dtype=torch.float32, device=dev)
+
+    o_p, lse_p = fm.flash_mla_with_kvcache(
+        q, kc_poison, head_dim_v=dv, softmax_scale=D**-0.5, is_fp8_kvcache=True,
+        indices=idx, attn_sink=sink, extra_k_cache=ekc_poison, extra_indices_in_kvcache=eidx,
+        topk_length=tlen, extra_topk_length=etlen,
+    )
+    o_c, lse_c = fm.flash_mla_with_kvcache(
+        q, kc_clean, head_dim_v=dv, softmax_scale=D**-0.5, is_fp8_kvcache=True,
+        indices=idx, attn_sink=sink, extra_k_cache=ekc_clean, extra_indices_in_kvcache=eidx,
+        topk_length=tlen, extra_topk_length=etlen,
+    )
+    assert torch.isnan(o_p).sum().item() == 0 and torch.isinf(o_p).sum().item() == 0
+    assert torch.isnan(lse_p).sum().item() == 0 and torch.isinf(lse_p).sum().item() == 0
+    assert torch.equal(o_p, o_c)
+    assert torch.allclose(lse_p.cpu(), lse_c.cpu(), atol=1e-5, rtol=1e-5)

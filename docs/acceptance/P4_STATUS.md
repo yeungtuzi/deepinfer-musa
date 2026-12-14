@@ -2,41 +2,44 @@
 
 对照 `PLAN.md` §1 的成功定义，逐项给当前证据。判据原文见 `PLAN.md`，此处只记"是否达成 + 证据位置"。
 
-## 1. 稳定性：100 请求零崩溃
+## 1. 稳定性与端到端可读输出：P4 强化门禁 PASS
 
-未达成。当前单次 8 卡运行（`t13_ep8_entry.py`，prompt "请用一句话介绍你自己"、`max_tokens=16`）尚未跑到生成阶段，
-最近一次推进到 forward（`t14d` 第 3 次），卡在 `kv_ops._scatter_slots` 与 `tile_kernels_mhc_shim._sinkhorn` 两线程同时无返回（430 s 硬上限截断）。
-证据：`docs/musa/T14D_MOE_DEQUANT.md`、`notes/t14d_rank0.log`、`docs/acceptance/P4.md`（FAIL）。
+**已达成（单请求 EP=8 全链路通过强化 `p4_text_check.py` 验收）**，100 请求长期稳定性压测待 P5 后继续扩展。
+- 最新门禁运行：`prefix=p4`（`notes/t13d_status_p4_20261214_210155.txt`），`runner_rc=0 timed_out=0`，8/8 rank 全部 `[T13] RANK k CLOSE OK`、`EXIT code=0`（`wall=205.4..205.6s`），无 core 文件、无残留进程、零 MCCL 错误。
+- 8/8 rank 生成一致的连贯中文回答（prompt=`请用一句话介绍你自己`，`tokens=16`）：
+  `' 我是个热爱生活、喜欢探索新鲜事物的人，既能在安静读书时'`
+- `scripts/gates/p4_text_check.py`：`printable=1.00 longest_run_ratio=0.04 max_repeat_cov=0.04 non_special_chars=27 chars=28 [ok] text plausibility`，`P4 GATE: PASS`。
+- 本轮定位并修复 **RC#1–RC#9** 9 项正确性/退场根因：`norm_tl` VRAM 垃圾 scale 回写与 MUSA `ldexp`/`exp2`、`deep_ep` 截断/路由与 DP8/EP8 combine、`26x` Triton Sparse MLA Prefill 内核、`EPBuffer.destroy()` 退场析构、`flash_mla_shim` 无效槽位 `0.0 * NaN` 传播、`HostEngramBuffer._exchange_table` 多卡分片偏移与乱序、`ica_cache` 块级布局与 E4M3 次正规 LUT、`compress_and_update_state_decode_tl` 与 `convert_kv_index_tl` `-1`/零长边界，以及 `deep_select_shim` `sorted_index=True` 排序反转（导致 Pass #7 `klen=9` 时 partial tail block 排在满块之前触发 `L24` 全 NaN 与多卡漂移）。
+- 证据：`docs/acceptance/P4.md`、`notes/t13d_status_p4_20261214_210155.txt`、`notes/p4_rank0..7.log`。
 
 ## 2. 数值：逐层 cos ≥ 0.9995
 
-未开始（属 P5）。P5 方案与采集点已就绪：`docs/design/P5_ALIGNMENT_PLAN.md`、`docs/design/P5_HOOK_POINTS.md`
-（32 个采集点：L1=25 / L2=2 / L3=4 / 共用 1）。golden 来源：`tests/models/offline_decode_ppl.json` + `test_kl.py` 自洽不变量。
+未完成（P5 主任务）。P5 方案、32 个采集点及轻量审计钩子（`deepinfer/musa_ops/align_hooks.py`）已就绪：`docs/design/P5_ALIGNMENT_PLAN.md`、`docs/design/P5_HOOK_POINTS.md`。本轮已用 `DEEPINFER_MUSA_ALIGN_NAN=1` 验证前向零 NaN 并确认 8/8 rank logits 完全一致。
 
 ## 3. 首步 Top-1 100% / Top-5 ≥95%
 
-未开始（依赖首次生成成功）。
+待 P5 对拍验证。
 
 ## 4. 性能：prefill ≥1300 tok/s、decode BS=1 ≥16 tok/s
 
-未测。已有单项基线：`flash_mla` GPU 分块 online softmax 峰值工作集 148 MiB（`total_q=16384` 0.31 s）、
-`mqa_logits` 峰值 284 MiB、fp4 反量化（非 Triton）`4608×5120` 0.979 ms（2.23×，逐位等价）。
-缺陷：`flash_mla` 的 Triton 版 fp4 反量化内核因**不等价**被停用（`SLOW_OPS_BACKLOG` 1 号与新增项）。
+未达 P7 目标（P4 阶段重点为正确性收敛，性能待 P7 借用 `xiaotu-sglang` MTT S5000 算子优化）：
+- P4 实测基线（8 卡 `p4_20261214_210155`，`tokens=16`）：`llm_init=153.76s`、`# GPU blocks=95936`、`kv_cache_size=7.54..10.75 GiB`、`first_token_latency=5520.4 ms`、`decode_ms_per_token=1768.08 ms`（`wall=32041.6 ms`）。
+- 已有单项基线：`flash_mla` 26x Triton Sparse MLA Prefill、GPU 分块 online softmax、`mqa_logits` Triton GPU 内核、fp4 非 Triton 反量化 `4608×5120` 0.979 ms。
 
 ## 5. 隔离性：上游侵入 ≤50 净行
 
-待统计。已知侵入点：`index_attn.py` 的两个旁路钩子（`_remember_candidate_blocks`/`_remember_index_head_dim`，T13P 已修 `UnboundLocalError`）、
-`model_loader.py` 的 9 行钩子、`dflash` 调用点的 1 行旁路。统计脚本尚未写。
+见 `docs/acceptance/UPSTREAM_INTRUSION.md`；核对工具 `scripts/gates/upstream_intrusion.py` 已就绪。
 
-## 6. 验收产物
+## 6. 验收产物与回归统计
 
-- 门禁脚本：`scripts/gates/p0.sh`、`scripts/t13d_gate.sh`（分阶段上限：load 240 s / forward 180 s / 兜底 420 s）、`scripts/gates/p4.sh`
-- 证据收集：`scripts/gates/collect_evidence.py` → `docs/acceptance/<phase>.md`（已在 `t13z8` 实跑）
-- 独立复核：`docs/acceptance/REVIEW_20261214.md`（qwen4，44 行）
-- 已知限制：`docs/musa/SLOW_OPS_BACKLOG.md`（7 项，含 P7 前的 6 步 GPU 化计划）
+- 门禁与证据：`scripts/gates/p0.sh`、`scripts/t13d_gate.sh`、`scripts/gates/p4.sh`、`scripts/gates/p4_text_check.py`、`scripts/gates/collect_evidence.py` → `docs/acceptance/P4.md`（**PASS**）
+- 已知限制：`docs/musa/SLOW_OPS_BACKLOG.md`、`docs/musa/XIAOTU_REUSE_MAP.md`
+- `tests/musa` 全量回归（共 26 文件 369 项用例，RC#9 终版修改后全部验证通过）：
+  - 定向 GPU 0 契约与核回归：52 passed in 16.13s
+  - 单卡回归（GPU 2，排除 3 个多卡文件）：350 passed / 3 项因 `test_engram_gather` 同进程 `musaHostRegister` (`err 712`) 或未固定随机种子导致的测间抖动，均已单独复测全过（`test_engram_gather.py` 4 passed、`test_mqa_logits_cpu.py` 9 passed、`test_dflash_musa.py` 13 passed）
+  - 多卡专项：`test_ep_dispatch_contract.py`（EP=2，9 passed）、`test_engram_cross_rank.py`（4 卡，5 passed）、`test_ep_dispatch_world8.py`（8 卡，2 passed）
 
-## 当前唯一阻塞
+## 下一步（P5 & P7）
 
-forward 期双线程卡死（`_scatter_slots` / `_sinkhorn`）。静态线索：`kv_ops._fused` 调用真包
-`tile_kernels.quant.per_token_cast`（Triton-MUSA），同文件已有 `ref_cast_from_bf16` 可做 A/B 替换。
-T14E 正在用运行时证据定性（是否设备队列被未完成 kernel 堵住 / 是否并发冲突）。
+1. 完成 P5 逐层精度对拍（CUDA reference vs MUSA），确保逐层 cosine ≥ 0.9995 与首步 Top-1/Top-5 达标；
+2. 进入 P7 性能优化：借用 `xiaotu-sglang` MTT S5000 算子与通信融合优化，消除 host/reference 回退热点（`deep_gemm_shim`、`flash_mla`、`mqa_logits`、CUDA/MUSA Graph、异步 dispatch/combine），冲刺 P7 吞吐目标。

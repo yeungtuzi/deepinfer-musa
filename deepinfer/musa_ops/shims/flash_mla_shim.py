@@ -20,10 +20,13 @@ Call-site contract summary (shapes/dtypes verified against upstream callers):
 """
 from __future__ import annotations
 
+import os
 import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
 import torch
+
+from deepinfer.musa_ops.shims.deep_gemm_shim import ue8m0_lut
 
 _KV_CHUNK = 128
 _MAX_TILE_WORKSET_BYTES = 128 * 1024 * 1024
@@ -85,7 +88,7 @@ def _dequant_v41_kv(raw: torch.Tensor, head_dim: int, out_dtype: torch.dtype) ->
     if head_dim % 32 == 0 and bpt == fp8_bpt:
         q_bytes = raw[..., :head_dim].contiguous().view(torch.float8_e4m3fn).to(torch.float32)
         u8 = raw[..., head_dim:].contiguous()
-        sf = torch.where(u8 == 0, torch.zeros_like(u8, dtype=torch.float32), torch.ldexp(torch.ones_like(u8, dtype=torch.float32), u8.to(torch.int32) - 127))
+        sf = torch.where(u8 == 0, torch.zeros_like(u8, dtype=torch.float32), ue8m0_lut(u8.device)[u8.long()])
         vals = (q_bytes.view(*raw.shape[:-1], head_dim // 32, 32) * sf.unsqueeze(-1)).reshape(*raw.shape[:-1], head_dim)
         return vals.to(out_dtype) if out_dtype != torch.float32 else vals
     if head_dim % 16 == 0 and bpt == fp4_bpt:
@@ -107,9 +110,12 @@ def _dequant_v41_kv(raw: torch.Tensor, head_dim: int, out_dtype: torch.dtype) ->
 
 def _gather_slots(cache: torch.Tensor, slots: torch.Tensor, head_dim: int, out_dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
     bs = cache.shape[1]
-    valid, safe = slots >= 0, slots.clamp_min(0).to(torch.int64)
+    total_slots = int(cache.shape[0]) * int(bs)
+    valid = (slots >= 0) & (slots < total_slots)
+    safe = slots.clamp(0, max(total_slots - 1, 0)).to(torch.int64)
     raw = cache[torch.div(safe, bs, rounding_mode="floor"), safe % bs]
     vals = _dequant_v41_kv(raw, head_dim, out_dtype) if raw.dtype == torch.uint8 else raw.to(out_dtype)
+    vals = torch.where(valid.unsqueeze(-1).unsqueeze(-1), vals, torch.zeros_like(vals))
     return vals, valid
 
 
@@ -156,12 +162,18 @@ def _run_chunked_attn(q: torch.Tensor, k_chunks: Any, d_v: int, sm_scale: float,
         G = H_q // H_kv
         q_g = q.view(N * H_kv, G, D).float()
         k_g = k_blk.transpose(1, 2).reshape(N * H_kv, K, D).float()
+        mask = valid_blk.unsqueeze(1) if valid_blk.ndim == 2 else valid_blk
+        kv_keep = (
+            valid_blk.unsqueeze(1).expand(N, H_kv, K).reshape(N * H_kv, K, 1)
+            if valid_blk.ndim == 2
+            else valid_blk.view(N, H_kv, G, K).any(dim=2).reshape(N * H_kv, K, 1)
+        )
+        k_g = torch.where(kv_keep, k_g, torch.zeros_like(k_g))
         if v_blk.data_ptr() == k_blk.data_ptr() and d_v == D and v_blk.shape == k_blk.shape:
             v_g = k_g
         else:
-            v_g = v_blk.transpose(1, 2).reshape(N * H_kv, K, d_v).float()
+            v_g = torch.where(kv_keep, v_blk.transpose(1, 2).reshape(N * H_kv, K, d_v).float(), 0.0)
         logits = torch.bmm(q_g, k_g.transpose(-1, -2)).view(N, H_q, K) * sm_scale
-        mask = valid_blk.unsqueeze(1) if valid_blk.ndim == 2 else valid_blk
         has_val = mask.any(dim=-1)
         logits = logits.masked_fill(~mask, float("-inf"))
         blk_max = torch.where(has_val, logits.max(dim=-1).values, float("-inf"))  # MUSA max(all -inf) returns -FLT_MAX
@@ -188,6 +200,31 @@ def flash_mla_sparse_fwd(
     scale = (head_dim**-0.5) if sm_scale is None else float(sm_scale)
     idx = indices.squeeze(1) if indices.ndim == 3 else indices
     topk = idx.shape[-1]
+    if (
+        os.environ.get("DEEPINFER_MUSA_DISABLE_FAST_SPARSE_MLA") != "1"
+        and query.device.type == "musa"
+        and int(kv.shape[1]) == 1
+        and head_dim <= 512
+        and topk > 0
+        and total_q > 0
+    ):
+        from deepinfer.musa_ops.kernels.sparse_mla_musa import flash_mla_sparse_fwd_triton
+
+        if kv.dtype == torch.uint8:
+            kv_2d = _dequant_v41_kv(kv, head_dim, torch.bfloat16).squeeze(1)
+        else:
+            kv_s = kv.squeeze(1)
+            kv_2d = kv_s.to(torch.bfloat16) if kv_s.dtype != torch.bfloat16 else kv_s
+        return flash_mla_sparse_fwd_triton(
+            query,
+            kv_2d,
+            idx,
+            scale,
+            dv,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            finalize_fn=_finalize_attn,
+        )
     ar_k = torch.arange(topk, device=idx.device, dtype=torch.int32).unsqueeze(0)
     out = torch.empty((total_q, H_q, dv), dtype=query.dtype, device=query.device)
     max_logits = torch.empty((total_q, H_q), dtype=torch.float32, device=query.device)
@@ -205,10 +242,10 @@ def flash_mla_sparse_fwd(
             for s in range(0, max(1, topk), _KV_CHUNK):
                 e = min(s + _KV_CHUNK, topk)
                 sub = idx[qs:qe, s:e]
-                valid = sub >= 0
+                valid = (sub >= 0) & (sub < int(kv.shape[0]))
                 if tlen_col is not None:
                     valid = valid & (ar_k[:, s:e] < tlen_col[qs:qe])
-                kv_blk = kv[sub.clamp_min(0).to(torch.int64)]
+                kv_blk = kv[sub.clamp(0, max(int(kv.shape[0]) - 1, 0)).to(torch.int64)]
                 if kv_blk.dtype == torch.uint8:
                     kv_blk = _dequant_v41_kv(kv_blk, head_dim, torch.float32)
                 yield kv_blk, kv_blk[..., :dv], valid
@@ -333,8 +370,9 @@ def _quantize_fp8(x: torch.Tensor, n_wv_group: int, group_sz: int, round_sf: boo
     xg = x.reshape(T, n_wv_group, wv_dim // group_sz, group_sz).float()
     sf = xg.abs().amax(dim=-1).clamp_min(1e-12) / 448.0
     if round_sf or use_packed_ue8m0:
-        exp = torch.ceil(torch.log2(sf.clamp_min(2.0**-126))).to(torch.int32).clamp(-127, 127)
-        sf_q, sf_out = torch.ldexp(torch.ones_like(sf), exp), (exp + 127).to(torch.uint8)
+        exp = torch.ceil(torch.log2(sf.clamp_min(2.0**-126))).to(torch.int32).clamp(-126, 127)
+        sf_out = (exp + 127).to(torch.uint8)
+        sf_q = ue8m0_lut(sf.device)[sf_out.long()]
         if use_packed_ue8m0:
             rem = sf_out.shape[-1] % 4
             if rem:

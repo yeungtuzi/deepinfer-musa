@@ -20,7 +20,7 @@ def _build_host_luts() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     e4m3 = np.empty(256, dtype=np.float32)
     for c in range(256):
         s, e, m = (-1.0 if (c & 0x80) else 1.0), (c >> 3) & 0xF, c & 7
-        e4m3[c] = 0.0 if (c & 0x7F) == 0x7F else (s * (m / 8.0) * (2.0 ** -9) if e == 0 else s * (1.0 + m / 8.0) * (2.0 ** (e - 7)))
+        e4m3[c] = 0.0 if (c & 0x7F) == 0x7F else (s * (m / 8.0) * (2.0 ** -6) if e == 0 else s * (1.0 + m / 8.0) * (2.0 ** (e - 7)))
     e2m1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float32)
     ue8m0 = np.array([0x00400000] + [c << 23 for c in range(1, 255)] + [0x7F800000], dtype=np.uint32).view(np.float32)
     return e4m3, e2m1, ue8m0
@@ -61,28 +61,32 @@ def _dequant_2d_k(pay_ptr, sf_ptr, out_ptr, val_lut, sf_lut, rows, dim, pay_cols
 
 
 @triton.jit
-def _dequant_paged_kv_k(kv_ptr, out_ptr, val_lut, sf_lut, n_blk, blk_size, dim, pay_cols, sf_col_off,
-                        stride_blk, stride_tok, stride_c, IS_FP4: tl.constexpr, BLOCK_C: tl.constexpr):
+def _dequant_paged_kv_k(kv_ptr, out_ptr, val_lut, sf_lut, n_blk, blk_size, dim, pay_cols, sf_cols,
+                        stride_blk, IS_FP4: tl.constexpr, BLOCK_C: tl.constexpr):
     slot = tl.program_id(0).to(tl.int64)
     if slot >= n_blk * blk_size:
         return
-    base = tl.cast(kv_ptr, tl.pointer_type(tl.uint8)) + (slot // blk_size) * stride_blk + (slot % blk_size) * stride_tok
-    u8_sf, c = base + sf_col_off * stride_c, tl.arange(0, BLOCK_C).to(tl.int64)
+    blk_id = slot // blk_size
+    tok_off = slot % blk_size
+    blk_base = tl.cast(kv_ptr, tl.pointer_type(tl.uint8)) + blk_id * stride_blk
+    data_base = blk_base + tok_off * pay_cols
+    u8_sf = blk_base + blk_size * pay_cols + tok_off * sf_cols
+    c = tl.arange(0, BLOCK_C).to(tl.int64)
     m = c < pay_cols
-    raw = tl.load(base + c * stride_c, mask=m, other=0).to(tl.int32)
+    raw = tl.load(data_base + c, mask=m, other=0).to(tl.int32)
     if IS_FP4:
-        s = tl.load(sf_lut + tl.load(u8_sf + (c // 16) * stride_c, mask=m, other=127).to(tl.int32), mask=m, other=1.0)
+        s = tl.load(sf_lut + tl.load(u8_sf + (c // 16), mask=m, other=127).to(tl.int32), mask=m, other=1.0)
         v0, v1 = tl.load(val_lut + (raw & 0x0F), mask=m, other=0.0) * s, tl.load(val_lut + ((raw >> 4) & 0x0F), mask=m, other=0.0) * s
         tl.store(out_ptr + slot * dim + c * 2, v0.to(tl.bfloat16), mask=(c * 2) < dim)
         tl.store(out_ptr + slot * dim + c * 2 + 1, v1.to(tl.bfloat16), mask=(c * 2 + 1) < dim)
     else:
-        s = tl.load(sf_lut + tl.load(u8_sf + (c // 32) * stride_c, mask=m, other=127).to(tl.int32), mask=m, other=1.0)
+        s = tl.load(sf_lut + tl.load(u8_sf + (c // 32), mask=m, other=127).to(tl.int32), mask=m, other=1.0)
         tl.store(out_ptr + slot * dim + c, (tl.load(val_lut + raw, mask=m, other=0.0) * s).to(tl.bfloat16), mask=c < dim)
 
 
 @triton.jit
 def _dequant_paged_slots_k(kv_ptr, slots_ptr, out_ptr, val_lut, sf_lut, num_slots, total_slots, blk_size, dim,
-                           pay_cols, sf_col_off, stride_blk, stride_tok, stride_c,
+                           pay_cols, sf_cols, stride_blk,
                            IS_FP4: tl.constexpr, BLOCK_C: tl.constexpr):
     p = tl.program_id(0).to(tl.int64)
     if p >= num_slots:
@@ -91,22 +95,21 @@ def _dequant_paged_slots_k(kv_ptr, slots_ptr, out_ptr, val_lut, sf_lut, num_slot
     c = tl.arange(0, BLOCK_C).to(tl.int64)
     valid_slot = (slot >= 0) & (slot < total_slots)
     safe_slot = tl.where(valid_slot, slot, 0)
-    base = (
-        tl.cast(kv_ptr, tl.pointer_type(tl.uint8))
-        + (safe_slot // blk_size) * stride_blk
-        + (safe_slot % blk_size) * stride_tok
-    )
-    u8_sf = base + sf_col_off * stride_c
+    blk_id = safe_slot // blk_size
+    tok_off = safe_slot % blk_size
+    blk_base = tl.cast(kv_ptr, tl.pointer_type(tl.uint8)) + blk_id * stride_blk
+    data_base = blk_base + tok_off * pay_cols
+    u8_sf = blk_base + blk_size * pay_cols + tok_off * sf_cols
     m = valid_slot & (c < pay_cols)
-    raw = tl.load(base + c * stride_c, mask=m, other=0).to(tl.int32)
+    raw = tl.load(data_base + c, mask=m, other=0).to(tl.int32)
     if IS_FP4:
-        s = tl.load(sf_lut + tl.load(u8_sf + (c // 16) * stride_c, mask=m, other=127).to(tl.int32), mask=m, other=1.0)
+        s = tl.load(sf_lut + tl.load(u8_sf + (c // 16), mask=m, other=127).to(tl.int32), mask=m, other=1.0)
         v0 = tl.where(valid_slot, tl.load(val_lut + (raw & 0x0F), mask=m, other=0.0) * s, 0.0)
         v1 = tl.where(valid_slot, tl.load(val_lut + ((raw >> 4) & 0x0F), mask=m, other=0.0) * s, 0.0)
         tl.store(out_ptr + p * dim + c * 2, v0.to(tl.bfloat16), mask=(c * 2) < dim)
         tl.store(out_ptr + p * dim + c * 2 + 1, v1.to(tl.bfloat16), mask=(c * 2 + 1) < dim)
     else:
-        s = tl.load(sf_lut + tl.load(u8_sf + (c // 32) * stride_c, mask=m, other=127).to(tl.int32), mask=m, other=1.0)
+        s = tl.load(sf_lut + tl.load(u8_sf + (c // 32), mask=m, other=127).to(tl.int32), mask=m, other=1.0)
         v = tl.where(valid_slot, tl.load(val_lut + raw, mask=m, other=0.0) * s, 0.0)
         tl.store(out_ptr + p * dim + c, v.to(tl.bfloat16), mask=c < dim)
 
@@ -176,13 +179,14 @@ def _build_paged_idx_k(lens_ptr, bt_ptr, qidx_ptr, idx_ptr, N, k_offset, t_offse
     m, n_col, klen = n_offs < N, k_offset + n_offs, tl.load(lens_ptr + t * l_s)
     t_bt = tl.minimum(tl.maximum(tl.load(qidx_ptr + t) if HAS_QIDX else (t + t_offset), 0), bt_rows - 1)
     blk = n_col // blk_size
-    page = tl.load(bt_ptr + t_bt * bt_s0 + tl.minimum(blk, bt_cols - 1) * bt_s1, mask=m & (blk < bt_cols), other=-1)
+    safe_blk = tl.maximum(tl.minimum(blk, bt_cols - 1), 0)
+    page = tl.load(bt_ptr + t_bt * bt_s0 + safe_blk * bt_s1, mask=m & (blk < bt_cols) & (bt_cols > 0), other=-1)
     tl.store(idx_ptr + t * N + n_offs, tl.where(n_col >= klen, -1, tl.where((page >= 0) & (blk < bt_cols), page * blk_size + (n_col % blk_size), -2)), mask=m)
 
 
 @triton.jit
-def _build_paged_sparse_idx_k(cand_ptr, bt_ptr, idx_ptr, N, k_offset, t_offset, nb, B, blk_size, total_slots, bt_rows, bt_cols, c_s0, c_s1, bt_s0, bt_s1,
-                              USE_BT: tl.constexpr, BLOCK_N: tl.constexpr):
+def _build_paged_sparse_idx_k(cand_ptr, bt_ptr, lens_ptr, qidx_ptr, idx_ptr, N, k_offset, t_offset, nb, B, blk_size, total_slots, bt_rows, bt_cols,
+                              c_s0, c_s1, bt_s0, bt_s1, l_s, qidx_s, USE_BT: tl.constexpr, HAS_KLEN: tl.constexpr, HAS_QIDX: tl.constexpr, BLOCK_N: tl.constexpr):
     t, n_offs = tl.program_id(0), tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     m, n_col = n_offs < N, k_offset + n_offs
     bid = tl.load(cand_ptr + t * c_s0 + (n_col // B) * c_s1, mask=m & ((n_col // B) < nb), other=-1)
@@ -190,9 +194,16 @@ def _build_paged_sparse_idx_k(cand_ptr, bt_ptr, idx_ptr, N, k_offset, t_offset, 
     if USE_BT:
         pos = bid * B + off
         blk = pos // blk_size
-        page = tl.load(bt_ptr + tl.minimum(t + t_offset, bt_rows - 1) * bt_s0 + tl.minimum(blk, bt_cols - 1) * bt_s1, mask=m & (bid >= 0) & (blk < bt_cols), other=-1)
+        t_bt = tl.minimum(tl.maximum(tl.load(qidx_ptr + t * qidx_s) if HAS_QIDX else (t + t_offset), 0), bt_rows - 1)
+        safe_blk = tl.maximum(tl.minimum(blk, bt_cols - 1), 0)
+        if HAS_KLEN:
+            klen = tl.load(lens_ptr + t * l_s)
+            valid_pos = (bid >= 0) & (pos >= 0) & (pos < klen)
+        else:
+            valid_pos = (bid >= 0) & (pos >= 0)
+        page = tl.load(bt_ptr + t_bt * bt_s0 + safe_blk * bt_s1, mask=m & valid_pos & (blk < bt_cols) & (bt_cols > 0), other=-1)
         slot = page * blk_size + (pos % blk_size)
-        out = tl.where((bid < 0) | (pos < 0), -1, tl.where((page >= 0) & (blk < bt_cols) & (slot < total_slots), slot, -2))
+        out = tl.where(~valid_pos, -1, tl.where((page >= 0) & (blk < bt_cols) & (slot >= 0) & (slot < total_slots), slot, -2))
     else:
         slot = bid + off
         out = tl.where((bid >= 0) & (slot >= 0) & (slot < total_slots), slot, -1)
@@ -273,23 +284,26 @@ def _alloc_out(T: int, width: int, klen_max: int, device: torch.device) -> torch
 
 def _dequant_paged_cache(kv_cache: torch.Tensor, dim: int) -> torch.Tensor:
     n_blk, blk_size, _, rec = kv_cache.shape
+    if kv_cache.stride(3) != 1 or kv_cache.stride(1) != rec:
+        kv_cache = kv_cache.contiguous()
     g = dim // _WORD
     is_fp4 = rec < (dim + g)
-    pay_cols = min(dim // 2, rec - g) if is_fp4 else dim
+    pay_cols = min(dim // 2, rec - g) if is_fp4 else min(dim, rec - g)
     e4m3_lut, e2m1_lut, sf_lut = _get_luts(kv_cache.device)
     out = torch.zeros((n_blk * blk_size, dim), dtype=torch.bfloat16, device=kv_cache.device)
     if n_blk * blk_size > 0 and pay_cols > 0:
         _dequant_paged_kv_k[(n_blk * blk_size,)](
-            kv_cache, out, e2m1_lut if is_fp4 else e4m3_lut, sf_lut, n_blk, blk_size, dim, pay_cols, rec - g,
-            kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(3),
-            IS_FP4=is_fp4, BLOCK_C=max(16, triton.next_power_of_2(pay_cols)), num_warps=4, num_stages=2)
+            kv_cache, out, e2m1_lut if is_fp4 else e4m3_lut, sf_lut, n_blk, blk_size, dim, pay_cols, g,
+            kv_cache.stride(0), IS_FP4=is_fp4, BLOCK_C=max(16, triton.next_power_of_2(pay_cols)), num_warps=4, num_stages=2)
     return out
 
 def _dequant_paged_slots(kv_cache: torch.Tensor, slots_2d: torch.Tensor, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
     n_blk, blk_size, _, rec = kv_cache.shape
+    if kv_cache.stride(3) != 1 or kv_cache.stride(1) != rec:
+        kv_cache = kv_cache.contiguous()
     g = dim // _WORD
     is_fp4 = rec < (dim + g)
-    pay_cols = min(dim // 2, rec - g) if is_fp4 else dim
+    pay_cols = min(dim // 2, rec - g) if is_fp4 else min(dim, rec - g)
     e4m3_lut, e2m1_lut, sf_lut = _get_luts(kv_cache.device)
     flat_slots = slots_2d.reshape(-1)
     num_slots = int(flat_slots.numel())
@@ -298,9 +312,8 @@ def _dequant_paged_slots(kv_cache: torch.Tensor, slots_2d: torch.Tensor, dim: in
     if num_slots > 0 and pay_cols > 0 and total_slots > 0:
         _dequant_paged_slots_k[(num_slots,)](
             kv_cache, flat_slots, out, e2m1_lut if is_fp4 else e4m3_lut, sf_lut,
-            num_slots, total_slots, blk_size, dim, pay_cols, rec - g,
-            kv_cache.stride(0), kv_cache.stride(1), kv_cache.stride(3),
-            IS_FP4=is_fp4, BLOCK_C=max(16, triton.next_power_of_2(pay_cols)), num_warps=4, num_stages=2)
+            num_slots, total_slots, blk_size, dim, pay_cols, g,
+            kv_cache.stride(0), IS_FP4=is_fp4, BLOCK_C=max(16, triton.next_power_of_2(pay_cols)), num_warps=4, num_stages=2)
     local_idx = torch.where(
         slots_2d >= 0,
         torch.arange(num_slots, dtype=torch.int32, device=slots_2d.device).view_as(slots_2d),
@@ -423,7 +436,9 @@ def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, s
 
 
 def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num_candidate_blocks, candidate_block_size,
-                                    *, candidate_blocks: torch.Tensor | None = None, block_tables: torch.Tensor | None = None, dim: int | None = None) -> torch.Tensor:
+                                    *, candidate_blocks: torch.Tensor | None = None, block_tables: torch.Tensor | None = None,
+                                    context_lens: torch.Tensor | None = None, query_indices: torch.Tensor | None = None,
+                                    dim: int | None = None) -> torch.Tensor:
     """Paged sparse MQA logits over physical cache slots (or logical blocks when ``block_tables`` is given)."""
     D = _infer_dim(q, None, dim)
     q_bf, w, T, _ = _prepare_q_w(q, weights, D)
@@ -434,6 +449,10 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num
         return torch.empty((T, N), dtype=torch.bfloat16, device=q_bf.device)
     bt = block_tables if block_tables is not None else cand
     use_bt = block_tables is not None
+    has_klen = context_lens is not None
+    lens = context_lens.reshape(-1) if has_klen else cand
+    has_qidx = query_indices is not None
+    qidx = query_indices.reshape(-1) if has_qidx else cand
     blk_size = int(kv_cache.shape[1])
     total_slots = int(kv_cache.shape[0]) * blk_size
     bt_rows, bt_cols = int(bt.shape[0]), int(bt.shape[1])
@@ -442,13 +461,16 @@ def fp8_fp4_paged_sparse_mqa_logits(q, kv_cache, weights, schedule_metadata, num
     for q0 in range(0, T, q_step):
         q1 = min(q0 + q_step, T)
         tq = q1 - q0
+        lens_slice = lens[q0:q1] if has_klen else cand
+        qidx_slice = qidx[q0:q1] if has_qidx else cand
         for k0 in range(0, N, _K_TILE):
             k1 = min(k0 + _K_TILE, N)
             nk = k1 - k0
             idx = torch.empty((tq, nk), dtype=torch.int32, device=q_bf.device)
             _build_paged_sparse_idx_k[(tq, triton.cdiv(nk, 256))](
-                cand[q0:q1], bt, idx, nk, k0, q0, nb, B, blk_size, total_slots, bt_rows, bt_cols,
-                cand.stride(0), cand.stride(1), bt.stride(0), bt.stride(1), USE_BT=use_bt, BLOCK_N=256)
+                cand[q0:q1], bt, lens_slice, qidx_slice, idx, nk, k0, q0, nb, B, blk_size, total_slots, bt_rows, bt_cols,
+                cand.stride(0), cand.stride(1), bt.stride(0), bt.stride(1), lens.stride(0), qidx.stride(0),
+                USE_BT=use_bt, HAS_KLEN=has_klen, HAS_QIDX=has_qidx, BLOCK_N=256)
             k_local, local_idx = _dequant_paged_slots(kv_cache, idx, D)
             _run_indexed_score(q_bf[q0:q1], k_local, w[q0:q1], local_idx, out[q0:q1, k0:k1])
             del k_local, local_idx, idx

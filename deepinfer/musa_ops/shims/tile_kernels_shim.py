@@ -286,18 +286,23 @@ def batched_transpose_weight_sf(sf, block_size, transpose_sf1s, outs):
     for weight_sf, transpose_sf1, out in zip(sf, transpose_sf1s, outs):
         groups = weight_sf.shape[:-2]
         ns, ks = int(weight_sf.shape[-2]), int(weight_sf.shape[-1])
-        n, k = ns * block_size, ks * block_size
         packed0, packed1 = _ceil_div(ks, pack), _ceil_div(ns, pack)
-        e0 = torch.ldexp(torch.ones_like(weight_sf), weight_sf).to(torch.float32)  # value = 2**sf
-        ue = (torch.log2(e0).round().to(torch.int64) + 127).clamp(0, 255).to(torch.uint8)  # ue8m0 byte
+        # weight_sf holds fp32 power-of-two scale values (e.g. from _ue8m0_to_fp32), not exponents;
+        # extract exact IEEE-754 biased exponent without MUSA torch.ldexp.
+        wf_i32 = weight_sf.float().contiguous().view(torch.int32)
+        is_normal = (wf_i32 & 0x7F800000) != 0
+        ue_raw = torch.where(
+            is_normal & (wf_i32 > 0),
+            ((wf_i32 + 0x007FFFFF) >> 23).clamp(0, 255),
+            0,
+        ).to(torch.uint8)
         pad0 = (pack - ks % pack) % pack
-        if pad0:
-            ue = F.pad(ue, (0, pad0), value=0)
+        ue = F.pad(ue_raw, (0, pad0), value=0) if pad0 else ue_raw
         zero_pad = ue.view(*ue.shape[:-1], -1, pack)
         sf0 = (zero_pad.to(torch.int64) << (8 * torch.arange(pack, device=ue.device))).sum(-1).to(out_dtype)
         sf0 = sf0.reshape(*groups, ns, packed0).contiguous()  # (..., n, packed_k)
         pad1 = (pack - ns % pack) % pack
-        u1 = F.pad(ue.transpose(-2, -1), (0, pad1), value=0) if pad1 else ue.transpose(-2, -1)
+        u1 = F.pad(ue_raw.transpose(-2, -1), (0, pad1), value=0) if pad1 else ue_raw.transpose(-2, -1)
         sf1 = (u1.reshape(*u1.shape[:-1], -1, pack).to(torch.int64) << (8 * torch.arange(pack, device=ue.device))).sum(-1).to(out_dtype)
         sf1 = sf1.reshape(*groups, ks, packed1)
         sf1 = sf1.transpose(-2, -1).contiguous().transpose(-2, -1)  # (..., k, packed_n)

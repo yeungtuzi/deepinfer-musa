@@ -336,8 +336,10 @@ class HostEngramBuffer:
         # Chunk 2: request indices, padded to a common width so all_gather stays dense.
         width_idx = max(1, max(int(c.max()) for c in all_counts))
         req = torch.zeros(enp, width_idx, dtype=torch.int32)
+        sel_by_owner: list[torch.Tensor] = []
         for r in range(enp):
             sel = torch.nonzero(remote & (owner == r), as_tuple=False).flatten()
+            sel_by_owner.append(sel)
             if sel.numel():
                 req[r, :sel.numel()] = (local[sel] % per_part).to(torch.int32)
         reqs = [torch.empty(enp, width_idx, dtype=torch.int32) for _ in range(enp)]
@@ -360,22 +362,25 @@ class HostEngramBuffer:
         # pad target: the previous `max(local room, my_bytes)` let ranks disagree by a few rows and
         # gloo aborted at pair.cc:456 (op.preamble.length <= op.nbytes). Agree on one length.
         n_col = torch.stack(all_counts).sum(dim=1)  # rows each rank requested in total
-        room_t = torch.tensor([max(int(n_col.max()) * width, int(my_bytes.numel()))],
+        room_t = torch.tensor([max(width, int(n_col.max()) * width, int(my_bytes.numel()))],
                               dtype=torch.int64)
         dist.all_reduce(room_t, op=dist.ReduceOp.MAX, group=pg)
         padded_bytes = torch.zeros(int(room_t.item()), dtype=torch.uint8)
         padded_bytes[:my_bytes.numel()] = my_bytes
         gathered_buf = [torch.empty(padded_bytes.numel(), dtype=torch.uint8) for _ in range(enp)]
         dist.all_gather(gathered_buf, padded_bytes, group=pg)
-        # Pick this rank's remote rows out of each owner's answer, in `pos` order.
-        rows = torch.empty(pos.numel(), width, dtype=torch.uint8)
-        cursor = 0
+        # Pick this rank's remote rows at each owner's requester offset, paired with matching hash positions.
+        row_parts: list[torch.Tensor] = []
+        pos_parts: list[torch.Tensor] = []
         for r in range(enp):
             n = int(all_counts[me][r])
             if n:
-                rows[cursor:cursor + n] = gathered_buf[r].view(-1, width)[:n]
-                cursor += n
-        return rows, pos
+                start = sum(int(all_counts[q][r]) for q in range(me))
+                row_parts.append(gathered_buf[r].view(-1, width)[start : start + n])
+                pos_parts.append(sel_by_owner[r])
+        if row_parts:
+            return torch.cat(row_parts, dim=0), torch.cat(pos_parts, dim=0)
+        return torch.empty((0, width), dtype=torch.uint8), torch.empty((0,), dtype=torch.int64)
 
     def fetch(self, hashes: torch.Tensor, use_tma_aligned_col_major_sf: bool = True,
               device: torch.device | str | None = None) -> list[Callable[[], Any]]:

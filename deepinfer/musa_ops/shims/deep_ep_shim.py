@@ -42,100 +42,38 @@ def _gather_rows(t: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
     ``IndexMusa`` has no Float8 kernel, so the gather runs on a uint8 alias of the same rows.
     """
     if t.element_size() == 1 and t.dtype.is_floating_point:
-        row_bytes = int(t[0].numel())
-        return t.view(torch.uint8).reshape(t.shape[0], row_bytes).index_select(0, rows).contiguous().view(
+        tc = t.contiguous()
+        row_bytes = int(tc[0].numel())
+        return tc.view(torch.uint8).reshape(tc.shape[0], row_bytes).index_select(0, rows).contiguous().view(
             t.dtype).reshape(*rows.shape, *t.shape[1:])
     return t.index_select(0, rows)
 
 
-def _part_numel(parts: list[torch.Tensor]) -> int:
-    """Size of one rank's contribution: every piece zero-padded up to the largest piece."""
-    return sum(max(int(p.numel()) for p in parts) for _ in range(len(parts)))
-
-
-def _pack(parts: list[torch.Tensor], group, out: torch.Tensor) -> torch.Tensor:
-    """Write this rank's pieces into ``out`` in the gather layout (rank-major, then piece order).
-
-    Every piece is padded to the largest one, so the layout has no rank-dependent strides; the
-    padding is zeros, so a receiver that reads ``[:p.numel()]`` of its slice sees the original rows.
-    """
-    world, rank = _size(group), _rank(group)
-    stride = out.numel()
-    assert stride == _part_numel(parts), (stride, _part_numel(parts), [tuple(p.shape) for p in parts])
-    block = out.reshape(len(parts), -1) if out.numel() == stride else out
-    block.zero_()
-    for i, p in enumerate(parts):
-        block[i, : int(p.numel())].copy_(p.reshape(-1))
-    return out.contiguous()
-
-
-def _unpack(gathered: torch.Tensor, parts: list[torch.Tensor], group) -> list[torch.Tensor]:
-    """Cut the gathered blocks back into this rank's pieces (own row shapes, row-major)."""
-    world, rank = _size(group), _rank(group)
-    stride = gathered.numel() // world
-    mine = gathered[rank * stride:(rank + 1) * stride].reshape(len(parts), -1)
-    return [mine[i, : int(p.numel())].reshape(p.shape) for i, p in enumerate(parts)]
-
-
-def _block_view(gathered: torch.Tensor, like: torch.Tensor, group) -> torch.Tensor:
-    """`gathered` as `(world * rows, *like.shape[1:])`, rank `r`'s rows starting at `r * rows`.
-
-    The gather layout is rank-major with one equal block per rank (`_part_numel` keeps every block
-    the same size), so global row `g` lands at row `g` after this reshape. Zero padding inside a
-    block is only ever read past that block's piece.
-    """
+def _all_gather_tensor(t: torch.Tensor, group) -> torch.Tensor:
+    """All-gather one contiguous tensor across ``group``, returning ``(world, *t.shape)`` with exact dtype."""
     world = _size(group)
-    per_rank = gathered.numel() // world
-    if like.dim() > 1:
-        rows = per_rank // int(like[0].numel())
-        return gathered.reshape(world * rows, *like.shape[1:])
-    return gathered.reshape(world, per_rank)
-
-
-def _exchange(parts: list[torch.Tensor], group) -> list[torch.Tensor]:
-    """Gather every rank's rows into one block, then cut out this rank's rows.
-
-    Why not ``all_to_all_single`` (T13i): the EP>1 dispatch used a ``(rows, 1, hidden)`` payload with
-    element-count split lists. On this build (torch 2.9.1 + torch_musa + MCCL 2.28.9) the check at
-    ``Utils.hpp:513`` compares the split sum against dim 0, so that call raises
-    ``Split sizes doesn't match total dim 0 size`` before any communication is issued; and a split
-    list that varies per rank means rank-specific messages -- MCCL's ``SendRecv`` path, the command
-    the T13h core dumps name. ``all_gather_into_tensor`` with equal, contiguous per-rank pieces is
-    the shape that measured reliable and repeatable (``notes/evidence_t13i/probeA_acall_2``), so the
-    protocol is one gather per payload: every rank issues the same collective, in the same order,
-    with no per-peer splits and no tags.
-
-    ``all_gather_into_tensor`` sizes its input from ``out.numel() // world``
-    (``distributed_c10d.py:4055``), so the gathered block is one buffer of ``world`` equal pieces and
-    this rank writes its own slice into it.
-    """
-    world = _size(group)
+    tc = t.contiguous()
     if world == 1:
-        return list(parts)
-    # Flat ranked buffers: `all_gather_into_tensor` takes out.numel() == world * inp.numel() and
-    # inp == out[rank * n:(rank + 1) * n] (distributed_c10d.py:4055-4062). This rank packs its own
-    # slice of inp; the gather overwrites the whole block.
-    per_rank = _part_numel(parts)
-    # fp8 travels as a uint8 alias of the same storage: MCCL and IndexMusa both lack Float8 kernels,
-    # and the byte width is identical, so the gather needs no conversion and no extra buffer.
-    def _wire(t: torch.Tensor) -> torch.Tensor:
-        return t.view(torch.uint8) if t.dtype.is_floating_point and t.element_size() == 1 else t
-
-    def _back(t: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
-        return t.view(like.dtype) if like.dtype.is_floating_point and like.element_size() == 1 else t
-
-    originals = list(parts)
-    parts = [_wire(p) for p in parts]
-    per_rank = _part_numel(parts)
-    # The input must be a separate, contiguous buffer: a view of ``buf`` would alias the output and
-    # in-place collectives on this build silently keep only a partially reduced block.
-    buf = torch.empty((world * per_rank,), dtype=parts[0].dtype, device=parts[0].device)
-    src = torch.empty((per_rank,), dtype=parts[0].dtype, device=parts[0].device)
-    _pack(parts, group, src)
+        return tc.unsqueeze(0)
+    is_fp8 = tc.dtype.is_floating_point and tc.element_size() == 1
+    src = tc.view(torch.uint8) if is_fp8 else tc
+    buf = torch.empty((world, *src.shape), dtype=src.dtype, device=src.device)
     dist.all_gather_into_tensor(buf, src, group=group)
-    # `_unpack` cuts the block this rank *sent*; a caller that needs a peer's rows instead
-    # indexes into the whole gathered block with its own row numbers.
-    return [_block_view(_back(buf, like), parts[0], group) for like in originals]
+    return buf.view(t.dtype) if is_fp8 else buf
+
+
+def _pad_dim0(t: torch.Tensor, target: int, fill_value: int | float = 0) -> torch.Tensor:
+    """Pad dim 0 of ``t`` up to ``target`` rows with ``fill_value`` (MUSA-safe for float8)."""
+    tc = t.contiguous()
+    if tc.shape[0] == target:
+        return tc
+    is_fp8 = tc.dtype.is_floating_point and tc.element_size() == 1
+    src = tc.view(torch.uint8) if is_fp8 else tc
+    fv = int(fill_value) if is_fp8 else fill_value
+    out = torch.full((target, *src.shape[1:]), fv, dtype=src.dtype, device=src.device)
+    if src.shape[0] > 0:
+        out[: src.shape[0]].copy_(src)
+    return out.view(t.dtype) if is_fp8 else out
 
 
 class EventHandle:
@@ -146,7 +84,8 @@ class EPHandle:
     def __init__(self, recv_counts: torch.Tensor, send_sizes: list[int] | None = None,
                  num_tokens: int | None = None, slot_owner: torch.Tensor | None = None,
                  send_counts: list[int] | None = None, owned_slots: torch.Tensor | None = None,
-                 topk: int = 1, group=None):
+                 topk: int = 1, group=None, t_max: int = 0, world: int = 1,
+                 mine_tok: torch.Tensor | None = None):
         self.group, self.topk = group, int(topk)
         self.recv_counts = recv_counts  # slots received per local expert
         self.psum_num_recv_tokens_per_expert = recv_counts.cumsum(0).to(torch.int32)
@@ -155,10 +94,14 @@ class EPHandle:
         self.num_tokens = num_tokens
         # per flattened (token, topk) slot: the rank that owns its expert (None at EP=1)
         self.slot_owner = slot_owner
-        # per destination rank: how many slots this rank sent (== how many it receives back)
+        # per destination rank: how many slots this rank sent
         self.send_counts = send_counts
-        # flattened (token, topk) slots this rank holds, in the order its rows are laid out
+        # flattened (token, topk) slots this rank holds in global (world * t_max * topk) space
         self.owned_slots = owned_slots
+        self.row_slots = owned_slots
+        self.t_max = int(t_max)
+        self.world = int(world)
+        self.mine_tok = mine_tok
 
 
 def _counts(expert_ids: torch.Tensor, num_experts: int, device) -> torch.Tensor:
@@ -199,6 +142,10 @@ class EPBuffer:
     def capture(self) -> EventHandle:
         return EventHandle()
 
+    def destroy(self) -> None:
+        self.num_local_experts = 0
+        self.group = None
+
     def dispatch(self, x, num_sms: int = 0, topk_idx=None, topk_weights=None,
                  cumulative_local_expert_recv_stats=None, num_experts: int | None = None,
                  num_max_tokens_per_rank=None, expert_alignment: int = 1, previous_event=None,
@@ -211,155 +158,135 @@ class EPBuffer:
             num_experts or 0, cumulative_local_expert_recv_stats, do_expand))
 
     def _dispatch(self, x, idx, weights, num_experts, stats, do_expand: bool = True):
-        """Pass-through at EP=1; otherwise route each token to its experts' owner rank."""
-        size, device = _size(self.group), x[0].device if isinstance(x, tuple) else x.device
+        """Route each valid token slot to its expert owner rank, preserving exact dtypes and scales."""
+        world, rank = _size(self.group), _rank(self.group)
+        is_tuple = isinstance(x, tuple)
+        payload = x[0] if is_tuple else x
+        sfs = x[1] if is_tuple else None
+        device = payload.device
         if idx is None:  # no routing information: nothing to exchange
             return x, idx, weights, torch.zeros(0, dtype=torch.int32, device=device)
-        self.num_local_experts = num_experts // size
-        if size == 1:  # every expert is local, so expert ids are already the local order
-            recv_counts = _counts(idx, num_experts, device)
-            if not do_expand:  # one row per token: nothing to exchange or expand
-                return self._finish(x, idx.to(torch.int32), weights, recv_counts, stats, idx.shape[0])
-            order = torch.argsort(idx.reshape(-1).remainder(max(1, recv_counts.numel())), stable=True)
-            expanded, expanded_w = self._expand(hidden=x, weights=weights.reshape(-1), idx=idx,
-                                                n_local=recv_counts.numel())
-            # row r of the expanded payload belongs to slot idx_flat[order[r]]; combine needs that map
-            # and the row-order `owned_slots`.
-            handle_slots = idx.reshape(-1).index_select(0, order)
-            out = self._finish(expanded, idx.to(torch.int32), expanded_w, recv_counts, stats, idx.shape[0],
-                               owned_slots=handle_slots, topk=int(idx.shape[-1]))
-            out[3].row_slots = handle_slots
-            return out
-        # EP>1: every rank contributes `tokens * topk` rows, of which only the slots whose expert it
-        # owns are meaningful. The exchange is one all-gather of the FULL slot set, so all ranks ship
-        # the same piece shapes (see `_exchange`); a rank then selects its own slots locally.
-        payload = x[0] if isinstance(x, tuple) else x
-        sfs = x[1] if isinstance(x, tuple) else None
+        assert num_experts > 0 and num_experts % world == 0, f"num_experts={num_experts} not divisible by world={world}"
+        n_local = num_experts // world
+        self.num_local_experts = n_local
+        local_t = int(payload.shape[0])
         topk = int(idx.shape[-1])
-        flat = idx.reshape(-1)
-        dest = flat // self.num_local_experts          # expert id -> owner rank
-        order = torch.argsort(dest, stable=True)       # global slots, grouped by owner rank
-        mine = torch.nonzero(dest[order] == _rank(self.group), as_tuple=False).reshape(-1)
-        owned = order.index_select(0, mine)            # global slots this rank now holds
-        # within this rank, regroup by local expert so psum blocks are exactly the slices
-        perm = torch.argsort(owned.remainder(self.num_local_experts), stable=True)
-        owned = owned.index_select(0, perm)
-        mine = mine.index_select(0, perm)   # same regrouping: `mine[k]` is `owned[k]`'s source row
-        rows = torch.div(order, topk, rounding_mode="floor")   # slot -> its token row
-        send = [_gather_rows(payload, rows)]
-        if sfs is not None:
-            send.append(_gather_rows(sfs, rows))
-        got = _exchange(send, self.group)
-        # `got[0]` holds every rank's slot rows, rank-major: an earlier rank's rows are shifted
-        # by its block size, and this rank's `mine` indexes count from its own block start.
-        block_rows = got[0].shape[0] // size
-        offset = _rank(self.group) * block_rows
-        recv = _gather_rows(got[0], mine + offset)
-        recv_sf = None if sfs is None else _gather_rows(got[1], mine + offset)
-        recv_w = None if weights is None else weights.reshape(-1).index_select(0, owned)
-        counts = torch.bincount(owned.remainder(self.num_local_experts),
-                                minlength=self.num_local_experts).to(device, torch.int32)
-        out = recv if recv_sf is None else (recv, recv_sf)
-        if not do_expand:
-            return self._finish(out, None, recv_w, counts, stats, idx.shape[0], slot_owner=dest)
-        # ``do_expand=True`` (``mlp.py:487``): one row per (token, topk) slot, expert-grouped, so
-        # ``mlp.py:417,447`` sizes ``d`` from ``hidden_states.shape[0]``.
-        row_order = torch.argsort(owned.remainder(max(1, counts.numel())), stable=True)
-        expanded, expanded_w = self._expand(hidden=out, weights=recv_w, idx=idx,
-                                            n_local=counts.numel(), slots=owned, pre_grouped=True)
-        # Row order of the expanded payload == `row_order`; `owned_slots` is reported in that order and
-        # `row_slots` gives each row's global slot (combine's fold).
-        out_ = self._finish(expanded, None, expanded_w, counts, stats, idx.shape[0], slot_owner=dest,
-                            owned_slots=owned.index_select(0, row_order), topk=topk, group=self.group)
-        out_[3].row_slots = owned.index_select(0, row_order)
-        return out_
 
-    @staticmethod
-    def _expand(hidden, weights, idx, n_local: int, slots: torch.Tensor | None = None,
-                pre_grouped: bool = False):
-        """Expand one row per ``(token, topk)`` slot, ordered by local expert.
+        if world == 1 and not do_expand:
+            flat_exp = idx.reshape(-1)
+            valid = (flat_exp >= 0) & (flat_exp < num_experts)
+            counts = torch.bincount(flat_exp[valid], minlength=max(n_local, 1)).to(device=device, dtype=torch.int32)
+            return self._finish(
+                x, idx.to(torch.int32), weights, counts, stats, local_t,
+                topk=topk, group=self.group, t_max=local_t, world=1, mine_tok=None,
+            )
 
-        EP=1: ``hidden`` has one row per token, so row ``order[r] // topk`` is slot ``order[r]``'s
-        activation and ``weights[order[r]]`` is its routing weight. EP>1: the exchange already
-        produced one row per owned slot in expert order (``pre_grouped``), so only weights line up.
-        Either way the result's block ``e`` is rows ``[psum[e-1], psum[e])``.
-        """
-        topk = int(idx.shape[-1])
-        flat = idx.reshape(-1) if slots is None else slots
-        order = torch.argsort(flat.remainder(n_local), stable=True)
-        n_rows = hidden[0].shape[0] if isinstance(hidden, tuple) else hidden.shape[0]
-        if pre_grouped and n_rows == order.numel():
-            out = hidden
+        if world > 1:
+            t_all = _all_gather_tensor(torch.tensor([local_t], dtype=torch.int64, device=device), self.group).reshape(world)
+            t_max = int(t_all.max().item())
+            if t_max == 0:
+                recv_x = torch.empty((0, *payload.shape[1:]), dtype=payload.dtype, device=device)
+                recv_sf = None if sfs is None else torch.empty((0, *sfs.shape[1:]), dtype=sfs.dtype, device=device)
+                recv_w = None if weights is None else torch.empty((0,), dtype=weights.dtype, device=device)
+                counts = torch.zeros((max(n_local, 1),), dtype=torch.int32, device=device)
+                out = (recv_x, recv_sf) if is_tuple else recv_x
+                return self._finish(
+                    out, None, recv_w, counts, stats, local_t,
+                    slot_owner=torch.empty((0,), dtype=torch.int64, device=device),
+                    owned_slots=torch.empty((0,), dtype=torch.int64, device=device),
+                    topk=topk, group=self.group, t_max=0, world=world, mine_tok=None,
+                )
+            payload_p = _pad_dim0(payload, t_max, 0)
+            sfs_p = None if sfs is None else _pad_dim0(sfs, t_max, 0)
+            idx_p = _pad_dim0(idx, t_max, -1)
+            w_p = None if weights is None else _pad_dim0(weights, t_max, 0.0)
+            all_x = _all_gather_tensor(payload_p, self.group).reshape(world * t_max, *payload.shape[1:])
+            all_sf = None if sfs_p is None else _all_gather_tensor(sfs_p, self.group).reshape(world * t_max, *sfs.shape[1:])
+            all_idx = _all_gather_tensor(idx_p, self.group).reshape(world * t_max, topk)
+            all_w = None if w_p is None else _all_gather_tensor(w_p, self.group).reshape(world * t_max, topk)
+            del payload_p, sfs_p, idx_p, w_p
         else:
-            assert n_rows in (order.numel(), idx.shape[0]), (
-                f"dispatch rows {n_rows} match neither tokens {idx.shape[0]} nor slots {order.numel()}")
-            src = order if n_rows == order.numel() else torch.div(order, topk, rounding_mode="floor")
-            if isinstance(hidden, tuple):
-                out = (_gather_rows(hidden[0], src),
-                       _gather_rows(hidden[1], src) if hidden[1].shape[0] == n_rows else hidden[1])
-            else:
-                out = _gather_rows(hidden, src)
-        if weights is not None:
-            w = weights.reshape(-1)
-            weights = w.index_select(0, order) if w.shape[0] == order.numel() else w
-        return out, weights
+            t_max = local_t
+            all_x = payload
+            all_sf = None if sfs is None else sfs.contiguous()
+            all_idx = idx
+            all_w = weights
+
+        flat_exp = all_idx.reshape(-1)
+        valid = (flat_exp >= 0) & (flat_exp < num_experts)
+        dest_rank = torch.div(flat_exp, n_local, rounding_mode="floor")
+        mine_slots = torch.nonzero(valid & (dest_rank == rank), as_tuple=False).reshape(-1)
+        if mine_slots.numel() == 0:
+            recv_x = torch.empty((0, *all_x.shape[1:]), dtype=all_x.dtype, device=device)
+            recv_sf = None if all_sf is None else torch.empty((0, *all_sf.shape[1:]), dtype=all_sf.dtype, device=device)
+            recv_w = None if all_w is None else torch.empty((0,), dtype=all_w.dtype, device=device)
+            mine_tok = torch.empty((0,), dtype=torch.int64, device=device)
+            counts = torch.zeros((max(n_local, 1),), dtype=torch.int32, device=device)
+        else:
+            mine_local_exp = flat_exp.index_select(0, mine_slots) - rank * n_local
+            perm = torch.argsort(mine_local_exp, stable=True)
+            mine_slots = mine_slots.index_select(0, perm)
+            mine_local_exp = mine_local_exp.index_select(0, perm)
+            mine_tok = torch.div(mine_slots, topk, rounding_mode="floor")
+            recv_x = _gather_rows(all_x, mine_tok)
+            recv_sf = None if all_sf is None else all_sf.index_select(0, mine_tok)
+            recv_w = None if all_w is None else all_w.reshape(-1).index_select(0, mine_slots)
+            counts = torch.bincount(mine_local_exp, minlength=max(n_local, 1)).to(device=device, dtype=torch.int32)
+
+        out = (recv_x, recv_sf) if is_tuple else recv_x
+        out_idx = idx.to(torch.int32) if world == 1 else None
+        return self._finish(
+            out, out_idx, recv_w, counts, stats, local_t,
+            slot_owner=(dest_rank if world > 1 else None),
+            owned_slots=mine_slots, topk=topk, group=self.group,
+            t_max=t_max, world=world, mine_tok=mine_tok,
+        )
 
     @staticmethod
     def _finish(hidden, out_idx, weights, recv_counts, stats, num_tokens=None,
-                slot_owner=None, send_counts=None, owned_slots=None, topk=1, group=None):
+                slot_owner=None, send_counts=None, owned_slots=None, topk=1, group=None,
+                t_max: int = 0, world: int = 1, mine_tok: torch.Tensor | None = None):
         if stats is not None and recv_counts.numel() == stats.numel():
-            stats.add_(torch.diff(recv_counts.to(stats.device), prepend=torch.zeros(1, dtype=recv_counts.dtype, device=stats.device)))
+            stats.add_(recv_counts.to(device=stats.device, dtype=stats.dtype))
         handle = EPHandle(recv_counts, num_tokens=num_tokens, slot_owner=slot_owner,
-                          send_counts=send_counts, owned_slots=owned_slots, topk=topk, group=group)
+                          send_counts=send_counts, owned_slots=owned_slots, topk=topk, group=group,
+                          t_max=t_max, world=world, mine_tok=mine_tok)
         return hidden, out_idx, weights, handle
 
     def combine(self, x, handle: EPHandle, num_sms: int = 0, bias=None, previous_event=None,
                 async_with_compute_stream: bool = False, allocate_on_comm_stream: bool = False,
                 defer_epilogue: bool = False) -> EventOverlap:
-        """Fold the expert-grouped expanded rows back to one row per token, then add ``bias``.
-
-        ``mlp.py:601-611`` combines the ``tokens * topk`` rows produced by ``dispatch(do_expand=True)``
-        with ``bias`` = the shared-expert output, which has exactly one row per token. Undoing the
-        expansion is the inverse of dispatch: each rank holds the slots it owns, so sum them per token
-        locally, send the per-token partials back to every rank that contributed, and add.
-        """
+        """Fold expert-grouped slot rows back onto each rank's own tokens, then add ``bias``."""
         def _combine():
             n = handle.num_tokens
-            rows = x.shape[0]
-            if not n or rows == n:  # not expanded (or already folded)
+            if handle.t_max == 0:
+                if bias is not None:
+                    return bias.clone(), None
+                return x.new_empty((0, *x.shape[1:])), None
+            if handle.mine_tok is None:
                 return ((x + bias) if bias is not None else x), None
-            if handle.slot_owner is not None:  # EP>1: partial per-token sums travel back to the owners
-                partial = x.float().new_zeros((n, *x.shape[1:]))
-                # footprint target of each row: its global slot's token row (identical to the old
-                # expression, kept explicit because the exchange now returns rows in owner order).
-                # Rows are one per (token, topk) slot in `_expand` order (rows of a local expert sit
-                # together), so token t's slots are NOT a contiguous block: use the row -> slot map
-                # the dispatch recorded.
-                by_token = torch.div(handle.row_slots, int(handle.topk), rounding_mode="floor")
-                partial.index_add_(0, by_token, x.float())
-                back = _all_to_all_back(partial, handle, x.device)
-                out = back + bias.float() if bias is not None else back
+            if handle.world == 1:
+                partial = torch.zeros((n, *x.shape[1:]), dtype=torch.float32, device=x.device)
+                if x.shape[0] > 0:
+                    partial.index_add_(0, handle.mine_tok, x.float())
+                out = partial + bias.float() if bias is not None else partial
                 return out.to(x.dtype), None
-            folded = x.float().reshape(n, rows // n, *x.shape[1:]).sum(dim=1)
-            out = folded + bias.float() if bias is not None else folded
+            partial_all = torch.zeros((handle.world * handle.t_max, *x.shape[1:]), dtype=torch.float32, device=x.device)
+            if x.shape[0] > 0:
+                partial_all.index_add_(0, handle.mine_tok, x.float())
+            my_out = torch.empty((handle.t_max, *x.shape[1:]), dtype=torch.float32, device=x.device)
+            dist.reduce_scatter_tensor(
+                my_out,
+                partial_all.view(handle.world, handle.t_max, *x.shape[1:]),
+                op=dist.ReduceOp.SUM,
+                group=handle.group,
+            )
+            del partial_all
+            my_out = my_out[:n]
+            out = my_out + bias.float() if bias is not None else my_out
             return out.to(x.dtype), None
 
         return EventOverlap(_combine)
-
-    def destroy(self) -> None:
-        self.num_bytes = 0
-
-
-def _all_to_all_back(partial: torch.Tensor, handle, device):
-    """Sum the per-token partials held by every rank (the inverse of the expanded dispatch).
-
-    Each rank folded the slots it owns into one row per token, so a token's full result is the sum of
-    the ranks' partials. The buffers are equal on every rank (``tokens`` rows), the only exchange
-    shape ``_exchange`` needs; every rank then produces the same combined result.
-    """
-    block = _exchange([partial.contiguous().float()], handle.group)[0]
-    # `block` is `(world * tokens, ...)`: fold each token across ranks.
-    return block.reshape(_size(handle.group), *partial.shape).sum(dim=0)
 
 
 class _GatherHandle:

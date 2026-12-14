@@ -3,6 +3,7 @@
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
 
 def gather_tl(
@@ -144,13 +145,16 @@ def compress_and_update_state_decode_tl(
     ) -> None:
         state_token = state_cache.shape[1]
         sidx = state_block_idx.to(torch.int64)
-        abs_pos = context_lens.to(torch.int64) - 1
-        cpos = abs_pos.remainder(state_token)
-        state_cache[sidx, cpos, 0] = score
-        state_cache[sidx, cpos, 1] = latent
+        clen = context_lens.to(torch.int64)
+        valid_rows = torch.nonzero(clen > 0, as_tuple=False).squeeze(-1)
+        abs_pos = clen - 1
+        if valid_rows.numel() > 0:
+            cpos = abs_pos[valid_rows].remainder(state_token)
+            state_cache[sidx[valid_rows], cpos, 0] = score[valid_rows]
+            state_cache[sidx[valid_rows], cpos, 1] = latent[valid_rows]
 
         kv_compressed.zero_()
-        end_idx = torch.nonzero((abs_pos % COMPRESS_RATIO) == (COMPRESS_RATIO - 1), as_tuple=False).squeeze(-1)
+        end_idx = torch.nonzero((abs_pos >= 0) & ((abs_pos % COMPRESS_RATIO) == (COMPRESS_RATIO - 1)), as_tuple=False).squeeze(-1)
         if end_idx.numel() > 0:
             blk_start = (abs_pos[end_idx] // COMPRESS_RATIO) * COMPRESS_RATIO
             offs = torch.arange(COMPRESS_RATIO, device=score.device, dtype=torch.int64)
@@ -243,10 +247,15 @@ def convert_kv_index_tl(s: int, k: int, n: int, block_size: int) -> Any:
         block_tables: torch.Tensor,
     ) -> None:
         b, _s, _k = topk_idxs.shape
-        logical_blk = torch.div(topk_idxs, block_size, rounding_mode="floor").clamp(0, max(n - 1, 0))
+        safe_idxs = topk_idxs.clamp_min(0)
+        logical_blk = torch.div(safe_idxs, block_size, rounding_mode="floor").clamp(0, max(n - 1, 0))
         phys_blk = block_tables.gather(1, logical_blk.reshape(b, _s * _k).to(torch.int64)).reshape_as(topk_idxs)
-        phys_idx = phys_blk * block_size + topk_idxs.remainder(block_size)
-        valid = torch.arange(_k, device=topk_idxs.device).view(1, 1, _k) < context_lens.unsqueeze(-1)
+        phys_idx = phys_blk * block_size + safe_idxs.remainder(block_size)
+        valid = (
+            (topk_idxs >= 0)
+            & (phys_blk >= 0)
+            & (torch.arange(_k, device=topk_idxs.device).view(1, 1, _k) < context_lens.unsqueeze(-1))
+        )
         topk_idxs.copy_(torch.where(valid, phys_idx, -1).to(torch.int32))
 
     return _convert
@@ -270,64 +279,6 @@ def _unsupported(msg: str) -> Any:
     from ..ops import KernelUnavailableError
 
     raise KernelUnavailableError(f"norm_tl (musa): {msg}")
-
-
-def _sf_group_max(amax: torch.Tensor, sf: torch.Tensor, col_major: bool) -> None:
-    """Write the sf byte of every channel group into the mT byte view of an int32 sf storage.
-
-    cuda/norm.py:309-315 and :324 store group j as byte [j // 4, j % 4] of a (b, m, packs, 4)
-    view. Viewed as a flat byte array of E_elem elements with 4 bytes each:
-    - row-major: element (pack p, row i) is e = i * packs + p;
-    - col-major: element (pack p, row i) is e = p * rows + i (int32 mT == one M step per element).
-    So group j of row i sits at byte 4 * e(p = j // 4, i) + j % 4 for both layouts.
-    """
-    if amax.ndim == 4:  # padded [b, rows, groups, npc]
-        rows, d_scale = amax.shape[1], amax.shape[2] * amax.shape[3]
-    elif amax.ndim == 3:
-        rows, d_scale = amax.shape[1], amax.shape[2]
-    else:
-        rows, d_scale = amax.shape
-    amax = amax.reshape(sf.shape[0], rows, -1)[:, :, :d_scale].to(torch.uint8)
-    nb, packs = sf.shape[0], -(-d_scale // 4)
-    flat = sf.view(torch.uint8).reshape(nb, -1)
-    n_elem = flat.shape[1] // 4
-    if col_major and n_elem != packs * rows:
-        _unsupported(f"col-major packed sf exposes {n_elem} elements for {packs} packs x {rows}")
-    dev = sf.device
-    j = torch.arange(d_scale, device=dev)
-    i = torch.arange(rows, device=dev)[:, None]
-    e = (i * packs + (j // 4)[None, :]) if not col_major else ((j // 4)[None, :] * rows + i)
-    idx = (torch.arange(nb, device=dev)[:, None, None] * flat.shape[1]  # (nb, rows, d_scale) bytes
-           + 4 * e[None] + (j % 4)[None, None, :])
-    flat.reshape(-1)[idx.reshape(-1)] = amax.reshape(-1)
-
-
-def _sf_float_major(sf_float: torch.Tensor, sf: torch.Tensor, m: int,
-                    sf_values: torch.Tensor) -> None:
-    """Write float32 col-major sf: element (i, j) of the mT view is storage element i * m_pad + j.
-
-    For m_pad == m the row-major store puts the values in the exposed bytes (norm.py:60-62); with
-    padding only element 0 of a row is exposed, so the transposed result is written back via
-    row-major so the visible bytes still carry the real per-group values.
-    """
-    b, d_scale = sf_float.shape[0], sf_float.shape[2]
-    row_major = sf.detach().mT if sf.stride(-1) != 1 else sf
-    m_pad = row_major.numel() // (b * d_scale)
-    if m_pad == m:
-        row_major.copy_(sf_float.reshape(b, m, d_scale).transpose(1, 2))
-        return
-    keep = sf_values.detach().mT if sf_values.stride(-1) != 1 else sf_values
-    if keep.numel() != b * d_scale * m:
-        _unsupported("col-major float32 sf view does not cover every group")
-    keep.copy_(row_major.reshape(b, d_scale, m_pad)[:, :, :m])
-
-
-def _shared_sf_rows(block_m: int, num_blocks: int, align: int = 128) -> torch.Tensor:
-    """Token row -> shared_l1_acts_sf row (UTCCP 128x4 transpose inside each padded block)."""
-    per_block = (block_m + align - 1) // align * align
-    t = torch.arange(num_blocks * block_m)
-    i = t % block_m
-    return t // block_m * per_block + i // align * align + i % 32 * 4 + i % align // 32
 
 
 def norm_tl(
@@ -403,7 +354,8 @@ def norm_tl(
             y_origin.reshape(b, m, d).copy_(y_val.to(y_origin.dtype))
 
         if do_fp8_cast:
-            groups = y_val.reshape(b, m, d_scale, num_per_channels)
+            # Match cuda/norm.py:282 rounding through x.dtype before per-group absmax quantization.
+            groups = y_val.to(x.dtype).to(torch.float32).reshape(b, m, d_scale, num_per_channels)
             amax = groups.abs().amax(dim=-1).clamp_min(FP8_AMAX_MARGIN)
             if round_sf:
                 exp_scale = _ue8m0_exp_scale(amax / FLOAT8E4M3_MAX)
@@ -416,26 +368,33 @@ def norm_tl(
                 sf_float = amax / FLOAT8E4M3_MAX
             q = (groups * scale.unsqueeze(-1)).clamp(-FLOAT8E4M3_MAX, FLOAT8E4M3_MAX)
             y.reshape(b, m, d).copy_(q.reshape(b, m, d).to(torch.float8_e4m3fn))
-            # sf writes follow the per-layout dispatch of the CUDA epilogue
-            if use_tma_aligned_col_major_sf and not use_packed_ue8m0:
-                # float32 int32-storage col-major (b, d_scale, m_pad): byte 3 of element (i, j) is
-                # group j with M offset i * m_pad (cuda/norm.py:313); verified in-container with
-                # the dispatcher's own _alloc_fp8_sf layout
-                _sf_float_major(sf_float, sf, m, sf)
-            elif use_packed_ue8m0:
-                _sf_group_max(sf_uint8, sf, use_tma_aligned_col_major_sf)
-            elif not use_tma_aligned_col_major_sf:
-                sf.view(b, m, d_scale).copy_(sf_float)
+            # Direct in-place copies write into the strided/non-contiguous sf views passed by norm.py
+            # without creating detached .reshape() temporaries.
+            if use_packed_ue8m0:
+                if use_tma_aligned_col_major_sf or sf.ndim == 4:
+                    packs = (d_scale + 3) // 4
+                    pad_c = packs * 4 - d_scale
+                    sf_u8_pad = F.pad(sf_uint8, (0, pad_c), value=0) if pad_c else sf_uint8
+                    sf.copy_(sf_u8_pad.reshape(b, m, packs, 4))
+                else:
+                    target = sf if sf.ndim == 3 else sf.view(b, m, d_scale)
+                    target.copy_(sf_uint8)
+            else:
+                sf_view = sf.view(b, m, d_scale) if (sf.ndim == 2 and b == 1) else sf
+                sf_view.copy_(sf_float)
 
-            if shared_sf_block_m > 0:
-                num_blocks = (m + shared_sf_block_m - 1) // shared_sf_block_m
-                rows = _shared_sf_rows(shared_sf_block_m, num_blocks).to(xs.device)
-                rows = rows[rows < m]
-                sf_bytes = sf_uint8.reshape(m, d_scale)
-                nb, d_128 = shared_sf.shape[0], d // 128
-                src = sf_bytes[rows].reshape(-1, d_128, 4)
-                dst = shared_sf.view(nb, d_128, 4)
-                dst.index_copy_(0, rows, src)
+            if shared_sf_block_m > 0 and m > 0:
+                t = torch.arange(m, device=xs.device, dtype=torch.int64)
+                per_block = ((shared_sf_block_m + 127) // 128) * 128
+                bi = t % shared_sf_block_m
+                dst_rows = (
+                    (t // shared_sf_block_m) * per_block
+                    + (bi // 128) * 128
+                    + (bi % 32) * 4
+                    + (bi % 128) // 32
+                )
+                src = sf_uint8.reshape(m, d // 128, 4)
+                shared_sf.index_copy_(0, dst_rows, src)
 
     return _norm
 

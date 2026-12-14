@@ -189,17 +189,22 @@ def test_sparse_prefill_with_invalid_blocks(dev):
 
 
 def _paged_pages(rnd, nb: int, B: int, D: int) -> np.ndarray:
-    """Token records: e2m1 payload bytes, then ue8m0 codes (oracle values 0.5 .. 6 and 2**(126..128))."""
+    """Block-wide FP4_INDEX_KV_FORMAT cache: per block [B * pay_bytes | B * scale_bytes]."""
     pay = np.array([[[_fp4_payload(rnd.randint(0, 8, (1, D)))[0] for _ in range(B)] for _ in range(nb)]]).reshape(nb, B, D // 2)
-    return np.concatenate([pay, rnd.randint(126, 129, (nb, B, D // 32))], -1).astype(np.uint8)
+    sf = rnd.randint(126, 129, (nb, B, D // 32)).astype(np.uint8)
+    raw = np.concatenate([pay.reshape(nb, B * (D // 2)), sf.reshape(nb, B * (D // 32))], axis=-1)
+    return raw.reshape(nb, B, 1, D // 2 + D // 32).astype(np.uint8)
 
 
-def _key_of(rec: np.ndarray, dim: int) -> np.ndarray:
-    """One FP4_INDEX_KV_FORMAT record -> fp64 [1, dim] (payload nibbles, then the ue8m0 codes)."""
-    rec = np.asarray(rec, dtype=np.int64).reshape(-1)
-    n = dim // 2
-    code = np.stack([rec[:n] & 0x0F, (rec[:n] >> 4) & 0x0F], -1).reshape(-1)
-    return _decode(E2M1[code], rec[n:n + dim // 32], dim, True)
+def _key_of_block(pages: np.ndarray, pg: int, tok: int, dim: int) -> np.ndarray:
+    """One slot from block-wide FP4_INDEX_KV_FORMAT cache -> fp64 [1, dim]."""
+    nb, B, _, rec = pages.shape
+    blk = pages.reshape(nb, B * rec)[pg]
+    n_pay = dim // 2
+    pay = blk[tok * n_pay : (tok + 1) * n_pay].astype(np.int64)
+    sf = blk[B * n_pay + tok * (dim // 32) : B * n_pay + (tok + 1) * (dim // 32)].astype(np.int64)
+    code = np.stack([pay & 0x0F, (pay >> 4) & 0x0F], -1).reshape(-1)
+    return _decode(E2M1[code], sf, dim, True)
 
 
 def test_paged_with_empty_pages(dev):
@@ -208,7 +213,7 @@ def test_paged_with_empty_pages(dev):
     q, _, qv, _, w, wf = _mk(T, H, D, 16, dev, 31, fp4=False)
     dg._MQA_DIM[0] = D
     pages = _paged_pages(np.random.RandomState(31), nb, B, D)
-    cache = torch.from_numpy(pages.reshape(nb, B, 1, rec).copy()).to(dev)
+    cache = torch.from_numpy(pages.copy()).to(dev)
     bt = torch.tensor([[1, -1], [-1, 0]], dtype=torch.int32, device=dev)          # row 0: page slot 1 empty
     lens = torch.tensor([[3], [6]], dtype=torch.int32, device=dev)
     out = dg.fp8_fp4_paged_mqa_logits(q, cache, torch.from_numpy(wf).to(torch.bfloat16).to(dev), lens, bt,
@@ -219,7 +224,7 @@ def test_paged_with_empty_pages(dev):
         for j in range(klen):
             if j >= int(lens[t, 0]) or page[j // B] < 0:          # past the row's length, or no page
                 continue
-            ref[t, j] = _score(qv[t:t + 1], _key_of(pages[page[j // B], j % B], D), w[t:t + 1])[0, 0]
+            ref[t, j] = _score(qv[t:t + 1], _key_of_block(pages, int(page[j // B]), j % B, D), w[t:t + 1])[0, 0]
             mask[t, j] = True
     cos, err = _cmp(out, ref, mask)
     print(f"[T13k3] paged dense (2 absent pages) cos={cos:.6f} max_err/ulp={err:.3f}")
@@ -227,15 +232,12 @@ def test_paged_with_empty_pages(dev):
 
 
 def test_paged_sparse_with_invalid_blocks(dev):
-    """A candidate block id ``bid < 0`` is excluded before any lookup (``mqa_logits_musa.py:157-168``,
-    T13N: ``tl.where((bid >= 0) & (slot >= 0) & (slot < total_slots), slot, -1)``; the block-table
-    branch masks ``bid >= 0`` too). Page 0 is a live block below, so a negative id that were read as
-    slot 0 would score. The stale contract this case used to assert (``-1`` == slot 0) predates T13N."""
+    """A candidate block id ``bid < 0`` is excluded before any lookup."""
     T, H, D, B, nb = 2, 2, 128, 4, 3
     q, _, qv, _, w, wf = _mk(T, H, D, 16, dev, 41, fp4=False)
     dg._MQA_DIM[0] = D
     pages = _paged_pages(np.random.RandomState(41), nb, B, D)
-    cache = torch.from_numpy(pages.reshape(nb, B, 1, D // 2 + D // 32).copy()).to(dev)
+    cache = torch.from_numpy(pages.copy()).to(dev)
     cand = torch.tensor([[4, -1, 9], [-1, 8, 5]], dtype=torch.int32, device=dev)   # -1: excluded; 9: no page
     dg._MQA_CAND[0] = cand
     out = dg.fp8_fp4_paged_sparse_mqa_logits(q, cache, torch.from_numpy(wf).to(torch.bfloat16).to(dev),
@@ -247,7 +249,7 @@ def test_paged_sparse_with_invalid_blocks(dev):
             slot = int(c[t, j // B]) + j % B
             absent[t, j] = int(c[t, j // B]) < 0 or slot // B >= nb
             if not absent[t, j]:
-                ref[t, j] = _score(qv[t:t + 1], _key_of(pages[slot // B, slot % B], D), w[t:t + 1])[0, 0]
+                ref[t, j] = _score(qv[t:t + 1], _key_of_block(pages, slot // B, slot % B, D), w[t:t + 1])[0, 0]
     assert absent.sum() == 2 * B + 1, absent.sum()               # whole blocks: 2 x id -1, 1 x id 9
     rows = [[float(v) for v in row] for row in out.float().cpu().tolist()]
     excluded = [rows[t][j] for t in range(T) for j in range(n) if absent[t, j]]
@@ -260,28 +262,14 @@ def test_paged_sparse_with_invalid_blocks(dev):
     assert cos >= COS_MIN and err <= 1.0, (cos, err)
 
 
-# ----------------------------------------------------------------------------------------------
-# Paged sparse, the layout the model actually produces.
-#
-# ``MQA._topk_decode`` hands the physical kv-cache slots to the next layer
-# (``convert_kv_index``, index_attn.py:533) and those are the ids the candidate source writes
-# (``_topk_candidate_block`` on the previous layer's ``p_sum``).  ``convert_kv_index`` maps a
-# *logical* key ``k`` to ``block_tables[k // blk] * blk + k % blk`` and leaves ``k >= klen`` alone
-# (measured on device, T13k3).  So a candidate id whose own block does not match its slot address
-# a key of this row; the shim reads such a slot as absent (zeros).
-# ----------------------------------------------------------------------------------------------
 def test_paged_sparse_physical_slots(dev):
     T, H, D, B, blk, nb = 2, 2, 128, 4, 16, 4
-    rec = D // 2 + D // 32
     q, _, qv, _, w, wf = _mk(T, H, D, 16, dev, 43, fp4=False)
     dg._MQA_DIM[0] = D
     pages = _paged_pages(np.random.RandomState(43), nb, B, D)
-    cache = torch.from_numpy(pages.reshape(nb, B, 1, rec).copy()).to(dev)
+    cache = torch.from_numpy(pages.copy()).to(dev)
     bt = torch.tensor([[1, 0, 1, 0, 1, 0, 1, 0], [1, 0, 1, 0, 1, 0, 1, 0]], dtype=torch.int32, device=dev)   # blocks 0..7
     dg._MQA_BT[0] = bt
-    # A candidate id is the slot of the block's *first* key (``convert_kv_index``: page = bt[t][id // B],
-    # offset = id % B).  The block's offset-``f`` key lands on ``bt[t][(id + f) // B]`` at offset
-    # ``(id + f) % B``; a block that crosses a page boundary spans two pages.
     cand = torch.tensor([[4, 4], [4, 4]], dtype=torch.int32, device=dev)
     dg._MQA_CAND[0] = cand
     out = dg.fp8_fp4_paged_sparse_mqa_logits(q, cache, torch.from_numpy(wf).to(torch.bfloat16).to(dev),
@@ -289,18 +277,47 @@ def test_paged_sparse_physical_slots(dev):
     n = cand.shape[1] * B
     c = cand.cpu().numpy().astype(np.int64)
     ref, mask = np.zeros((T, n)), np.zeros((T, n), bool)
-    # the shim's keys: candidate fragment slot ``s`` of row ``t`` -> page ``bt[t][s // B]``, offset
-    # ``s % B``; the candidate that fills column ``j`` is chosen by the block index ``j // B`` of the
-    # *own-slot order* ``cand[t, s // B] * B + s % B`` (arbitrary block order is not a contract)
     for t in range(T):
         for j in range(n):
-            slot = int(c[t, j // B]) * B + j % B           # the shim's own slot order
+            slot = int(c[t, j // B]) * B + j % B
             page = int(bt[t, slot // B].item()) if slot // B < bt.shape[1] else -1
             if page < 0 or page >= nb:
                 continue
-            ref[t, j] = _score(qv[t:t + 1], _key_of(pages[page, slot % B], D), w[t:t + 1])[0, 0]
+            ref[t, j] = _score(qv[t:t + 1], _key_of_block(pages, page, slot % B, D), w[t:t + 1])[0, 0]
             mask[t, j] = True
     assert mask.any(), "no candidate block resolved"
     cos, err = _cmp(out, ref, mask)
     print(f"[T13k3] paged sparse physical slots ({int(mask.sum())} resolved) cos={cos:.6f} max_err/ulp={err:.3f}")
     assert cos >= COS_MIN and err <= 1.0, (cos, err)
+
+
+def test_paged_sparse_with_metadata_block_tables(dev, monkeypatch):
+    T, H, D, blk, nb, B = 2, 2, 128, 8, 3, 4
+    q, _, qv, _, w, wf = _mk(T, H, D, 16, dev, 55, fp4=False)
+    dg._MQA_DIM[0] = D
+    pages = _paged_pages(np.random.RandomState(55), nb, blk, D)
+    cache = torch.from_numpy(pages.copy()).to(dev)
+    bt = torch.tensor([[2, 0, -1], [1, 2, 0]], dtype=torch.int32, device=dev)
+    klen = torch.tensor([10, 14], dtype=torch.int32, device=dev)
+    qidx = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    cand = torch.tensor([[0, 2, 3, -1], [1, 0, 3, -1]], dtype=torch.int32, device=dev)
+    dg._MQA_CAND[0] = cand
+    sched = dg.get_paged_sparse_mqa_logits_metadata(klen, bt, qidx, blk, cand, torch.uint8, B)
+    monkeypatch.setenv("DEEPINFER_MQA_FORCE_CPU", "1")
+    out = dg.fp8_fp4_paged_sparse_mqa_logits(q, cache, torch.from_numpy(wf).to(torch.bfloat16).to(dev), sched, cand.shape[1], B)
+    c, n = cand.cpu().numpy().astype(np.int64), cand.shape[1] * B
+    bt_np, kl_np = bt.cpu().numpy(), klen.cpu().numpy()
+    ref, mask = np.zeros((T, n)), np.zeros((T, n), bool)
+    for t in range(T):
+        for j in range(n):
+            bid = int(c[t, j // B])
+            pos = bid * B + (j % B)
+            if bid < 0 or pos < 0 or pos >= int(kl_np[t]):
+                continue
+            mask[t, j] = True
+            pg = int(bt_np[t, pos // blk])
+            if 0 <= pg < nb:
+                ref[t, j] = _score(qv[t:t + 1], _key_of_block(pages, pg, pos % blk, D), w[t:t + 1])[0, 0]
+    cos, err = _cmp(out, ref, mask)
+    assert cos >= COS_MIN and err <= 1.0, (cos, err)
+    assert bool((out.float().cpu().numpy()[~mask] < -1e29).all())

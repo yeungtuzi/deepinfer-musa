@@ -25,7 +25,7 @@ def _build_host_luts() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if (c & 0x7F) == 0x7F:
             e4m3[c] = np.nan
         elif e == 0:
-            e4m3[c] = s * (m / 8.0) * (2.0 ** -9)
+            e4m3[c] = s * (m / 8.0) * (2.0 ** -6)
         else:
             e4m3[c] = s * (1.0 + m / 8.0) * (2.0 ** (e - 7))
     e2m1 = np.array(

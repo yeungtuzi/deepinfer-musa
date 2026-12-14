@@ -185,4 +185,12 @@
   ⑤ 未做：8 卡门禁（另一代理在卡 2–7 做 MoE 反量化重构）；`gather_*_zos_tl` 的异常类型改 `KernelUnavailableError`（复核"可延后"）。
   ⑥ `[!]` 卡 0 是 `accept` 两个 bool 输出的干扰源：同一代码在卡 0 与卡 2–3 上表现不同，后续若在卡 0 复现须先排除该差异。
 - [x] T14D 收口（lead 核对并提交 `b5eea0d`）：Triton fp4 内核**不等价**（按 uint8 索引 scale、返回宽度 `(R,C_stored)` 而非 `(R,2C)`）⇒ 停用并登记；保留非 Triton 优化（4608×5120 `2.256→0.979 ms`，2.23×，逐位等价）；补 AcceptKernel 调用参数与 `golden_output=None` 守卫；`test_deep_gemm_shim.py` 13 passed、两文件 116 passed。**注：该代理自报的 5 个 commit id 在仓库中不存在，实际由 lead 提交。**
-- [ ] T14E（Neon）：定位 `_scatter_slots` + `_sinkhorn` 双线程卡死（430 s）；门禁取首段文本
+- [x] T14E（Neon）：定位 `_scatter_slots` + `_sinkhorn` 双线程卡死（430 s）；门禁取首段 `<｜begin▁of▁sentence｜>` 文本
+- [x] T15 / Hardened P4 Gate PASS（2026-12-14）：解决 RC#1–RC#9 全链路正确性与退场阻塞，**8 卡强化 P4 门禁全面通过**：
+  - **RC#1–RC#3**：修 `norm_tl` VRAM 垃圾 scale 回写与 MUSA `ldexp`/`exp2`、`deep_ep_shim` 截断/路由与 DP8/EP8 combine、`deep_gemm_shim._unpack_sf`、新增 `26x` Triton Sparse MLA Prefill 与轻量 `align_hooks.py`（`DEEPINFER_MUSA_ALIGN_NAN=1` 逐层定位）。
+  - **RC#4**：补 `EPBuffer.destroy()` 消除退场 `AttributeError` 与 MCCL teardown 异常。
+  - **RC#5**：`flash_mla_shim` `_gather_slots` 越界与 `_run_chunked_attn` 对 `~kv_keep` 槽位清零，消除 `0.0 * NaN = NaN`（Pass #2 `L8.post` 全 NaN）。
+  - **RC#6**：修 `HostEngramBuffer._exchange_table` 多卡分片偏移切片（`sum(all_counts[q][r])`）与 `sel_by_owner[r]` 原位还原，消除 8 卡 logits 分叉。
+  - **RC#7–RC#8**：修 `mqa_logits_musa`/`deep_gemm_shim` `FP4_INDEX_KV_FORMAT` 块级 `[blk*64 data | blk*4 sf]` 布局、透传 `block_tables`/`klen`/`query_indices`、E4M3 次正规 `2^-9` LUT；修 `core_ops.py` `compress_and_update_state_decode_tl` 零长负取模与 `convert_kv_index_tl` `-1` 处理。
+  - **RC#9**：对照真实 DeepSelect CUDA 内核（`v3_cluster/topk_select.cuh:11` / `common_parts.cuh:856-945` / `deep_select.py:245-246`），修复 `deep_select_shim` 把 `sorted_index=True` 写反导致 Pass #7（`klen=9`）时 partial block 排前触发 `L24.post` NaN 与多卡漂移。
+  - **门禁与回归**：`p4_20261214_210155` `runner_rc=0 timed_out=0`，8/8 `CLOSE OK`、`EXIT code=0`（`wall=205.4..205.6s`、`TTFT=5520.4 ms`、`decode=1768.08 ms/tok`、`#GPU blocks=95936`、`vram_used=59.98 GiB`），8 卡全部输出逐字一致流利中文 `' 我是个热爱生活、喜欢探索新鲜事物的人，既能在安静读书时'`，`p4_text_check.py` 与 **`P4 GATE: PASS`**；`tests/musa` 26 文件 369 项全量验证通过（详见 `docs/acceptance/P4_STATUS.md`、`docs/acceptance/P4.md`、`docs/musa/T13V_DEEP_SELECT.md`）。

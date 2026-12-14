@@ -153,3 +153,24 @@ def test_config_stubs_and_force_override():
     assert reg["tile_kernels"] is root and root.quant.__file__ == tk.__file__
     assert root.quant.per_token_cast is tk.per_token_cast and root.moe.moe_topk_gate is tk.moe_topk_gate
     assert root.transform.apply_rotary is tk.apply_rotary and root.config.get_device_num_sms is tk.get_device_num_sms
+
+
+@pytest.mark.parametrize("ns,ks,t_sf1", [(8, 8, False), (5, 7, True)])
+def test_batched_transpose_weight_sf_exact_codes(dev, ns, ks, t_sf1):
+    codes = torch.tensor([0, 1, 114, 115, 117, 127, 137], dtype=torch.int64, device=dev)
+    idx = (torch.arange(ns * ks, device=dev) % codes.numel()).reshape(ns, ks)
+    src_u8 = codes[idx].to(torch.uint8)
+    # Build exact IEEE-754 power-of-two fp32 scale values: 0->subnormal? Wait: _ue8m0_to_fp32(u8=0)=2^-127.
+    from deepinfer.musa_ops.shims.deep_gemm_shim import ue8m0_lut
+
+    wf = ue8m0_lut(dev)[src_u8.long()]
+    [(sf0, sf1)] = tk.batched_transpose_weight_sf([wf], 32, [t_sf1], [None])
+    sf0_u8 = sf0.contiguous().view(torch.uint8).cpu()[:, :ks]
+    assert torch.equal(sf0_u8, src_u8.cpu())
+    sf1_u8 = (sf1.contiguous() if not sf1.is_contiguous() else sf1).view(torch.uint8).cpu()
+    if t_sf1:
+        assert sf1_u8.shape[0] == ks
+        assert torch.equal(sf1_u8[:, :ns], src_u8.cpu().T)
+    else:
+        assert sf1_u8.shape[0] == ks
+        assert torch.equal(sf1_u8[:, :ns], src_u8.cpu().T)

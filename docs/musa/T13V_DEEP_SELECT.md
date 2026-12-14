@@ -1,9 +1,9 @@
 # T13V：`deep_select` 替身的 `topk` 返回契约（MUSA）
 
-> 结论先行：`return_value=False` 现在返回 `(None, indices)`，与上游注解
-> `tuple[torch.Tensor | None, torch.Tensor]`（`deepinfer/npu_ops/deep_select.py:21`）一致；
-> 门禁已越过 `index_attn.py:547` 的 `topk(...)[1]`，新阻断点移到 decode attention 的 KV cache 反量化
-> （`flash_mla_shim._dequant_v41_kv`），**P4 仍未通过、阶段仍是 profiling 前向**。详见 §5。
+> **RC#9 勘误更新（2026-12-14）**：经查实 `xiaotu-sglang` 中真实 DeepSelect CUDA 内核源码（`vendor/cuda_kernels/v3_cluster/topk_select.cuh:11`、`common_parts.cuh:856-945`）与官方包装（`deep_select.py:245-246`），`sorted_index=True` 的真实含义是**将选出的有效 top-k 索引按索引升序重排**（且与 `sorted=True` 互斥），而非此前仅凭字面猜测的"保持分数序"。该反转缺陷已修复（见下表 `sorted_index` 与 §7），**P4 强化门禁现已全面 PASS**。
+
+> 历史记录（T13V）：`return_value=False` 现在返回 `(None, indices)`，与上游注解
+> `tuple[torch.Tensor | None, torch.Tensor]`（`deepinfer/npu_ops/deep_select.py:21`）一致。
 
 ## 1. 契约来源（按可信度排序）
 
@@ -24,8 +24,8 @@
 |---|---|---|---|
 | `input` | `float16`/`bfloat16` 先升 `float32`，其余 dtype 原样 | 只接受 `bfloat16`/`float32`（`deep_select.py:231`） | 一致（更宽，不改变语义） |
 | `k` | `int(k)`，截断到 `[0, n]`；`k>n` 时补 `-inf`/`n` | `0 < topk ≤ 4096`（`:241`），不截断 | 一致（上游直接报错，我们不报错但结果同形；**生产调用点 k≤4096**） |
-| `sorted`（第 3 位置参） | `True`：索引按分数降序；`False`：索引升序 | `sorted=True` 值降序；`False` 顺序不定（"any order"） | 一致（我们给的是确定性顺序，属于允许子集） |
-| `sorted_index` | `True` 时保持分数序，`False`（默认 `None`）时索引升序 | 语义为"索引也按分数排序"；真内核是模板参数 | 一致；**证据级别**：上游无文字定义，取模板名 `sorted_index` 的字面语义 |
+| `sorted`（第 3 位置参） | `True`：索引按分数降序（并列索引升序）；`False`：选出集合无序要求（仅 `sorted_index=True` 时升序） | `sorted=True` 值降序；`False` 顺序不定（与 `sorted_index` 互斥，`deep_select.py:245-246`） | 一致 |
+| `sorted_index` | **RC#9 已修正**：`True` 时选出有效索引按**索引升序**排列（越界槽位留末尾填 OOB 值），与 `sorted=True` 互斥报错；`False`/`None` 不要求索引有序 | CUDA 内核 `v3_cluster/topk_select.cuh:11` / `common_parts.cuh:856-945`：`Config::sorted_index` 将选出索引按 window/index 升序重排，`deep_select.py:245-246` 禁同时为 True | **一致（已修正）** |
 | `end` | 每行**有效长度**：`arange(n) < end` 的列有效，其余按 `value_oob_fill_value` 屏蔽 | 每行 **exclusive 有效长度**（`deep_select.py:222` "per-row exclusive valid length"；调用点注释 `index_attn.py:498` "OOB p_sum is not cleaned"） | 一致（**不是**"末索引"） |
 | `output_idx` | 结果 `copy_` 进去并作为返回索引 | 写入目标；dtype 必须等于 `indices_type`（`:234`） | 一致 |
 | `output_idx_offset` | 加在索引上（`idx + offset`），在 oob 掩码**之前** | 加在紧凑索引上，之后越界的才填 oob | 一致 |
@@ -124,3 +124,12 @@ NotImplementedError: Unsupported uint8 KV cache layout: bytes_per_token=288, exp
 - `sorted=True` 时的 dtype 限制（上游要求 `float32`）与 `topk ≤ 4096` 上限未做前置校验；
 - 并列规则取"索引升序"是与 `torch.sort(stable=True)` 对齐的选择，上游内核无公开证据；
 - `deep_select` 的 `fp16→fp32` 升位在 `bfloat16` 输入上不改变结果，但 `fp16` 输入上游本应报错。
+
+## 7. RC#9 修复摘要（2026-12-14）
+
+- **问题现象**：8 卡 P4 调试中，Pass #7（`klen=9, block_size=8`）时 Rank 0 `L24.post` 全 NaN，Rank 1~7 自 `'热爱'` 后出现跨卡分叉。
+- **原因**：`candidate_block_max` 将末尾未满块（block 1，仅含 `pos=8` 1 个有效 token）标为 `+inf`。由于原替身把 `if not (sorted or sorted_index): idx = idx.sort(-1).values` 写反，`sorted=False, sorted_index=True` 时返回 `[1, 0, -1, ...]`，导致 `L24` 紧凑索引中 `cols 1..7`（`pos=9..15`）落入 `end=topk_lens=9` 窗口内，读到未初始化 VRAM 槽位。
+- **修复**：
+  - `deepinfer/musa_ops/shims/deep_select_shim/__init__.py`：校验 `sorted and sorted_index` 互斥，改为 `if sorted_index and idx.shape[-1] > 1: idx = idx.sort(-1).values`。
+  - `tests/musa/test_deep_select_contract.py`：更正契约 oracle，新增 `test_sorted_and_sorted_index_mutually_exclusive` 与复现 Pass #7 `klen=9, block_size=8` 的 `test_candidate_block_max_topk_sorted_index_pipeline`。
+- **结果**：修正后 `tests/musa/test_deep_select_contract.py` 全过，8 卡强化 P4 门禁（`p4_20261214_210155`）**8/8 rank 生成逐字一致流利中文且 `EXIT code=0`**。

@@ -101,7 +101,7 @@ def test_ep_buffer_single_rank_passthrough():
     # combine undoes the expansion (mlp.py:601 pairs it with do_expand=True): one row per token
     folded = buf.combine(hidden, handle).current_stream_wait()[0]
     assert folded.shape == (3, 4)
-    assert torch.equal(folded, hidden.reshape(3, 2, 4).sum(dim=1))
+    assert torch.equal(folded, x * 2)
     assert type(buf.capture()).__name__ == "EventHandle"
 
 
@@ -147,3 +147,11 @@ def test_registry_replaces_and_restores_module(registry):
     assert sys.modules["deep_ep"] is dropped  # the shim again
     assert patch_imports.register("torch", "deepinfer.musa_ops.shims.deep_ep_shim", force=True) is False
     patch_imports._SAVED["deep_ep"] = backup  # cosmetic: restore the pre-test bookkeeping
+
+
+def test_ep_buffer_destroy(registry):
+    from deep_ep import EPBuffer
+
+    buf = EPBuffer(group=None, hidden=64, num_topk=2)
+    buf.destroy()
+    assert buf.group is None and buf.num_local_experts == 0

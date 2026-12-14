@@ -24,6 +24,22 @@ from deepinfer.musa_ops.hybrid_weight_loader import _ST_DTYPES
 
 logger = init_logger(__name__)
 _E8M0 = getattr(torch, "float8_e8m0fnu", torch.uint8)
+_UE8M0_LUT_CACHE: dict[str, torch.Tensor] = {}
+
+
+def _ue8m0_to_fp32_exact(scale: torch.Tensor) -> torch.Tensor:
+    """Exact CPU-built LUT replacement for `weights._ue8m0_to_fp32` avoiding MUSA `torch.ldexp`."""
+    assert scale.dtype == _E8M0, f"expected F8_E8M0, got {scale.dtype}"
+    key = str(scale.device)
+    lut = _UE8M0_LUT_CACHE.get(key)
+    if lut is None:
+        cpu_lut = torch.ldexp(
+            torch.ones(256, dtype=torch.float32, device="cpu"),
+            torch.arange(256, dtype=torch.int32, device="cpu") - 127,
+        )
+        lut = cpu_lut.to(scale.device)
+        _UE8M0_LUT_CACHE[key] = lut
+    return lut[scale.view(torch.uint8).long()]
 
 
 def _wants_accel(device: Any) -> bool:
@@ -106,6 +122,7 @@ def musa_tensor_reader(hf_dir: Path, index: dict[str, str], *, hybrid: Any):
     so one patch covers the ordinary / expert / Engram coverage channels.
     """
     original = hf_weights._TensorReader
+    orig_ue8m0_to_fp32 = hf_weights._ue8m0_to_fp32
 
     class _Bound(MusaTensorReader):
         last: MusaTensorReader | None = None
@@ -115,8 +132,10 @@ def musa_tensor_reader(hf_dir: Path, index: dict[str, str], *, hybrid: Any):
             _Bound.last = self
 
     hf_weights._TensorReader = _Bound
+    hf_weights._ue8m0_to_fp32 = _ue8m0_to_fp32_exact
     logger.info("MUSA HF reader installed: %d planned tensors owned by the hybrid loader", len(hybrid.plan().specs))
     try:
         yield _Bound
     finally:
         hf_weights._TensorReader = original
+        hf_weights._ue8m0_to_fp32 = orig_ue8m0_to_fp32

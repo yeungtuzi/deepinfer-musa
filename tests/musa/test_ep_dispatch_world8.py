@@ -1,22 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""T13j: EP=8 dispatch/combine over the single ``all_gather_into_tensor`` exchange.
-
-T13i replaced the per-peer ``all_to_all_single`` with one equal-sized gather plus a local selection
-(MCCL's split check rejects the old shape; per-rank splits take the SendRecv path the T13h core dumps
-name). That shape can hang: all eight ranks must issue the same collective in the same order, so the
-tests run under an external deadline and report which ranks finished.
-
-Model follows the gate (``--data-parallel-size 0 --expert-parallel-size 8``): every rank holds the
-SAME batch and routing table, only the experts are sharded. Routing is non-uniform -- token 0 and the
-last token go entirely to rank 0 (the last rank owns nothing and must still join the gather), middle
-tokens split between rank 0 and another rank. With the expert left as the identity a token's combined
-result is its activation once per slot (``TOPK * x[t]``); ``topk_weights`` are applied inside the
-expert (``mlp.py:440``), never by combine.
-"""
+"""T13j / T15: EP=8 dispatch/combine over typed ``all_gather_into_tensor`` + ``reduce_scatter_tensor``."""
 from __future__ import annotations
 
 import socket
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -43,7 +31,7 @@ def _global_routing() -> torch.Tensor:
     return torch.stack(rows)
 
 
-def _worker(rank: int, path: str, port: str, shared_batch: int) -> None:
+def _worker(rank: int, path: str, port: int, shared_batch: int) -> None:
     import torch.distributed as dist
 
     torch.musa.set_device(rank)
@@ -63,9 +51,16 @@ def _worker(rank: int, path: str, port: str, shared_batch: int) -> None:
         psum = handle.psum_num_recv_tokens_per_expert
         out, _wt = buf.combine(hidden, handle, bias=None).current_stream_wait()
         torch.musa.synchronize()
-        own = int((idx.reshape(-1) // (EXPERTS // WORLD) == rank).sum())
-        torch.save({"rows": int(hidden.shape[0]), "own": own, "psum": psum.tolist(),
-                    "out": out.detach().cpu().float(), "x": x.detach().cpu().float()}, path)
+        # DP+EP: every rank sends TOKENS*TOPK slots, so owned total across WORLD identical tables is WORLD * local_own.
+        own = WORLD * int((idx.reshape(-1) // (EXPERTS // WORLD) == rank).sum())
+        np.savez(
+            path.replace(".npz", f".{rank}.npz"),
+            rows=np.array([int(hidden.shape[0])]),
+            own=np.array([own]),
+            psum=psum.detach().cpu().numpy(),
+            out=out.detach().cpu().float().numpy(),
+            x=x.detach().cpu().float().numpy(),
+        )
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -77,9 +72,9 @@ def _run_ep8(tmp_path, shared_batch: bool):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    out = str(tmp_path / "ep8.pt")
+    out = str(tmp_path / "ep8.npz")
     ctx = mp.get_context("spawn")
-    procs = [ctx.Process(target=_worker, args=(r, out.replace(".pt", f".{r}.pt"), port, int(shared_batch)))
+    procs = [ctx.Process(target=_worker, args=(r, out, port, int(shared_batch)))
              for r in range(WORLD)]
     try:
         for p in procs:
@@ -91,7 +86,17 @@ def _run_ep8(tmp_path, shared_batch: bool):
                           f"early and left the others in the collective")
         bad = [(i, p.exitcode) for i, p in enumerate(procs) if p.exitcode != 0]
         assert not bad, f"ranks exited non-zero: {bad}"
-        return [torch.load(out.replace(".pt", f".{r}.pt")) for r in range(WORLD)]
+        out_list = []
+        for r in range(WORLD):
+            d = np.load(out.replace(".npz", f".{r}.npz"))
+            out_list.append({
+                "rows": int(d["rows"][0]),
+                "own": int(d["own"][0]),
+                "psum": d["psum"].tolist(),
+                "out": torch.from_numpy(d["out"]),
+                "x": torch.from_numpy(d["x"]),
+            })
+        return out_list
     finally:
         for p in procs:
             if p.is_alive():
@@ -100,12 +105,12 @@ def _run_ep8(tmp_path, shared_batch: bool):
 
 
 def test_ep8_dispatch_and_combine(tmp_path):
-    """8/8 ranks finish in time, own a partition of the slots, and match the reference."""
+    """8/8 ranks finish in time, own a partition of all WORLD*TOKENS*TOPK slots, and match the reference."""
     results = _run_ep8(tmp_path, shared_batch=True)
     owned = [r["own"] for r in results]
     assert owned[-1] == 0, f"last rank owns nothing, got {owned[-1]}"
     assert len(set(owned[:-1])) > 1, f"routing must be non-uniform, got {owned}"
-    assert sum(owned) == TOKENS * TOPK, f"every slot has exactly one owner, got {owned}"
+    assert sum(owned) == WORLD * TOKENS * TOPK, f"every slot across DP ranks has one owner, got {owned}"
     assert [int(r["rows"]) for r in results] == owned, f"dispatch rows {[r['rows'] for r in results]}"
     assert sum(r["psum"][-1] for r in results) == sum(owned), f"psum {owned}"
     ref = results[0]["x"].float() * float(TOPK)
@@ -113,19 +118,14 @@ def test_ep8_dispatch_and_combine(tmp_path):
         assert r["out"].shape == (TOKENS, HIDDEN), f"rank {rank} rows {tuple(r['out'].shape)}"
         cos = torch.nn.functional.cosine_similarity(r["out"].reshape(-1), ref.reshape(-1), dim=0).item()
         assert cos >= 0.9995, f"rank {rank} cos {cos:.6f} vs torch reference"
-        # shared batch: every rank must agree exactly, i.e. the old symmetric result is unchanged
         assert torch.allclose(r["out"], results[0]["out"], atol=1e-5), f"rank {rank} differs from rank 0"
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="per-rank batch needs a token id in the wire format (dispatch ships activations only); "
-           "DP>0 out of scope -- docs/musa/T13_FIRST_RUN.md '已知限制：EP 交换协议不携带 token 身份'",
-)
 def test_ep8_rank_local_batches(tmp_path):
     """Ranks on different batches must not leak each other's tokens into their combined rows."""
     results = _run_ep8(tmp_path, shared_batch=False)
     for rank, r in enumerate(results):
-        ref = r["x"].float() * float(TOPK)          # each rank's own batch, once per slot
+        ref = r["x"].float() * float(TOPK)
         cos = torch.nn.functional.cosine_similarity(r["out"].reshape(-1), ref.reshape(-1), dim=0).item()
         assert cos >= 0.9995, f"rank {rank} cos {cos:.6f} vs its own batch"
+        assert torch.allclose(r["out"], ref, atol=1e-5), f"rank {rank} leaked peer tokens"
