@@ -22,21 +22,15 @@ import torch
 INF = float("inf")
 
 
-def _composite(values: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
-    """Sortable key: higher value first, then smaller index first; ties never compare equal."""
-    idxf = idx.to(values.dtype)
-    return values - idxf / 1e6
-
-
 def _ranked(scores: torch.Tensor) -> torch.Tensor:
-    """Descending ``(-value, -index)`` order; NaN is ranked above ``+inf``."""
-    nan = torch.isnan(scores)
-    key = torch.where(nan, torch.full_like(scores, INF), scores)
-    first = torch.sort(key, dim=-1, stable=True, descending=True).indices
-    # The composite key makes (value, index) ties strict, so the final sort fixes the order.
-    idx = torch.arange(scores.shape[-1], device=scores.device).expand_as(scores).gather(-1, first)
-    second = torch.sort(_composite(key.gather(-1, first), idx), dim=-1, stable=True, descending=True).indices
-    return first.gather(-1, second)
+    """Descending ``(-value, -index)`` order; NaN is ranked above ``+inf``.
+
+    Normalizes ``-0.0`` to ``+0.0`` because MUSA radix sort distinguishes signed zero while
+    IEEE comparison treats them as equal; ``torch.sort(..., stable=True)`` matches CPU
+    descending tie-breaking and keeps ``NaN`` strictly before ``+inf``.
+    """
+    key = torch.where(scores == 0, torch.zeros_like(scores), scores)
+    return torch.sort(key, dim=-1, descending=True, stable=True).indices
 
 
 def topk(
@@ -56,26 +50,31 @@ def topk(
     scores = input.float() if input.dtype in (torch.float16, torch.bfloat16) else input
     rows, n = scores.shape[:-1], scores.shape[-1]
     if end is not None and end.numel():
-        live = torch.arange(n, device=scores.device) < end.reshape(*rows, 1).to(scores.device)
+        end_col = end.reshape(*rows, 1).to(scores.device)
+        live = torch.arange(n, device=scores.device) < end_col
         scores = torch.where(live, scores, torch.full_like(scores, value_oob_fill_value))
         oob = n if idx_oob_fill_value is None else idx_oob_fill_value  # masked lanes are out of range
-        out_of_range = ~live
     else:
-        oob, out_of_range = n, None
+        end_col, oob = None, n
     k = int(k)
     idx = _ranked(scores)[..., : min(max(k, 0), n)]
-    vals = scores.gather(-1, idx)
     if not (sorted or sorted_index):
         idx = idx.sort(-1).values
+    vals = scores.gather(-1, idx)
+    invalid = (idx >= end_col) if end_col is not None else None
     idx = idx.to(indices_type)
     if idx.shape[-1] < k:  # short row: values pad with -inf, indices are out of range
-        vals = torch.cat([vals, vals.new_full((*rows, k - idx.shape[-1]), value_oob_fill_value)], -1)
-        idx = torch.cat([idx, idx.new_full((*rows, k - idx.shape[-1]), n)], -1)
+        pad = k - idx.shape[-1]
+        vals = torch.cat([vals, vals.new_full((*rows, pad), value_oob_fill_value)], -1)
+        idx = torch.cat([idx, idx.new_full((*rows, pad), n)], -1)
+        if invalid is not None:
+            invalid = torch.cat([invalid, invalid.new_ones((*rows, pad))], -1)
     if output_idx_offset is not None:
         idx = idx + output_idx_offset.reshape(*rows, 1).to(idx.dtype, copy=False)
-    idx = idx.masked_fill(idx >= n, oob)  # upstream's -1 when requested, otherwise n itself
-    if out_of_range is not None:  # lanes the caller marked invalid must not leak real indices
-        idx = torch.where(out_of_range[..., : idx.shape[-1]], torch.full_like(idx, oob), idx)
+    if invalid is not None:  # lanes past `end` (or short-row pad when end is given) -> oob
+        idx = idx.masked_fill(invalid, oob)
+    elif idx.shape[-1] > n:  # short row with end=None: pad lanes keep n (see test_topk_edges)
+        idx = idx.masked_fill(idx >= n, oob)
     if output_idx is not None:
         output_idx.copy_(idx)
         idx = output_idx

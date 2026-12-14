@@ -24,6 +24,8 @@ Contract = ``cuda/fused_sample.py`` (factory args, buffer order, in-place writes
   Fresh rows keep their target sample with ``accept_probs = 1``.
 """
 
+import os
+import sys
 from typing import Any
 
 import numpy as np
@@ -95,7 +97,9 @@ def _logprobs(scaled: torch.Tensor, keep: torch.Tensor, greedy: torch.Tensor, de
     m = np.where(k, x, -np.inf).max(-1, keepdims=True)
     m = np.where(np.isfinite(m), m, 0.0)
     lp = np.where(k, x - m, -np.inf)
-    lp = np.where(k, lp - np.log(np.where(k, np.exp(lp), 0.0).sum(-1, keepdims=True)), -np.inf)
+    denom = np.where(k, np.exp(lp), 0.0).sum(-1, keepdims=True)
+    log_denom = np.log(np.where(denom > 0.0, denom, 1.0))
+    lp = np.where(k, lp - log_denom, -np.inf)
     return torch.from_numpy(np.where(g, 0.0, lp).astype(np.float32)).to(dev)
 
 
@@ -112,6 +116,9 @@ def _sample_host(
     hit = np.where(cdf > (u * total)[:, None], cdf, np.inf).argmin(-1)
     out = np.where(total > 0, hit, probs.cpu().numpy().argmax(-1))
     return torch.from_numpy(out.astype(np.int32)).to(dev)
+
+
+_DEBUG_CALLS = 0
 
 
 def fused_sample_tl(vocab_size: int, do_sample: bool, do_reject_sampling: bool) -> Any:
@@ -154,11 +161,29 @@ def fused_sample_tl(vocab_size: int, do_sample: bool, do_reject_sampling: bool) 
         logprobs.copy_(lp)
         if not do_sample:
             return
-        argmax = torch.where(greedy, scaled.argmax(-1).int(), torch.zeros_like(top_k, dtype=torch.int32))
+        if bool(greedy.any()):
+            argmax_np = np.where(greedy.cpu().numpy(), scaled.cpu().float().numpy().argmax(-1), 0).astype(np.int32)
+            argmax = torch.from_numpy(argmax_np).to(logprobs.device)
+        else:
+            argmax = torch.zeros_like(top_k, dtype=torch.int32)
         probs = torch.where(keep, lp.exp(), torch.zeros_like(lp))
         seeds = seq_seeds.to(torch.int64) + seed_offset
         pos = sample_positions.int()
         token = torch.where(greedy, argmax, _sample_host(probs, probs, seeds, pos, 0, logprobs.device))
+        global _DEBUG_CALLS
+        if os.environ.get("DEEPINFER_MUSA_DEBUG_SAMPLE") == "1" and _DEBUG_CALLS < 5:
+            _DEBUG_CALLS += 1
+            lf = logits.detach().float().cpu()
+            nan_cnt = int(torch.isnan(lf).sum().item())
+            inf_cnt = int(torch.isinf(lf).sum().item())
+            amax = lf.argmax(-1).tolist()
+            print(
+                f"[MUSA_DEBUG_SAMPLE #{_DEBUG_CALLS}] shape={tuple(lf.shape)} min={lf.min().item():.4g} "
+                f"max={lf.max().item():.4g} nan={nan_cnt} inf={inf_cnt} greedy={greedy.cpu().tolist()} "
+                f"logits_argmax={amax} cand={token[:4].cpu().tolist()}",
+                file=sys.stderr,
+                flush=True,
+            )
         if not do_reject_sampling:
             candidate_token_ids.copy_(token)
             return

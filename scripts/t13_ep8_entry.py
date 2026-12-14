@@ -56,13 +56,13 @@ def main(dp_size: int, dp_rank: int) -> None:
     os.environ["MUSA_VISIBLE_DEVICES"] = card
     os.environ["CUDA_VISIBLE_DEVICES"] = card
     os.environ.setdefault("DEEPINFER_ENFORCE_EAGER", "1")
+    os.environ.setdefault("DEEPINFER_USE_NEXTN_DECODE", "0")  # eager, no speculation for the first run (must precede setup_common_env)
 
     setup_common_env(model_name=MODEL_DIR, sampler_force_topk=4096, set_override_experts=True, enable_eplb=False)
     # Offline two-call entry (max_num_seqs=1): default 70 burns ~55 empty placeholder decode steps
     # (~240s) before the second llm.generate(max_tokens=1) can prefill (scheduler.hpp:308-311),
     # tripping the 420s gate cap and inflating TTFT.
     os.environ.setdefault("DEEPINFER_PREFILL_ATTEMPT_INTERVAL", "1")
-    os.environ.setdefault("DEEPINFER_USE_NEXTN_DECODE", "0")  # eager, no speculation for the first run
 
     t_import = time.perf_counter()
     import torch  # noqa: E402

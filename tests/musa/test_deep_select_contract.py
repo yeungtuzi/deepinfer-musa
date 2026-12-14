@@ -89,3 +89,43 @@ def test_oob_fill_value_both_states_and_ties_ascend(topk, x, end, k, inplace):
         for r, row in enumerate(idx.tolist()):
             live = [(j, x[r, j].item()) for j in row if j != fill]
             assert live == sorted(live, key=lambda jv: (-jv[1], jv[0])), "score-desc, ties ascending index"
+
+
+@pytest.mark.parametrize("x, end, k", CASES)
+def test_sorted_false_vals_and_idx_stay_paired(topk, x, end, k):
+    xm, endm = x.musa(), end.musa()
+    vals, idx = topk(xm, k, False, end=endm, indices_type=torch.int32, idx_oob_fill_value=-1)
+    vals_cpu, idx_cpu = vals.cpu(), idx.cpu()
+    for r in range(x.shape[0]):
+        for j in range(k):
+            tok = int(idx_cpu[r, j].item())
+            if tok >= 0:
+                assert vals_cpu[r, j].item() == x[r, tok].item(), (
+                    f"row={r} lane={j}: idx={tok} value mismatch {vals_cpu[r, j].item()} != {x[r, tok].item()}"
+                )
+            else:
+                assert vals_cpu[r, j].item() == NINF
+        best_lane = int(vals_cpu[r].argmax().item())
+        expected_best_tok = int(x[r, : int(end[r].item())].argmax().item())
+        assert int(idx_cpu[r, best_lane].item()) == expected_best_tok
+
+
+def test_large_vocab_close_logits_not_corrupted(topk):
+    x = torch.full((2, 129280), -20.0, dtype=torch.float32, device="musa")
+    x[0, 0], x[0, 50000], x[0, 120000] = 15.00, 15.02, 15.05
+    x[1, 1], x[1, 128000] = 10.000, 10.001
+    vals, idx = topk(x, 4096, False, indices_type=torch.int32)
+    assert idx[0, int(vals[0].argmax().item())].item() == 120000
+    assert idx[1, int(vals[1].argmax().item())].item() == 128000
+
+
+def test_large_vocab_ties_and_nan(topk):
+    x = torch.zeros((2, 129280), dtype=torch.float32, device="musa")
+    x[0, [10, 50000, 120000]] = 3.5
+    x[1, [5, 128000]] = float("inf")
+    x[1, [120000, 3]] = float("nan")
+    vals, idx = topk(x, 4, True, indices_type=torch.int32)
+    assert idx[0, :3].cpu().tolist() == [10, 50000, 120000]
+    assert idx[1, :4].cpu().tolist() == [3, 120000, 5, 128000]
+    assert torch.isnan(vals[1, :2]).all().item()
+
