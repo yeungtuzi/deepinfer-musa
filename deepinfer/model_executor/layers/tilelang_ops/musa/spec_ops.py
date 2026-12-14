@@ -402,3 +402,78 @@ def gather_input_ids_zos_tl(max_seqlen_q: int) -> Any:  # noqa: ARG001
             "spec_ops.gather_input_ids_zos_host instead (docs/musa/T13Y_SPEC_OPS.md §4)")
 
     return _run
+
+
+@torch.compiler.disable
+def gather_engram_tokens_zos_host(
+    win_compressed: torch.Tensor,
+    curr_fresh: torch.Tensor,
+    prev_sampled_token_ids: torch.Tensor,
+    prev_predict_token_ids: torch.Tensor,
+    prev_num_accepted_tokens: torch.Tensor,
+    remap: torch.Tensor,
+    lookup_table: torch.Tensor,
+    seqlens_q: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    out_ngram_token_ids: torch.Tensor,
+    *,
+    max_ngram_size: int,
+    engram_compressed_pad_token: int,
+    image_sentinel: int,
+) -> None:
+    """MUSA ``gather_engram_tokens_zos``: writes ``out_ngram_token_ids`` from a *function*.
+
+    Same build limit as ``gather_input_ids_zos_host`` (a device write issued inside a factory closure never
+    reaches the caller's buffer), and the same cost model: the operands are index data, so they are read to
+    the host once per call and the result is written back in one device-to-device ``copy_``.  The loop order,
+    the fresh/prev branch and the VL sentinel cut-off follow ``cuda/gather_engram_tokens_zos.py:41-74``.
+
+    Requires ``win_compressed.shape[1] == nextn + max_ngram_size - 1`` with ``nextn = max_seqlen_q - 1``;
+    rows are read at ``base = window_size - num_reject`` (``cuda/...:49-50``).
+    """
+    if win_compressed.numel() == 0:
+        return
+    from deepinfer.model_executor.layers.tilelang_ops.gather_engram_tokens_zos import gather_engram_tokens_zos_ref
+
+    window_size_ = int(win_compressed.shape[1])
+    nextn_ = window_size_ - int(max_ngram_size) + 1
+    total_q_ = int(out_ngram_token_ids.shape[0])
+    ref_ = gather_engram_tokens_zos_ref(
+        win_compressed,
+        curr_fresh,
+        prev_sampled_token_ids,
+        prev_predict_token_ids,
+        prev_num_accepted_tokens,
+        remap,
+        lookup_table,
+        seqlens_q,
+        cu_seqlens_q,
+        total_q_,
+        max_seqlen_q=nextn_ + 1,
+        max_ngram_size=int(max_ngram_size),
+        engram_compressed_pad_token=int(engram_compressed_pad_token),
+        image_sentinel=int(image_sentinel),
+    )
+    _write(out_ngram_token_ids, ref_)
+
+
+@torch.compiler.disable
+def gather_engram_tokens_zos_tl(
+    max_seqlen_q: int,
+    max_ngram_size: int,
+    engram_compressed_pad_token: int,
+    image_sentinel: int,
+) -> Any:  # noqa: ARG001
+    """Factory slot for ``cuda/gather_engram_tokens_zos.py:13`` — not implementable on this build.
+
+    ``_write``-style writes launched from a factory closure are dropped, so this symbol raises; the interface
+    entry is routed to ``gather_engram_tokens_zos_host`` above by ``musa/gather_patch.py``.
+    """
+
+    def _run(*_args: torch.Tensor) -> None:
+        raise RuntimeError(
+            "gather_engram_tokens_zos_tl: unavailable on MUSA — a device write issued inside a factory closure "
+            "does not reach the caller's buffer on this build; the interface entry is routed to "
+            "spec_ops.gather_engram_tokens_zos_host instead (docs/musa/T13Z_GATE_RERUN.md §2)")
+
+    return _run

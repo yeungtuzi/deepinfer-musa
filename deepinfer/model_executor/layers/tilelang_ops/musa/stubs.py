@@ -15,7 +15,6 @@ def _unavailable(name: str) -> Any:
 
 
 _STUB_NAMES = (
-    "gather_engram_tokens_zos_tl",
     "replace_input_embeds_tl",
     "rgb_pad_to_patches_tl",
     "batch_downsample_tl",
