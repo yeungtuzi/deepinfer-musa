@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import sys
 from types import ModuleType
 from typing import Any, Optional, Union
@@ -78,6 +79,29 @@ def _cast_2d(x: Union[torch.Tensor, QuantTensor], fmt: str, block_size: tuple[in
              use_tma_aligned_col_major_sf: bool = False, round_sf: bool = False,
              use_packed_ue8m0: bool = False, use_e4m3_sf: bool = False) -> Union[torch.Tensor, QuantTensor]:
     has_in_sf = isinstance(x, tuple)
+    if (
+        not has_in_sf
+        and sf is None
+        and fmt == "e4m3"
+        and block_size == (1, 32)
+        and round_sf
+        and not use_e4m3_sf
+        and x.device.type == "musa"
+        and x.ndim == 2
+        and x.shape[0] > 0
+        and (x.shape[1] & 31) == 0
+        and get_amax_clamp_for_quant("e4m3", False) == 1e-4
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        fast = mp31_gemm_musa.per_token_cast_fp8_ue8m0_musa(
+            x,
+            use_tma_aligned_col_major_sf=use_tma_aligned_col_major_sf,
+            use_packed_ue8m0=use_packed_ue8m0,
+            pad_zero=True,
+        )
+        if fast is not None:
+            return fast
     if has_in_sf:
         in_q, in_sf = x; assert x_block_size is not None and in_q.dtype in (torch.float8_e4m3fn, torch.int8)
         in_sf_f = _unpack_sf(in_sf, x_block_size).repeat_interleave(x_block_size[0], 0).repeat_interleave(x_block_size[1], 1)
@@ -164,6 +188,29 @@ def swiglu_forward_and_per_token_cast(
 ) -> Union[QuantTensor, torch.Tensor]:
     assert x.dim() == 2 and x.is_contiguous() and x.shape[1] % 2 == 0
     assert (fmt, num_per_channels) in [("e4m3", 128), ("e4m3", 32), ("bf16", None), ("fp32", None)]
+    if (
+        clamped_count is None
+        and x.device.type == "musa"
+        and x.dtype == torch.bfloat16
+        and (fmt == "bf16" or (fmt == "e4m3" and num_per_channels == 32 and round_sf and get_amax_clamp_for_quant("e4m3", False) == 1e-4))
+        and os.environ.get("DEEPINFER_MUSA_FAST_SWIGLU", "1") != "0"
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        fast_sw = mp31_gemm_musa.swiglu_weighted_cast_fp8_musa(
+            x,
+            fmt,
+            num_per_channels,
+            topk_weights=topk_weights,
+            routed_scaling_factor=routed_scaling_factor,
+            clamp_value=clamp_value,
+            psum=psum_num_tokens_per_expert,
+            use_tma_aligned_col_major_sf=use_tma_aligned_col_major_sf,
+            round_sf=round_sf,
+            use_packed_ue8m0=use_packed_ue8m0,
+        )
+        if fast_sw is not None:
+            return fast_sw
     n_tok, hidden = x.shape[0], x.shape[1] // 2
     xf = x.float(); xl, xr = xf[:, :hidden], xf[:, hidden:]
     if clamp_value is not None:
@@ -204,51 +251,65 @@ def moe_topk_gate_forward(
     n_shared = num_shared_experts if use_shared_as_routed else 0
     n_phys, dev = num_topk + n_shared, logits.device
     idx_out, w_out = out if out is not None else (torch.empty((t_full, n_phys), dtype=torch.int64, device=dev), torch.empty((t_full, n_phys), dtype=torch.float32, device=dev))
-    idx_out.fill_(-1); w_out.zero_()
-    if scores is not None: scores.zero_()
-    if t_full == 0: return idx_out, w_out
-    active = mask if mask is not None else torch.ones(t_full, dtype=torch.bool, device=dev)
-    act_idx = active.nonzero(as_tuple=False).squeeze(1)
-    if act_idx.numel() == 0:
-        if unmapped_topk_idx is not None: unmapped_topk_idx[~active] = -1
+    if t_full == 0:
         return idx_out, w_out
-    scores_wo = F.softplus(logits[act_idx]).sqrt()
-    if scores is not None: scores[act_idx] = scores_wo
+    if (
+        logits.device.type == "musa"
+        and not use_shared_as_routed
+        and fix_routing_mask is None
+        and unmapped_topk_idx is None
+        and scores is None
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.gate_topk_post_musa(
+            logits, num_topk, scoring_func, routed_scaling_factor, ep_rank,
+            bias, image_bias, image_token_mask, mask, force_random,
+            to_physical_map, logical_count, idx_out, w_out,
+        ):
+            return idx_out, w_out
+
+    active = mask.bool() if mask is not None else torch.ones(t_full, dtype=torch.bool, device=dev)
+    scores_wo = F.softplus(logits).sqrt()
+    if scores is not None:
+        scores.copy_(torch.where(active.unsqueeze(-1), scores_wo, 0.0))
     b0 = bias if bias is not None else torch.zeros(n_routed, dtype=torch.float32, device=dev)
-    rank_b = torch.where(image_token_mask[act_idx].unsqueeze(-1), image_bias.unsqueeze(0), b0.unsqueeze(0)) if image_token_mask is not None else b0.unsqueeze(0)
+    rank_b = torch.where(image_token_mask.bool().unsqueeze(-1), image_bias.unsqueeze(0), b0.unsqueeze(0)) if image_token_mask is not None else b0.unsqueeze(0)
     scores_biased = scores_wo + rank_b
-    rand_m = force_random[act_idx] if force_random is not None else torch.zeros(act_idx.numel(), dtype=torch.bool, device=dev)
-    fix_m = (fix_routing_mask[act_idx] & ~rand_m) if (fix_routing_mask is not None and unmapped_topk_idx is not None) else torch.zeros(act_idx.numel(), dtype=torch.bool, device=dev)
-    norm_m = ~(rand_m | fix_m)
-    loc_idx = torch.full((act_idx.numel(), num_topk), -1, dtype=torch.int64, device=dev)
-    loc_sc = torch.zeros((act_idx.numel(), num_topk), dtype=torch.float32, device=dev)
-    if norm_m.any():
-        ni = norm_m.nonzero(as_tuple=False).squeeze(1)
-        sel = torch.sort(scores_biased[ni], dim=1, descending=True, stable=True).indices[:, :num_topk]
-        loc_idx[ni], loc_sc[ni] = sel, scores_wo[ni].gather(1, sel)
-    if fix_m.any() and unmapped_topk_idx is not None:
-        fi = fix_m.nonzero(as_tuple=False).squeeze(1); pre = unmapped_topk_idx[act_idx[fi]]
-        loc_idx[fi], loc_sc[fi] = pre, scores_wo[fi].gather(1, pre.clamp(min=0))
-    if rand_m.any():
-        ri = rand_m.nonzero(as_tuple=False).squeeze(1)
-        loc_idx[ri] = torch.rand(ri.numel(), n_routed, device=dev).argsort(dim=-1)[:, :num_topk]
-        loc_sc[ri] = torch.rand(ri.numel(), num_topk, device=dev) + 1e-4
+    loc_idx = torch.sort(scores_biased, dim=1, descending=True, stable=True).indices[:, :num_topk]
+    loc_sc = scores_wo.gather(1, loc_idx)
+    rand_m = force_random.bool() if force_random is not None else None
+    if fix_routing_mask is not None and unmapped_topk_idx is not None:
+        fix_m = fix_routing_mask.bool() & (~rand_m if rand_m is not None else True)
+        pre = unmapped_topk_idx
+        fix_sc = scores_wo.gather(1, pre.clamp(min=0))
+        loc_idx = torch.where(fix_m.unsqueeze(-1), pre, loc_idx)
+        loc_sc = torch.where(fix_m.unsqueeze(-1), fix_sc, loc_sc)
+    if rand_m is not None:
+        capturing = (dev.type == "musa" and hasattr(torch, "musa") and torch.musa.is_current_stream_capturing())
+        if capturing or int(rand_m.to(torch.int32).reshape(-1).max(dim=0).values.item()) != 0:
+            r_idx = torch.rand((t_full, n_routed), device=dev).argsort(dim=-1)[:, :num_topk]
+            r_sc = torch.rand((t_full, num_topk), device=dev) + 1e-4
+            loc_idx = torch.where(rand_m.unsqueeze(-1), r_idx, loc_idx)
+            loc_sc = torch.where(rand_m.unsqueeze(-1), r_sc, loc_sc)
     if unmapped_topk_idx is not None:
-        unmapped_topk_idx[act_idx] = torch.where(rand_m.unsqueeze(-1), -1, loc_idx)
-        if mask is not None: unmapped_topk_idx[~active] = -1
+        um = torch.where(rand_m.unsqueeze(-1), -1, loc_idx) if rand_m is not None else loc_idx
+        unmapped_topk_idx.copy_(torch.where(active.unsqueeze(-1), um, -1))
     w_routed = loc_sc / (loc_sc.sum(dim=-1, keepdim=True) + 1e-20) * routed_scaling_factor
     if n_shared > 0:
-        idx_all = torch.cat([loc_idx, torch.arange(n_routed, n_routed + n_shared, dtype=torch.int64, device=dev).expand(act_idx.numel(), -1)], dim=1)
-        w_all = torch.cat([w_routed, torch.ones((act_idx.numel(), n_shared), dtype=torch.float32, device=dev)], dim=1)
+        idx_all = torch.cat([loc_idx, torch.arange(n_routed, n_routed + n_shared, dtype=torch.int64, device=dev).expand(t_full, -1)], dim=1)
+        w_all = torch.cat([w_routed, torch.ones((t_full, n_shared), dtype=torch.float32, device=dev)], dim=1)
     else:
         idx_all, w_all = loc_idx, w_routed
     if to_physical_map is not None and logical_count is not None:
-        for lane in range(n_phys):
-            lg = idx_all[:, lane]; v = lg >= 0
-            if v.any():
-                dup = (ep_rank + act_idx[v].to(torch.int64) * 23333) % logical_count[lg[v]].to(torch.int64)
-                idx_all[v, lane] = to_physical_map[lg[v], dup].to(torch.int64)
-    idx_out[act_idx], w_out[act_idx] = idx_all, w_all
+        lg_safe = idx_all.clamp(min=0)
+        tok_ids = torch.arange(t_full, dtype=torch.int64, device=dev).unsqueeze(1)
+        cnt = logical_count[lg_safe].to(torch.int64).clamp(min=1)
+        dup = (int(ep_rank) + tok_ids * 23333) % cnt
+        mapped = to_physical_map[lg_safe, dup].to(idx_all.dtype)
+        idx_all = torch.where(idx_all >= 0, mapped, idx_all)
+    idx_out.copy_(torch.where(active.unsqueeze(-1), idx_all, -1))
+    w_out.copy_(torch.where(active.unsqueeze(-1), w_all, 0.0))
     return idx_out, w_out
 
 moe_topk_gate = moe_topk_gate_forward

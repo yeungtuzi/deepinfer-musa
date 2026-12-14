@@ -147,6 +147,55 @@ def fused_sample_tl(vocab_size: int, do_sample: bool, do_reject_sampling: bool) 
         del mtp_info_read_rows
         if logits.shape[0] == 0:
             return
+        if (
+            not do_reject_sampling
+            and logits.device.type == "musa"
+            and logits.shape[-1] >= 2
+            and os.environ.get("DEEPINFER_MUSA_DEBUG_SAMPLE") != "1"
+            and os.environ.get("DEEPINFER_MUSA_FAST_SAMPLE", "1") != "0"
+        ):
+            temps = temperatures.float()
+            max_temp = float(temps.reshape(-1).max(dim=0).values.item())
+            if max_temp <= 1e-4:
+                lf = logits.float()
+                V = int(lf.shape[-1])
+                top2_v, top2_i = torch.topk(lf, 2, dim=-1, largest=True, sorted=True)
+                is_zero_t = temps <= 0
+                safe_t = temps.clamp_min(1e-30)
+                inv_t = 1.0 / safe_t
+                gap_scaled = (top2_v[:, 0] - top2_v[:, 1]) * inv_t
+                tp = top_p.float()
+                tk = top_k.int()
+                keep_only_top1 = (~is_zero_t) & ((tp <= 1.0 - 1e-6) | (tk == 1))
+                keep_all = (~is_zero_t) & (tp >= 1.0) & ((tk < 0) | (tk >= V))
+                # When top2 gap/T > 25, exp(-25) < 1.4e-11: top-1 captures >99.999999998% probability mass.
+                unambiguous = (
+                    is_zero_t | ((gap_scaled > 25.0) & (keep_only_top1 | keep_all))
+                ) & torch.isfinite(top2_v[:, 0])
+                all_ok, any_keep_all, any_keep_only_top1, any_zero = (
+                    torch.stack([unambiguous.all(), keep_all.any(), keep_only_top1.any(), is_zero_t.any()])
+                    .to(torch.int32)
+                    .cpu()
+                    .tolist()
+                )
+                if all_ok == 1:
+                    lse_workspace[:, 0].zero_()
+                    lse_workspace[:, 1].copy_(torch.where(is_zero_t, torch.zeros_like(temps), -(top2_v[:, 0] * inv_t)))
+                    if any_keep_all == 1:
+                        inv_col = inv_t.unsqueeze(1)
+                        logprobs.copy_(lf * inv_col - (top2_v[:, :1] * inv_col))
+                        if any_keep_only_top1 == 1:
+                            logprobs.masked_fill_(keep_only_top1.unsqueeze(1), float("-inf"))
+                        if any_zero == 1:
+                            logprobs.masked_fill_(is_zero_t.unsqueeze(1), 0.0)
+                    else:
+                        logprobs.fill_(float("-inf"))
+                        if any_zero == 1:
+                            logprobs.masked_fill_(is_zero_t.unsqueeze(1), 0.0)
+                    logprobs.scatter_(1, top2_i[:, :1], 0.0)
+                    if do_sample:
+                        candidate_token_ids.copy_(top2_i[:, 0].to(torch.int32))
+                    return
         temps = temperatures.float()
         greedy = temps <= 0
         scaled = logits.float() * torch.where(greedy, torch.ones_like(temps), 1.0 / temps).unsqueeze(1)

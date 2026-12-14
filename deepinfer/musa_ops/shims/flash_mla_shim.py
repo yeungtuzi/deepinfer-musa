@@ -282,6 +282,31 @@ def flash_mla_with_kvcache(
     if indices is not None:
         if N == 0:
             return out.view(B, s_q, H_q, dv), lse.view(B, s_q, H_q).transpose(1, 2).contiguous()
+        if (
+            os.environ.get("DEEPINFER_MUSA_FAST_MLA_DECODE", "1") != "0"
+            and q_flat.device.type == "musa"
+            and q_flat.dtype == torch.bfloat16
+            and H_kv == 1
+            and D == 512
+            and dv == 512
+        ):
+            from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+            ex_idx = None if (extra_k_cache is None or extra_indices_in_kvcache is None) else extra_indices_in_kvcache.reshape(N, -1)
+            if mp31_gemm_musa.flash_mla_sparse_decode_musa(
+                q_flat,
+                k_cache,
+                indices.reshape(N, -1),
+                topk_length,
+                extra_k_cache,
+                ex_idx,
+                extra_topk_length,
+                scale,
+                attn_sink,
+                out,
+                lse,
+            ):
+                return out.view(B, s_q, H_q, dv), lse.view(B, s_q, H_q).transpose(1, 2).contiguous()
         srcs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = [(k_cache, indices.reshape(N, -1), topk_length)]
         if extra_k_cache is not None and extra_indices_in_kvcache is not None:
             srcs.append((extra_k_cache, extra_indices_in_kvcache.reshape(N, -1), extra_topk_length))
@@ -323,7 +348,11 @@ def flash_mla_with_kvcache(
         bn = b1 - b0
         sl_sub = cache_seqlens[b0:b1]
         bt_sub = block_table[b0:b1]
-        max_seq = int(sl_sub.max().item()) if sl_sub.numel() > 0 else 0
+        capturing = (q.device.type == "musa" and hasattr(torch, "musa") and torch.musa.is_current_stream_capturing())
+        if capturing:
+            max_seq = int(bt_sub.shape[1]) * int(block_size)
+        else:
+            max_seq = int(sl_sub.reshape(-1).max(dim=0).values.item()) if sl_sub.numel() > 0 else 0
         q_lim = (sl_sub.to(torch.int32).view(bn, 1, 1) - (s_q - 1 - q_pos)) if (causal and s_q > 1) else sl_sub.to(torch.int32).view(bn, 1, 1)
 
         def _paged_tile_chunks():
@@ -367,6 +396,26 @@ def _apply_rope(x: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.T
 def _quantize_fp8(x: torch.Tensor, n_wv_group: int, group_sz: int, round_sf: bool, use_packed_ue8m0: bool) -> tuple[torch.Tensor, torch.Tensor]:
     T, H, dv = x.shape
     wv_dim = (H // n_wv_group) * dv
+    if (
+        x.device.type == "musa"
+        and x.dtype in (torch.bfloat16, torch.float32)
+        and group_sz == 32
+        and round_sf
+        and use_packed_ue8m0
+        and T > 0
+        and (wv_dim & 31) == 0
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        fast = mp31_gemm_musa.per_token_cast_fp8_ue8m0_musa(
+            x.reshape(T * n_wv_group, wv_dim),
+            use_tma_aligned_col_major_sf=False,
+            use_packed_ue8m0=True,
+            pad_zero=False,
+        )
+        if fast is not None:
+            fq, fsf = fast
+            return fq.view(T, n_wv_group, wv_dim), fsf.view(T, n_wv_group, -1)
     xg = x.reshape(T, n_wv_group, wv_dim // group_sz, group_sz).float()
     sf = xg.abs().amax(dim=-1).clamp_min(1e-12) / 448.0
     if round_sf or use_packed_ue8m0:
@@ -383,6 +432,48 @@ def _quantize_fp8(x: torch.Tensor, n_wv_group: int, group_sz: int, round_sf: boo
     return (xg / sf_q.unsqueeze(-1)).clamp(-448.0, 448.0).reshape(T, n_wv_group, wv_dim).to(torch.float8_e4m3fn), sf_out
 
 
+def _q_norm_rope_fast(
+    q: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, rope_dim: int,
+    do_norm: bool, eps: float, is_neox: bool, conjugate: bool,
+) -> torch.Tensor:
+    if (
+        q.device.type == "musa"
+        and q.dtype == torch.bfloat16
+        and os.environ.get("DEEPINFER_MUSA_FAST_MLA_NRARC", "1") != "0"
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        out = torch.empty_like(q)
+        if mp31_gemm_musa.q_norm_rope_bf16_musa(
+            q, positions, cos_sin_cache, out, rope_dim, do_norm, eps, is_neox, conjugate,
+        ):
+            return out
+    return _apply_rope(_apply_rmsnorm(q, eps) if do_norm else q, positions, cos_sin_cache, rope_dim, is_neox, conjugate)
+
+
+def _out_rope_cast_fast(
+    out: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor,
+    n_wv_group: int, rope_dim: int, is_neox: bool, group_sz: int, round_sf: bool, use_packed_ue8m0: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        out.device.type == "musa"
+        and out.dtype == torch.bfloat16
+        and group_sz == 32
+        and round_sf
+        and use_packed_ue8m0
+        and os.environ.get("DEEPINFER_MUSA_FAST_MLA_NRARC", "1") != "0"
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        fast = mp31_gemm_musa.out_rope_cast_fp8_ue8m0_musa(
+            out, positions, cos_sin_cache, n_wv_group, rope_dim, is_neox,
+        )
+        if fast is not None:
+            return fast
+    rot = _q_norm_rope_fast(out, positions, cos_sin_cache, rope_dim, False, 1e-6, is_neox, True)
+    return _quantize_fp8(rot, n_wv_group, group_sz, round_sf, use_packed_ue8m0)
+
+
 def _fused_prefill(
     q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, sm_scale: float | None = None,
     attn_sink: torch.Tensor | None = None, topk_length: torch.Tensor | None = None, *,
@@ -390,9 +481,9 @@ def _fused_prefill(
     is_rope_neox_style: bool = True, rope_dim: int = 64, cos_sin_cache: torch.Tensor,
     n_wv_group: int = 1, num_per_channels: int = 32, round_sf: bool = True, use_packed_ue8m0: bool = True, **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    qr = _apply_rope(_apply_rmsnorm(q, rms_norm_eps) if enable_q_norm else q, token_positions, cos_sin_cache, rope_dim, is_rope_neox_style, False)
+    qr = _q_norm_rope_fast(q, token_positions, cos_sin_cache, rope_dim, enable_q_norm, rms_norm_eps, is_rope_neox_style, False)
     out, max_logits, lse = flash_mla_sparse_fwd(qr, kv, indices, sm_scale=sm_scale, attn_sink=attn_sink, topk_length=topk_length)
-    fp8, sf = _quantize_fp8(_apply_rope(out, token_positions, cos_sin_cache, rope_dim, is_rope_neox_style, True), n_wv_group, num_per_channels, round_sf, use_packed_ue8m0)
+    fp8, sf = _out_rope_cast_fast(out, token_positions, cos_sin_cache, n_wv_group, rope_dim, is_rope_neox_style, num_per_channels, round_sf, use_packed_ue8m0)
     return fp8, sf, max_logits, lse
 
 
@@ -404,7 +495,7 @@ def _fused_decode(
     token_positions: torch.Tensor, is_rope_neox_style: bool = True, rope_dim: int = 64, cos_sin_cache: torch.Tensor,
     n_wv_group: int = 1, num_per_channels: int = 32, round_sf: bool = True, use_packed_ue8m0: bool = True, **kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    qr = _apply_rope(_apply_rmsnorm(q, rms_norm_eps) if enable_q_norm else q, token_positions, cos_sin_cache, rope_dim, is_rope_neox_style, False)
+    qr = _q_norm_rope_fast(q, token_positions, cos_sin_cache, rope_dim, enable_q_norm, rms_norm_eps, is_rope_neox_style, False)
     idx = indices_in_kvcache.unsqueeze(1) if indices_in_kvcache.ndim == 2 else indices_in_kvcache
     ex_idx = extra_indices_in_kvcache.unsqueeze(1) if (extra_indices_in_kvcache is not None and extra_indices_in_kvcache.ndim == 2) else extra_indices_in_kvcache
     out, lse = flash_mla_with_kvcache(
@@ -412,7 +503,7 @@ def _fused_decode(
         indices=idx, attn_sink=attn_sink, extra_k_cache=extra_k_cache, extra_indices_in_kvcache=ex_idx,
         topk_length=topk_length, extra_topk_length=extra_topk_length,
     )
-    fp8, sf = _quantize_fp8(_apply_rope(out.squeeze(1), token_positions, cos_sin_cache, rope_dim, is_rope_neox_style, True), n_wv_group, num_per_channels, round_sf, use_packed_ue8m0)
+    fp8, sf = _out_rope_cast_fast(out.squeeze(1), token_positions, cos_sin_cache, n_wv_group, rope_dim, is_rope_neox_style, num_per_channels, round_sf, use_packed_ue8m0)
     return fp8, sf, lse.squeeze(-1)
 
 

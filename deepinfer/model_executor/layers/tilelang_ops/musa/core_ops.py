@@ -90,26 +90,35 @@ def compress_and_update_state_prefill_tl(
             blk_start = qstart // COMPRESS_RATIO
             blk_end = klen // COMPRESS_RATIO
 
-            for blk_id in range(blk_start, blk_end):
-                qid_l = blk_id * COMPRESS_RATIO
-                for j in range(COMPRESS_RATIO):
-                    pos = qid_l + j
-                    if pos < qstart:
-                        cidx = pos % state_token
-                        score_slice[j] = state_cache[sidx, cidx, 0]
-                        latent_slice[j] = state_cache[sidx, cidx, 1]
-                    else:
-                        orig_idx = pos - qstart + qs
-                        idx = (
-                            int(mirror_cp_reverse_index[orig_idx].item())
-                            if (HAS_INDEX and mirror_cp_reverse_index is not None)
-                            else orig_idx
-                        )
-                        score_slice[j] = score[idx]
-                        latent_slice[j] = latent[idx]
-                kv_compressed[cstart + blk_id - blk_start] = (
-                    (latent_slice * score_slice.softmax(dim=0)).sum(dim=0).to(torch.bfloat16)
+            n_blk = blk_end - blk_start
+            if qstart == 0 and n_blk > 0 and (not HAS_INDEX or mirror_cp_reverse_index is None):
+                end_q = qs + n_blk * COMPRESS_RATIO
+                s_blk = score[qs:end_q].reshape(n_blk, COMPRESS_RATIO, DIM)
+                l_blk = latent[qs:end_q].reshape(n_blk, COMPRESS_RATIO, DIM)
+                kv_compressed[cstart : cstart + n_blk] = (
+                    (l_blk * s_blk.softmax(dim=1)).sum(dim=1).to(torch.bfloat16)
                 )
+            else:
+                for blk_id in range(blk_start, blk_end):
+                    qid_l = blk_id * COMPRESS_RATIO
+                    for j in range(COMPRESS_RATIO):
+                        pos = qid_l + j
+                        if pos < qstart:
+                            cidx = pos % state_token
+                            score_slice[j] = state_cache[sidx, cidx, 0]
+                            latent_slice[j] = state_cache[sidx, cidx, 1]
+                        else:
+                            orig_idx = pos - qstart + qs
+                            idx = (
+                                int(mirror_cp_reverse_index[orig_idx].item())
+                                if (HAS_INDEX and mirror_cp_reverse_index is not None)
+                                else orig_idx
+                            )
+                            score_slice[j] = score[idx]
+                            latent_slice[j] = latent[idx]
+                    kv_compressed[cstart + blk_id - blk_start] = (
+                        (latent_slice * score_slice.softmax(dim=0)).sum(dim=0).to(torch.bfloat16)
+                    )
 
             store_start = max(qs, qe - state_token)
             if store_start < qe:
@@ -144,25 +153,34 @@ def compress_and_update_state_decode_tl(
         kv_compressed: torch.Tensor,
     ) -> None:
         state_token = state_cache.shape[1]
+        if score.shape[0] == 0:
+            kv_compressed.zero_()
+            return
         sidx = state_block_idx.to(torch.int64)
         clen = context_lens.to(torch.int64)
-        valid_rows = torch.nonzero(clen > 0, as_tuple=False).squeeze(-1)
+        valid = (clen > 0) & (sidx >= 0) & (sidx < state_cache.shape[0])
+        safe_sidx = sidx.clamp(0, max(int(state_cache.shape[0]) - 1, 0))
         abs_pos = clen - 1
-        if valid_rows.numel() > 0:
-            cpos = abs_pos[valid_rows].remainder(state_token)
-            state_cache[sidx[valid_rows], cpos, 0] = score[valid_rows]
-            state_cache[sidx[valid_rows], cpos, 1] = latent[valid_rows]
+        cpos = abs_pos.clamp_min(0).remainder(state_token)
 
-        kv_compressed.zero_()
-        end_idx = torch.nonzero((abs_pos >= 0) & ((abs_pos % COMPRESS_RATIO) == (COMPRESS_RATIO - 1)), as_tuple=False).squeeze(-1)
-        if end_idx.numel() > 0:
-            blk_start = (abs_pos[end_idx] // COMPRESS_RATIO) * COMPRESS_RATIO
-            offs = torch.arange(COMPRESS_RATIO, device=score.device, dtype=torch.int64)
-            pos_grid = (blk_start.unsqueeze(1) + offs.unsqueeze(0)).remainder(state_token)
-            s_grid = sidx[end_idx].unsqueeze(1).expand_as(pos_grid)
-            sc = state_cache[s_grid, pos_grid, 0]
-            la = state_cache[s_grid, pos_grid, 1]
-            kv_compressed[end_idx] = (la * sc.softmax(dim=1)).sum(dim=1).to(torch.bfloat16)
+        old_sc = state_cache[safe_sidx, cpos, 0]
+        old_la = state_cache[safe_sidx, cpos, 1]
+        v_mask = valid.unsqueeze(-1)
+        state_cache[safe_sidx, cpos, 0] = torch.where(v_mask, score.to(old_sc.dtype), old_sc)
+        state_cache[safe_sidx, cpos, 1] = torch.where(v_mask, latent.to(old_la.dtype), old_la)
+
+        blk_start = (abs_pos.clamp_min(0) // COMPRESS_RATIO) * COMPRESS_RATIO
+        offs = torch.arange(COMPRESS_RATIO, device=score.device, dtype=torch.int64)
+        pos_grid = (blk_start.unsqueeze(1) + offs.unsqueeze(0)).remainder(state_token)
+        s_grid = safe_sidx.unsqueeze(1).expand_as(pos_grid)
+        sc = state_cache[s_grid, pos_grid, 0]
+        la = state_cache[s_grid, pos_grid, 1]
+        end_mask = valid & ((abs_pos % COMPRESS_RATIO) == (COMPRESS_RATIO - 1))
+        e3 = end_mask.unsqueeze(1).unsqueeze(2)
+        sc_safe = torch.where(e3, sc, 0.0)
+        la_safe = torch.where(e3, la, 0.0)
+        comp = (la_safe * sc_safe.softmax(dim=1)).sum(dim=1).to(kv_compressed.dtype)
+        kv_compressed.copy_(torch.where(end_mask.unsqueeze(1), comp, 0))
 
     return _decode
 
@@ -333,6 +351,30 @@ def norm_tl(
         else:
             # 2D x reaches the kernel as the dispatcher's view(1, *shape), i.e. (1, m, d)
             b, m = 1, x.shape[-2]
+        if x.device.type == "musa" and x.dtype == torch.bfloat16:
+            from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+            xs_fast = x.unsqueeze(0) if x.ndim == 2 else (x if x.shape[0] == b else x.reshape(b, m, d))
+            if mp31_gemm_musa.rmsnorm_fp8_musa(
+                xs_fast,
+                w,
+                eps,
+                out_scale,
+                has_residual,
+                residual,
+                residual_out,
+                y,
+                do_fp8_cast,
+                round_sf,
+                use_packed_ue8m0,
+                sf,
+                return_origin_out,
+                y_origin,
+                shared_sf_block_m,
+                shared_sf,
+                num_per_channels if do_fp8_cast else 0,
+            ):
+                return
         # x/y/... strided views: read into a dense [b, m, d] fp32 buffer (torch honours the
         # stride tuple, so x_stride_s / residual_stride_s are not needed here)
         xs = x if xdim == 3 else x.unsqueeze(0)

@@ -128,6 +128,59 @@ def _dequant(
     # payload by the scale grid: an FP4 weight keeps cols/32 scales while FP8 keeps cols/128.
     is_fp4 = _is_fp4(q, sf)
     want_fp4 = (q.dtype == torch.uint8) or is_fp4
+    if (
+        dtype == torch.bfloat16
+        and q.device.type == "musa"
+        and q.ndim == 2
+        and sf is not None
+        and sf.ndim == 2
+        and sf.dtype in (torch.int32, torch.uint8)
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.is_available():
+            R = int(q.shape[0])
+            C = int(q.shape[1]) * (2 if want_fp4 else 1)
+            sf_c = int(sf.shape[-1]) * (4 if sf.dtype == torch.int32 else 1)
+            gr, kr = _infer_group(R, int(sf.shape[-2]), block_r)
+            gc, kc = _infer_group(C, sf_c, block_c)
+            fit = (kr <= int(sf.shape[-2])) and (kc <= sf_c) and (kr * gr >= R) and (kc * gc >= C)
+            if fit:
+                if want_fp4:
+                    fast = mp31_gemm_musa.dequant_fp4_2d_musa(q, sf, gr, gc, out=out)
+                else:
+                    fast = mp31_gemm_musa.dequant_fp8_2d_musa(q, sf, gr, gc, out=out)
+                if fast is not None:
+                    return fast
+    elif (
+        dtype == torch.bfloat16
+        and q.device.type == "musa"
+        and q.ndim == 3
+        and sf is not None
+        and sf.ndim == 3
+        and int(sf.shape[0]) == int(q.shape[0])
+        and sf.dtype in (torch.int32, torch.uint8)
+        and out is None
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.is_available():
+            B0, R1 = int(q.shape[0]), int(q.shape[1])
+            C1 = int(q.shape[2]) * (2 if want_fp4 else 1)
+            sf_c = int(sf.shape[-1]) * (4 if sf.dtype == torch.int32 else 1)
+            gr, kr = _infer_group(R1, int(sf.shape[1]), block_r)
+            gc, kc = _infer_group(C1, sf_c, block_c)
+            fit = (kr * gr == R1) and (kc <= sf_c) and (kc * gc >= C1)
+            if fit and q.is_contiguous() and sf.is_contiguous():
+                q2 = q.reshape(B0 * R1, int(q.shape[2]))
+                s2 = sf.reshape(B0 * kr, int(sf.shape[2]))
+                fast = (
+                    mp31_gemm_musa.dequant_fp4_2d_musa(q2, s2, gr, gc)
+                    if want_fp4
+                    else mp31_gemm_musa.dequant_fp8_2d_musa(q2, s2, gr, gc)
+                )
+                if fast is not None:
+                    return fast.reshape(B0, R1, C1)
     if _TRITON_DEQUANT_ENABLED and q.device.type == "musa" and q.ndim == 2 and dtype in (torch.bfloat16, torch.float32) and _triton_sf_ok(sf, q.device):
         R = int(q.shape[0])
         C = int(q.shape[1]) * (2 if want_fp4 else 1)
@@ -186,6 +239,18 @@ def bf16_gemm_nt(a: torch.Tensor, b: torch.Tensor, d: torch.Tensor, c: torch.Ten
         else:
             d.copy_(torch.matmul(a, b.t()))
         return
+    if (
+        c is None
+        and d.dtype == torch.float32
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and a.device.type == "musa"
+        and int(a.shape[0]) <= 8
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.bf16_gemv_f32_musa(a, b, d):
+            return
     res = torch.matmul(a.float(), b.float().t()) if d.dtype == torch.float32 else torch.matmul(a.to(torch.bfloat16), b.to(torch.bfloat16).t()).float()
     d.copy_((res + c.float() if c is not None else res).to(d.dtype))
 
@@ -199,6 +264,44 @@ def fp8_fp4_gemm_nt(a: Any, b: Any, d: torch.Tensor, c: torch.Tensor | None = No
         return
     gm, gn, gk = recipe
     dt = torch.float32 if d.dtype == torch.float32 else torch.bfloat16
+    if (
+        c is None
+        and dt == torch.bfloat16
+        and aq.shape[0] <= 8
+        and isinstance(b, tuple)
+        and bq.device.type == "musa"
+        and bq.ndim == 2
+        and bq.dtype == torch.float8_e4m3fn
+        and b[1] is not None
+        and b[1].ndim == 2
+        and b[1].dtype in (torch.int32, torch.uint8)
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.is_available():
+            sf_b = b[1]
+            sf_c = int(sf_b.shape[1]) * (4 if sf_b.dtype == torch.int32 else 1)
+            gn_eff, _ = _infer_group(int(bq.shape[0]), int(sf_b.shape[0]), gn)
+            gk_eff, _ = _infer_group(int(bq.shape[1]), sf_c, gk)
+            if (
+                os.environ.get("DEEPINFER_MUSA_DIRECT_FP8_GEMV") == "1"
+                and isinstance(a, tuple)
+                and aq.device.type == "musa"
+                and aq.ndim == 2
+                and aq.dtype == torch.float8_e4m3fn
+                and a[1] is not None
+                and a[1].ndim == 2
+                and a[1].dtype in (torch.int32, torch.uint8)
+                and gm == 1
+            ):
+                sf_a = a[1]
+                sf_c_a = int(sf_a.shape[1]) * (4 if sf_a.dtype == torch.int32 else 1)
+                gk_a, _ = _infer_group(int(aq.shape[1]), sf_c_a, gk)
+                if mp31_gemm_musa.fp8_fp8_block_gemv_musa(aq, sf_a, bq, sf_b, d, gn_eff, gk_a, gk_eff):
+                    return
+            a_bf16 = _dequant(a, gm, gk, torch.bfloat16) if isinstance(a, tuple) else (a if a.dtype == torch.bfloat16 else a.to(torch.bfloat16))
+            if mp31_gemm_musa.fp8_block_gemv_musa(a_bf16, bq, sf_b, d, gn_eff, gk_eff):
+                return
     bf16_gemm_nt(_dequant(a, gm, gk, dt), _dequant(b, gn, gk, dt), d, c)
 
 
@@ -220,28 +323,121 @@ def transform_sf_into_required_layout(
 
 
 def tf32_hc_prenorm_gemm(a: torch.Tensor, b: torch.Tensor, out_mul: torch.Tensor, sqr_sum: torch.Tensor, n_splits: int = 1) -> None:
-    af, bf = a.float(), b.float()
-    if n_splits == 1:
-        out_mul.copy_(torch.matmul(af, bf.t())); sqr_sum.copy_((af * af).sum(dim=-1)); return
-    for s, (ac, bc) in enumerate(zip(torch.tensor_split(af, n_splits, dim=-1), torch.tensor_split(bf, n_splits, dim=-1))):
-        out_mul[s].copy_(torch.matmul(ac, bc.t())); sqr_sum[s].copy_((ac * ac).sum(dim=-1))
+    from deepinfer.musa_ops.kernels.mhc_triton_musa import tf32_hc_prenorm_gemm_musa
+
+    tf32_hc_prenorm_gemm_musa(a, b, out_mul, sqr_sum, n_splits=n_splits)
+
+
+_W_BUF_CACHE: dict[tuple, torch.Tensor] = {}
+_W_BUF_PINNED: set[tuple] = set()
+
+
+def _get_w_buf(rows: int, cols: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+    capturing = (device.type == "musa" and hasattr(torch, "musa") and torch.musa.is_current_stream_capturing())
+    dev_idx = -1 if device.index is None else int(device.index)
+    key = (rows, cols, dtype, dev_idx)
+    buf = _W_BUF_CACHE.get(key)
+    if buf is not None and buf.device == device:
+        if capturing:
+            _W_BUF_PINNED.add(key)
+        return buf
+    if len(_W_BUF_CACHE) >= 32:
+        for k in [k for k in _W_BUF_CACHE if k not in _W_BUF_PINNED]:
+            _W_BUF_CACHE.pop(k, None)
+    buf = torch.empty((rows, cols), dtype=dtype, device=device)
+    _W_BUF_CACHE[key] = buf
+    if capturing:
+        _W_BUF_PINNED.add(key)
+    return buf
 
 
 def _grouped_gemm_impl(a: Any, bq: torch.Tensor, b_sf: torch.Tensor | None, d: torch.Tensor, m_indices: torch.Tensor,
                        use_psum_layout: bool, recipe_b: tuple[int, int], dt: torch.dtype,
                        recipe_a: tuple[int, int] = (1, 32)) -> None:
+    aq_dev = a[0].device if isinstance(a, tuple) else a.device
+    aq_rows = int((a[0] if isinstance(a, tuple) else a).shape[0])
+    if aq_rows == 0:
+        return
+    is_seq = isinstance(bq, (list, tuple))
+    capturing = (aq_dev.type == "musa" and hasattr(torch, "musa") and torch.musa.is_current_stream_capturing())
+    # Keep non-capturing cutoff at <= 256 so BS=4 prefill uses muBLAS GEMM and preserves 8/8 first-token accuracy.
+    if (
+        use_psum_layout
+        and dt == torch.bfloat16
+        and aq_dev.type == "musa"
+        and (aq_rows <= 256 or (capturing and aq_rows <= 4096))
+        and b_sf is not None
+        and not is_seq
+        and bq.ndim == 3
+        and b_sf.ndim == 3
+        and recipe_b == (1, 32)
+        and b_sf.dtype in (torch.int32, torch.uint8)
+        and (_is_fp4(bq[0], b_sf[0]) or bq.dtype == torch.uint8)
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if os.environ.get("DEEPINFER_MUSA_DIRECT_FP8_GEMV") == "1" and isinstance(a, tuple):
+            aq, asf = a[0], a[1]
+            if (
+                recipe_a == (1, 32)
+                and aq.dtype == torch.float8_e4m3fn
+                and aq.ndim == 2
+                and asf is not None
+                and asf.ndim == 2
+                and asf.dtype in (torch.int32, torch.uint8)
+                and mp31_gemm_musa.m_grouped_fp8_mxfp4_gemv_musa(aq, asf, bq, b_sf, m_indices, d, allow_large=capturing)
+            ):
+                return
+        elif not isinstance(a, tuple) and a.dtype == torch.bfloat16 and mp31_gemm_musa.m_grouped_mxfp4_gemv_musa(a, bq, b_sf, m_indices, d, allow_large=capturing):
+            return
     # `a` may be an fp8 activation with its block scales (deep_ep dispatch payload); dequantize the
     # whole matrix once so every expert slice is bf16 like the weight slice.
     if isinstance(a, tuple):
         a = _dequant(a, recipe_a[0], recipe_a[1], dt)
     if a.shape[0] == 0:
         return
-    is_seq = isinstance(bq, (list, tuple))
+    if (
+        use_psum_layout
+        and dt == torch.bfloat16
+        and a.dtype == torch.bfloat16
+        and a.device.type == "musa"
+        and (int(a.shape[0]) <= 256 or (capturing and int(a.shape[0]) <= 4096))
+        and b_sf is not None
+        and not is_seq
+        and bq.ndim == 3
+        and b_sf.ndim == 3
+        and recipe_b == (1, 32)
+        and b_sf.dtype in (torch.int32, torch.uint8)
+        and (_is_fp4(bq[0], b_sf[0]) or bq.dtype == torch.uint8)
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.m_grouped_mxfp4_gemv_musa(a, bq, b_sf, m_indices, d, allow_large=capturing):
+            return
+    if (
+        os.environ.get("DEEPINFER_MUSA_TRITON_GROUPED_FP4", "0") == "1"
+        and use_psum_layout
+        and dt == torch.bfloat16
+        and a.dtype == torch.bfloat16
+        and a.device.type == "musa"
+        and int(a.shape[0]) > 64
+        and b_sf is not None
+        and not is_seq
+        and bq.ndim == 3
+        and b_sf.ndim == 3
+        and recipe_b == (1, 32)
+        and b_sf.dtype == torch.int32
+        and (_is_fp4(bq[0], b_sf[0]) or bq.dtype == torch.uint8)
+    ):
+        from deepinfer.musa_ops.kernels.mxfp4_grouped_triton_musa import m_grouped_mxfp4_gemm_triton
+
+        if m_grouped_mxfp4_gemm_triton(a, bq, b_sf, m_indices, d):
+            return
     bq_dev = bq[0].device if is_seq else bq.device
     if b_sf is not None and not is_seq and bq.ndim == 3:
         is_fp4_b = _is_fp4(bq[0], b_sf[0]) or (bq.dtype == torch.uint8)
         w_cols = int(bq.shape[2]) * (2 if is_fp4_b else 1)
-        w_buf = torch.empty((int(bq.shape[1]), w_cols), dtype=dt, device=bq_dev)
+        w_buf = _get_w_buf(int(bq.shape[1]), w_cols, dt, bq_dev)
         get_bg = lambda g: _dequant((bq[g], b_sf[g]), recipe_b[0], recipe_b[1], dt, out=w_buf)
     else:
         get_bg = lambda g: bq[g] if b_sf is None else _dequant((bq[g], b_sf[g]), recipe_b[0], recipe_b[1], dt)
@@ -283,6 +479,52 @@ def transform_weights_for_mega_moe(src_l1: Any, src_l2: Any) -> tuple[Any, Any]:
 
 def fp8_einsum(expr: str, a: Any, b: Any, d: Any, recipe: tuple[int, int, int] = (1, 1, 32), **kwargs: Any) -> None:
     gm, gn, gk = recipe
+    dev = (a[0] if isinstance(a, tuple) else a).device
+    if (
+        expr in ("bhr,hdr->bhd", "bhd,hdr->bhr")
+        and dev.type == "musa"
+        and os.environ.get("DEEPINFER_MUSA_FAST_EINSUM", "1") != "0"
+    ):
+        dt = (d[0].dtype if isinstance(d, tuple) else d.dtype)
+        calc_dt = torch.float32 if dt == torch.float32 else torch.bfloat16
+        ab = _dequant(a, gm, gk, calc_dt)
+        bb = _dequant(b, gn, gk, calc_dt)
+        if ab.ndim == 3 and bb.ndim == 3 and ab.dtype == calc_dt and bb.dtype == calc_dt:
+            res = (
+                torch.bmm(ab.transpose(0, 1), bb.transpose(1, 2)).transpose(0, 1)
+                if expr == "bhr,hdr->bhd"
+                else torch.bmm(ab.transpose(0, 1), bb).transpose(0, 1)
+            )
+            if isinstance(d, tuple):
+                out_q, out_sf = d
+                if gk == 32 and out_sf.dtype == torch.int32 and out_q.dtype == torch.float8_e4m3fn and (res.shape[-1] & 31) == 0 and res.numel() > 0:
+                    from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+                    fast = mp31_gemm_musa.per_token_cast_fp8_ue8m0_musa(
+                        res.reshape(-1, int(res.shape[-1])),
+                        use_tma_aligned_col_major_sf=False,
+                        use_packed_ue8m0=True,
+                        pad_zero=False,
+                        amax_min=1e-12,
+                    )
+                    if fast is not None:
+                        fq, fsf = fast
+                        if tuple(fq.reshape(*out_q.shape).shape) == tuple(out_q.shape) and tuple(fsf.reshape(*out_sf.shape).shape) == tuple(out_sf.shape):
+                            out_q.copy_(fq.reshape(*out_q.shape))
+                            out_sf.copy_(fsf.reshape(*out_sf.shape))
+                            return
+                res = res.float()
+                blk = res.view(*res.shape[:-1], res.shape[-1] // gk, gk)
+                exp = torch.ceil(torch.log2(blk.abs().amax(dim=-1).clamp(min=1e-12) / 448.0)).to(torch.int32).clamp(-126, 127)
+                sf_p2 = ue8m0_lut(res.device)[(exp + 127).long()]
+                out_q.copy_((blk / sf_p2.unsqueeze(-1)).reshape_as(res).to(out_q.dtype))
+                mn = int(res.numel() // res.shape[-1])
+                out_sf.copy_(transform_sf_into_required_layout(sf_p2.reshape(mn, -1), mn, int(res.shape[-1]), recipe=recipe)
+                             .reshape(*out_sf.shape))
+                return
+            d.copy_(res if res.dtype == d.dtype else res.to(d.dtype))
+            return
+
     res = torch.einsum(expr, _dequant(a, gm, gk, torch.float32), _dequant(b, gn, gk, torch.float32))
     if isinstance(d, tuple):
         out_q, out_sf = d
@@ -315,35 +557,73 @@ def bf16_mega_gate(
         if out is not None:
             out[0].copy_(idx); out[1].copy_(w); return out
         return idx, w
+    if (
+        hidden_states.device.type == "musa"
+        and os.environ.get("DEEPINFER_MUSA_FAST_GATE", "1") != "0"
+        and num_topk <= n_routed
+        and num_topk <= 16
+        and n_routed <= 512
+        and scoring_func in ("sqrtsoftplus", "sigmoid")
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.is_available():
+            logits_f32: torch.Tensor | None = None
+            if t_full <= 64 and hidden_states.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
+                l_buf = _get_w_buf(t_full, n_routed, torch.float32, dev)
+                if mp31_gemm_musa.bf16_gemv_f32_musa(hidden_states, weight, l_buf):
+                    logits_f32 = l_buf
+            if logits_f32 is None:
+                logits_f32 = torch.matmul(hidden_states.float(), weight.float().t())
+            idx_t = out[0] if (out is not None and out[0].dtype in (torch.int32, torch.int64) and tuple(out[0].shape) == (t_full, num_topk)) else torch.empty((t_full, num_topk), dtype=torch.int32, device=dev)
+            w_t = out[1] if (out is not None and out[1].dtype in (torch.float32, torch.bfloat16) and tuple(out[1].shape) == (t_full, num_topk)) else torch.empty((t_full, num_topk), dtype=torch.float32, device=dev)
+            fr_t = force_random if isinstance(force_random, torch.Tensor) else None
+            if mp31_gemm_musa.gate_topk_post_musa(
+                logits_f32, num_topk, scoring_func, float(routed_scaling_factor), int(ep_rank),
+                bias, image_bias, image_token_mask, mask, fr_t,
+                to_physical_map, logical_count, idx_t, w_t,
+            ):
+                if out is not None:
+                    if idx_t is not out[0]:
+                        out[0].copy_(idx_t.to(out[0].dtype))
+                    if w_t is not out[1]:
+                        out[1].copy_(w_t.to(out[1].dtype))
+                    return out
+                return idx_t, w_t
     logits = torch.matmul(hidden_states.float(), weight.float().t())
     scores = torch.sqrt(F.softplus(logits)) if scoring_func == "sqrtsoftplus" else torch.sigmoid(logits)
     sel = scores + bias.float() if bias is not None else scores
     if image_bias is not None and image_token_mask is not None:
         sel = torch.where(image_token_mask.bool().unsqueeze(-1), scores + image_bias.float(), sel)
-    idx = torch.sort(sel, dim=-1, descending=True, stable=True).indices[:, :num_topk]
+    if num_topk <= n_routed:
+        idx = torch.topk(sel, num_topk, dim=-1, largest=True, sorted=True).indices
+    else:
+        idx = torch.sort(sel, dim=-1, descending=True, stable=True).indices[:, :num_topk]
     w_raw = scores.gather(-1, idx)
-    if isinstance(force_random, torch.Tensor) and force_random.any():
-        rm = force_random.bool()
-        ri = rm.nonzero(as_tuple=False).squeeze(1)
-        idx[ri] = torch.rand(ri.numel(), n_routed, device=dev).argsort(dim=-1)[:, :num_topk]
-        w_raw[ri] = torch.rand(ri.numel(), num_topk, device=dev) + 1e-4
+    if isinstance(force_random, torch.Tensor) and force_random.numel() > 0:
+        rm = force_random.bool().unsqueeze(-1)
+        tok_r = torch.arange(t_full, device=dev, dtype=torch.int64).unsqueeze(1)
+        lane_r = torch.arange(num_topk, device=dev, dtype=torch.int64).unsqueeze(0)
+        rand_idx = (tok_r * 7 + lane_r + int(ep_rank) * 13) % max(n_routed, 1)
+        idx = torch.where(rm, rand_idx, idx)
+        w_raw = torch.where(rm, torch.ones_like(w_raw), w_raw)
     w = (w_raw / (w_raw.sum(dim=-1, keepdim=True) + 1e-20)) * routed_scaling_factor
     if mask is not None:
         m_b = mask.bool().unsqueeze(-1)
         idx = torch.where(m_b, idx, -1)
         w = torch.where(m_b, w, 0.0)
     if to_physical_map is not None and logical_count is not None:
-        tok_ids = torch.arange(t_full, device=dev, dtype=torch.int64)
-        for lane in range(num_topk):
-            lg = idx[:, lane]
-            v = lg >= 0
-            if v.any():
-                dup = (ep_rank + tok_ids[v] * 23333) % logical_count[lg[v]].to(torch.int64)
-                idx[v, lane] = to_physical_map[lg[v], dup].to(idx.dtype)
-    res = (idx.to(torch.int32), w.to(torch.float32))
+        tok_ids = torch.arange(t_full, device=dev, dtype=torch.int64).unsqueeze(1)
+        lg_safe = idx.clamp(min=0)
+        cnt = logical_count[lg_safe].to(torch.int64).clamp(min=1)
+        dup = (int(ep_rank) + tok_ids * 23333) % cnt
+        mapped = to_physical_map[lg_safe, dup].to(idx.dtype)
+        idx = torch.where(idx >= 0, mapped, idx)
     if out is not None:
-        out[0].copy_(res[0]); out[1].copy_(res[1]); return out
-    return res
+        out[0].copy_(idx.to(out[0].dtype))
+        out[1].copy_(w.to(out[1].dtype))
+        return out
+    return idx.to(torch.int32), w.to(torch.float32)
 
 
 def _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights=None, shared_l2_weights=None,
@@ -372,7 +652,100 @@ def _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights=
 
 def bf16_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l1_weights=None, shared_l2_weights=None, cumulative_local_expert_recv_stats=None, activation="swiglu", activation_clamp=None, fast_math=True) -> None: _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats, activation, activation_clamp, fast_math, False)
 def fp8_fp4_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l1_weights=None, shared_l2_weights=None, cumulative_local_expert_recv_stats=None, activation="swiglu", activation_clamp=None, fast_math=True) -> None: _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats, activation, activation_clamp, fast_math, True)
-def mega_mhc(x, residual, prev_pre_mix, post_mix, comb_res_mix, *, fn, mix_scales, mix_bases, hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters, rmsnorm_weight, rmsnorm_eps, rmsnorm_scale, new_residual, new_prev_mix, new_post_mix, new_comb_res_mix, y_bf16, y_fp8=None, y_gemm_sf=None, y_routed_sf=None, y_shared_sf=None, shared_sf_block_m=0) -> None: raise NotImplementedError("deep_gemm.mega_mhc is a placeholder pending P5 calibration")
+def mega_mhc(
+    x, residual, prev_pre_mix, post_mix, comb_res_mix, *, fn, mix_scales, mix_bases,
+    hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+    rmsnorm_weight, rmsnorm_eps, rmsnorm_scale, new_residual, new_prev_mix, new_post_mix,
+    new_comb_res_mix, y_bf16, y_fp8=None, y_gemm_sf=None, y_routed_sf=None,
+    y_shared_sf=None, shared_sf_block_m=0,
+) -> None:
+    T, D = int(x.shape[0]), int(x.shape[1])
+    if T == 0:
+        return
+    if (
+        x.device.type == "musa"
+        and os.environ.get("DEEPINFER_MUSA_MEGA_MHC", "1") != "0"
+        and y_routed_sf is None
+        and y_shared_sf is None
+        and shared_sf_block_m == 0
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.mega_mhc_musa(
+            x, residual, prev_pre_mix, post_mix, comb_res_mix,
+            fn, mix_scales, mix_bases,
+            hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
+            rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
+            new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
+            y_bf16, y_fp8=y_fp8, y_gemm_sf=y_gemm_sf,
+        ):
+            return
+
+    from deepinfer.musa_ops.shims import tile_kernels_mhc_shim as mhc_s
+    from deepinfer.musa_ops.shims import tile_kernels_shim as tk_s
+
+    mhc_s.mhc_post_fwd(x, residual, post_mix, comb_res_mix, out=new_residual)
+    nr_2d = new_residual.reshape(T, hc_mult * D)
+    n_splits = 16
+    out_mul_spl = torch.empty((n_splits, T, fn.shape[0]), dtype=torch.float32, device=x.device)
+    sq_spl = torch.empty((n_splits, T), dtype=torch.float32, device=x.device)
+    tf32_hc_prenorm_gemm(nr_2d, fn, out_mul_spl, sq_spl, n_splits=n_splits)
+    om = torch.empty((T, fn.shape[0]), dtype=torch.float32, device=x.device)
+    osq = torch.empty((T,), dtype=torch.float32, device=x.device)
+    mixes = torch.empty((T, fn.shape[0]), dtype=torch.float32, device=x.device)
+    mhc_s.mhc_reduce_partials_and_rmsnorm_fwd(out_mul_spl, sq_spl, om, osq, mixes, hc_mult * D, hc_norm_eps, n_splits)
+    pre_tmp = new_prev_mix.squeeze(-1) if (new_prev_mix is not None and new_prev_mix.ndim == 3) else (
+        new_prev_mix if new_prev_mix is not None else torch.empty((T, hc_mult), dtype=torch.float32, device=x.device)
+    )
+    po_tmp = new_post_mix.squeeze(-1) if new_post_mix.ndim == 3 else new_post_mix
+    comb_in = torch.empty((T, hc_mult * hc_mult), dtype=torch.float32, device=x.device)
+    mhc_s.mhc_pre_split_mixes_fwd(mixes, mix_scales, mix_bases, pre_tmp, po_tmp, comb_in, hc_post_scale, hc_pre_eps)
+    mhc_s.mhc_sinkhorn_fwd(comb_in.view(T, hc_mult, hc_mult), new_comb_res_mix, num_sinkhorn_iters, sinkhorn_eps)
+    pre_to_apply = prev_pre_mix if prev_pre_mix is not None else pre_tmp
+    layer_in = torch.empty((T, D), dtype=x.dtype, device=x.device)
+    mhc_s.mhc_pre_apply_mix_fwd(new_residual, pre_to_apply, layer_in)
+
+    if y_fp8 is None:
+        if x.device.type == "musa":
+            from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+            dum = torch.empty(0, device=x.device)
+            if mp31_gemm_musa.rmsnorm_fp8_musa(
+                layer_in.unsqueeze(0), rmsnorm_weight, float(rmsnorm_eps), float(rmsnorm_scale),
+                False, dum, dum, y_bf16, False, False, False, dum, False, dum, 0, dum, 0,
+            ):
+                return
+        li_f = layer_in.float()
+        rstd = torch.rsqrt(li_f.pow(2).mean(dim=-1, keepdim=True) + float(rmsnorm_eps))
+        y_bf16.copy_((li_f * rstd * (rmsnorm_weight.float() * float(rmsnorm_scale))).to(y_bf16.dtype))
+        return
+
+    from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+    norm_b = y_bf16 if y_bf16 is not None else torch.empty((T, D), dtype=torch.bfloat16, device=x.device)
+    dum = torch.empty(0, device=x.device)
+    ok_norm = (
+        x.device.type == "musa"
+        and mp31_gemm_musa.rmsnorm_fp8_musa(
+            layer_in.unsqueeze(0), rmsnorm_weight, float(rmsnorm_eps), float(rmsnorm_scale),
+            False, dum, dum, norm_b, False, False, False, dum, False, dum, 0, dum, 0,
+        )
+    )
+    if not ok_norm:
+        li_f = layer_in.float()
+        rstd = torch.rsqrt(li_f.pow(2).mean(dim=-1, keepdim=True) + float(rmsnorm_eps))
+        norm_b.copy_((li_f * rstd * (rmsnorm_weight.float() * float(rmsnorm_scale))).to(torch.bfloat16))
+    q_res = tk_s.per_token_cast(
+        norm_b, "e4m3", 32,
+        use_tma_aligned_col_major_sf=(y_routed_sf is not None or (y_gemm_sf is not None and y_gemm_sf.stride(0) == 1)),
+        round_sf=True,
+        use_packed_ue8m0=True,
+    )
+    y_fp8.copy_(q_res[0])
+    if y_gemm_sf is not None:
+        y_gemm_sf.copy_(q_res[1].view(y_gemm_sf.dtype).reshape_as(y_gemm_sf))
+    if y_routed_sf is not None:
+        y_routed_sf.copy_(q_res[1].view(y_routed_sf.dtype).reshape_as(y_routed_sf))
 # ---------------------------------------------------------------------------------------------
 # T13k3: the four ``*_mqa_logits`` entries + their three schedule-metadata producers.
 #

@@ -203,11 +203,19 @@ def map_lookup_tl(force_topk: int, mode: str = "by_key", value_dtype: torch.dtyp
             inb = (q >= 0) & (q < value.shape[1])
             got = value.gather(1, q.clamp(0, value.shape[1] - 1))
         else:
-            eq = _int64(key) == q  # [rows, width], one match per row: fold it one column at a time
-            inb = eq.any(1, keepdim=True)
-            got = torch.full((eq.shape[0], 1), float("-inf"), dtype=value.dtype, device=value.device)
-            for j in range(eq.shape[1]):
-                got = torch.where(eq[:, j:j + 1], value[:, j:j + 1], got)
+            eq = _int64(key) == q  # [rows, width], last matching column wins
+            if eq.shape[1] == 0:
+                inb = torch.zeros((eq.shape[0], 1), dtype=torch.bool, device=value.device)
+                got = torch.empty((eq.shape[0], 1), dtype=value.dtype, device=value.device)
+            else:
+                inb = eq.any(dim=1, keepdim=True)
+                cols = torch.arange(eq.shape[1], device=value.device, dtype=torch.int64).unsqueeze(0)
+                idx_col = (
+                    torch.where(eq, cols, torch.zeros((1, 1), dtype=torch.int64, device=value.device))
+                    .max(dim=1, keepdim=True)
+                    .values
+                )
+                got = value.gather(1, idx_col)
         oob = float("-inf") if value.dtype.is_floating_point else -1  # cuda/sampler.py:102
         _write(out, torch.where(inb, got, torch.full_like(got, oob)))
 

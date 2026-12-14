@@ -204,4 +204,10 @@ def install_shims(*, force: bool = False) -> dict[str, str]:
         tile_kernels_mhc_shim.register(sys.modules[__name__], force=True)
     except ImportError:
         logger.info("patch_imports: T11b tile_kernels_mhc_shim absent")
+    try:
+        from deepinfer.musa_ops import musa_graph_patch
+
+        musa_graph_patch.install()
+    except ImportError:
+        logger.info("patch_imports: musa_graph_patch absent")
     return dict(_SHIMS)

@@ -34,7 +34,11 @@ def _musart():
     if _MUSA_RT is None:
         rt = ctypes.CDLL(os.environ.get("MUSA_HOME", "/usr/local/musa") + "/lib/libmusart.so")
         rt.musaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+        rt.musaHostRegister.restype = ctypes.c_int
         rt.musaHostUnregister.argtypes = [ctypes.c_void_p]
+        rt.musaHostUnregister.restype = ctypes.c_int
+        rt.musaGetLastError.argtypes = []
+        rt.musaGetLastError.restype = ctypes.c_int
         _MUSA_RT = rt
     return _MUSA_RT
 
@@ -43,7 +47,7 @@ class PlatformMusa(Platform):
     enum = PlatformEnum.MUSA
     is_gpu = True
     tilelang_ops_backend = "musa"
-    fused_mega_mhc = False  # deep_gemm.mega_mhc has no MUSA kernel; use hc_post + _hc_pre
+    fused_mega_mhc = os.environ.get("DEEPINFER_MUSA_MEGA_MHC", "1") != "0"
     fused_mega_moe = False  # deep_gemm.*_mega_moe has no MUSA kernel; use the grouped-GEMM path
     distributed_backend = "mccl"
 
@@ -103,6 +107,7 @@ class PlatformMusa(Platform):
             return True
         rc = _musart().musaHostRegister(ctypes.c_void_p(tensor.data_ptr()), tensor.nbytes, 0)
         if rc != 0:
+            _musart().musaGetLastError()
             logging.getLogger(__name__).warning("musaHostRegister rc=%d nbytes=%d; keep pageable", rc, tensor.nbytes)
             return False
         self._pinned.add(tensor.data_ptr())
@@ -112,6 +117,7 @@ class PlatformMusa(Platform):
             return False
         rc = _musart().musaHostUnregister(ctypes.c_void_p(ptr))
         if rc != 0:
+            _musart().musaGetLastError()
             logging.getLogger(__name__).warning("musaHostUnregister rc=%d ptr=0x%x", rc, ptr)
             return False
         self._pinned.discard(ptr)

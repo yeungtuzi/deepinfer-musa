@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 import sys
 from types import ModuleType
 from typing import Any, Optional
@@ -20,7 +21,16 @@ def _sinkhorn_body(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
     return y
 
 
-def _sinkhorn(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
+def _sinkhorn(x: torch.Tensor, repeat: int, eps: float, out_buf: torch.Tensor | None = None) -> torch.Tensor:
+    if x.device.type == "musa" and x.ndim == 3 and x.shape[1] == x.shape[2]:
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+        from deepinfer.musa_ops.kernels.mhc_triton_musa import mhc_sinkhorn_triton
+
+        target = out_buf if (out_buf is not None and out_buf.shape == x.shape and out_buf.device == x.device) else torch.empty(x.shape, dtype=torch.float32, device=x.device)
+        if os.environ.get("DEEPINFER_MUSA_FAST_MHC", "1") != "0" and mp31_gemm_musa.mhc_sinkhorn_musa(x, target, repeat, eps):
+            return target
+        if mhc_sinkhorn_triton(x, target, repeat, eps):
+            return target
     if x.device.type == "musa":
         cur = torch.musa.current_stream(x.device)
         dflt = torch.musa.default_stream(x.device)
@@ -29,8 +39,15 @@ def _sinkhorn(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:
             with torch.musa.stream(dflt):
                 out = _sinkhorn_body(x, repeat, eps)
             cur.wait_stream(dflt)
+            if out_buf is not None:
+                out_buf.copy_(out)
+                return out_buf
             return out
-    return _sinkhorn_body(x, repeat, eps)
+    out = _sinkhorn_body(x, repeat, eps)
+    if out_buf is not None:
+        out_buf.copy_(out)
+        return out_buf
+    return out
 
 
 def _split_mixes(
@@ -71,12 +88,23 @@ def mhc_reduce_partials_and_rmsnorm_fwd(
 ) -> None:
     if out.shape[0] == 0:
         return
+    if out.device.type == "musa":
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+        from deepinfer.musa_ops.kernels.mhc_triton_musa import mhc_reduce_partials_and_rmsnorm_triton
+
+        if os.environ.get("DEEPINFER_MUSA_FAST_MHC", "1") != "0" and mp31_gemm_musa.mhc_reduce_rmsnorm_musa(
+            out_mul_splitted, sqrsum_splitted, out_mul, sqrsum, out, rms_group_size, rms_eps, n_splits
+        ):
+            return
+        if mhc_reduce_partials_and_rmsnorm_triton(out_mul_splitted, sqrsum_splitted, out_mul, sqrsum, out, rms_group_size, rms_eps, n_splits):
+            return
     sq = sqrsum_splitted[:n_splits].float().sum(dim=0)
     mul = out_mul_splitted[:n_splits].float().sum(dim=0)
     sqrsum.copy_(sq)
     out_mul.copy_(mul)
     rstd = torch.rsqrt(sq / float(rms_group_size) + float(rms_eps))
-    out.copy_((mul * rstd.unsqueeze(-1)).sum(dim=-2))
+    scaled = mul * rstd.unsqueeze(-1)
+    out.copy_(scaled if mul.ndim == 2 else scaled.sum(dim=-2))
 
 
 def mhc_post_fwd(
@@ -85,8 +113,18 @@ def mhc_post_fwd(
     if residual.numel() == 0:
         res = torch.empty_like(residual)
     else:
-        term2 = torch.matmul(comb_res_mix.float().transpose(-1, -2), residual.float())
-        res = (x.float().unsqueeze(-2) * post_layer_mix.float() + term2).to(residual.dtype)
+        if residual.device.type == "musa" and os.environ.get("DEEPINFER_MUSA_FAST_MHC", "1") != "0":
+            from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+            fast = mp31_gemm_musa.mhc_post_fwd_musa(x, residual, post_layer_mix, comb_res_mix, out=out)
+            if fast is not None:
+                return fast
+        cr = comb_res_mix if comb_res_mix.dtype == torch.float32 else comb_res_mix.float()
+        pm = post_layer_mix if post_layer_mix.dtype == torch.float32 else post_layer_mix.float()
+        if pm.ndim == x.ndim:
+            pm = pm.unsqueeze(-1)
+        term2 = torch.matmul(cr.transpose(-1, -2), residual.float())
+        res = (x.float().unsqueeze(-2) * pm + term2).to(residual.dtype)
     if out is not None:
         out.copy_(res)
         return out
@@ -95,7 +133,13 @@ def mhc_post_fwd(
 
 def mhc_pre_apply_mix_fwd(x: torch.Tensor, mix: torch.Tensor, o: torch.Tensor) -> None:
     if x.shape[0] > 0:
-        o.copy_((x.float() * mix.float().unsqueeze(-1)).sum(dim=-2).to(o.dtype))
+        if x.device.type == "musa" and os.environ.get("DEEPINFER_MUSA_FAST_MHC", "1") != "0":
+            from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+            if mp31_gemm_musa.mhc_pre_apply_mix_musa(x, mix, o):
+                return
+        mf = mix if mix.dtype == torch.float32 else mix.float()
+        o.copy_((x.float() * mf.unsqueeze(-1)).sum(dim=-2).to(o.dtype))
 
 
 def mhc_pre_split_mixes_fwd(
@@ -110,6 +154,18 @@ def mhc_pre_split_mixes_fwd(
 ) -> None:
     if input_mixes.shape[0] == 0:
         return
+    if input_mixes.device.type == "musa":
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+        from deepinfer.musa_ops.kernels.mhc_triton_musa import mhc_pre_split_mixes_triton
+
+        if os.environ.get("DEEPINFER_MUSA_FAST_MHC", "1") != "0" and mp31_gemm_musa.mhc_pre_split_mixes_musa(
+            input_mixes, mhc_scale, mhc_base, pre_layer_mix, post_layer_mix, comb_res_mix, mhc_post_mult_value, mhc_pre_eps
+        ):
+            return
+        if mhc_pre_split_mixes_triton(
+            input_mixes, mhc_scale, mhc_base, pre_layer_mix, post_layer_mix, comb_res_mix, mhc_post_mult_value, mhc_pre_eps
+        ):
+            return
     pre, post, comb = _split_mixes(input_mixes.float(), mhc_scale, mhc_base, pre_layer_mix.shape[-1], mhc_post_mult_value, mhc_pre_eps)
     pre_layer_mix.copy_(pre)
     post_layer_mix.copy_(post)
@@ -118,7 +174,7 @@ def mhc_pre_split_mixes_fwd(
 
 def mhc_sinkhorn_fwd(comb_res_mix: torch.Tensor, comb_res_mix_out: torch.Tensor, repeat: int, eps: float) -> None:
     if comb_res_mix.shape[0] > 0:
-        comb_res_mix_out.copy_(_sinkhorn(comb_res_mix, repeat, eps))
+        _sinkhorn(comb_res_mix, repeat, eps, out_buf=comb_res_mix_out)
 
 
 def mhc_pre_big_fuse_fwd(

@@ -252,7 +252,7 @@ def test_get_accept_result_interface(golden_on, rows_per_req):
         assert got_tok.cpu().tolist() == candidate.cpu().tolist()
 
 
-@pytest.mark.parametrize("mode,rows,width", [("by_key", 256, 8), ("by_index", 256, 8), ("by_index", 5, 64)])
+@pytest.mark.parametrize("mode,rows,width", [("by_key", 256, 8), ("by_key", 4, 4096), ("by_index", 256, 8), ("by_index", 5, 64)])
 @pytest.mark.parametrize("seed", [20261214, 4242])
 def test_map_lookup(mode, rows, width, seed):
     key = _i32((rows, width), 0, 1000, seed) if mode == "by_key" else None

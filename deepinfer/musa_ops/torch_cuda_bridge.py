@@ -48,6 +48,16 @@ def _cuda_graph_cls():
             """No-op: MUSAGraph instantiates at ``capture_end``."""
     return CUDAGraph
 
+
+def _cuda_graph_ctx(cuda_graph, pool=None, stream=None, capture_error_mode: str = "global"):
+    """Unwrap ``CUDAGraph._graph`` and flush ``stream`` before entering ``torch.musa.graph``."""
+    import torch
+
+    raw = getattr(cuda_graph, "_graph", cuda_graph)
+    if stream is not None:
+        stream.synchronize()
+    return torch.musa.graph(raw, pool=pool, stream=stream, capture_error_mode=capture_error_mode)
+
 class _CudartProxy:
     """cudaHost* -> PlatformMusa pin/unpin (PRB-15 ctypes); all else AttributeError."""
     def __getattr__(self, name):
@@ -299,56 +309,50 @@ class _MusaTorchModule(types.ModuleType):
     """`torch` module whose device-typed defaults treat "cuda" as MUSA (T12a).
 
     The runtime writes `device="cuda"` at ~450 allocation sites; on a MUSA build that string reaches
-    C10 as a CUDA device, which has no kernels. Rewriting those sites is the porting work this bridge
-    stands in for, so the rewrite happens once at the module boundary: set_default_device and the
-    torch.musa namespace stay untouched.
+    C10 as a CUDA device, which has no kernels. Pre-binding factories directly into ``__dict__`` during
+    :func:`install_cuda_defaults` (plus ``__getattr__`` lazy caching for late-imported attributes) avoids
+    both the Python ``__getattribute__`` tax and hot-path ``inspect.signature`` calls under relaxed GIL.
     """
 
     _CACHE: dict[str, object] = {}
 
-    def __getattribute__(self, name: str) -> object:
-        value = types.ModuleType.__getattribute__(self, name)
-        if name.startswith("_") or name in ("device", "musa", "nn", "autograd", "set_default_device"):
-            return value
-        # Only factories that take a `device` kwarg: classes (Tensor, dtype objects, ...), namespaces
-        # and non-device functions must stay the exact objects third-party code type-checks against.
-        if not _takes_device(value):
-            return value
-        if getattr(value, "__deepinfer_cuda_defaults__", False):
-            return value
-        # `torch.zeros` can surface as a C builtin that refuses attribute assignment, so the wrapper
-        # is cached per name instead of being flagged on the object itself.
-        cached = _MusaTorchModule._CACHE.get(name)
-        if cached is None or getattr(cached, "__wrapped__", None) is not value:
-            cached = _cuda_default_wrapper(value)
-            cached.__wrapped__ = value
-            _MusaTorchModule._CACHE[name] = cached
-        return cached
-
-    # The wrapper above makes every attribute read run ``inspect.signature`` on the torch object. On the
-    # MUSA build that lands in ``PyThreadState_Get`` with the GIL released (SIGSEGV in
-    # ``inspect._signature_from_builtin``, T13Y gate t13z5), so the common factories are bound as
-    # class attributes once, under the GIL, and never go through ``__getattribute__`` again.
-    _PREBOUND = (
-        "arange", "empty", "empty_like", "full", "full_like", "linspace", "ones", "ones_like", "rand", "randint",
-        "randn", "tensor", "zeros", "zeros_like", "from_numpy", "as_tensor", "scalar_tensor", "eye", "logspace",
-        "randperm",
-    )
+    def __getattr__(self, name: str) -> object:
+        value = getattr(_TORCH_MODULE, name)
+        if (
+            not name.startswith("_")
+            and name not in ("device", "musa", "nn", "autograd", "set_default_device")
+            and _takes_device(value)
+            and not getattr(value, "__deepinfer_cuda_defaults__", False)
+        ):
+            cached = _MusaTorchModule._CACHE.get(name)
+            if cached is None or getattr(cached, "__wrapped__", None) is not value:
+                cached = _cuda_default_wrapper(value)
+                cached.__wrapped__ = value
+                _MusaTorchModule._CACHE[name] = cached
+            resolved = cached
+        else:
+            resolved = value
+        self.__dict__[name] = resolved
+        return resolved
 
     def prebind_factories(self) -> None:
-        """Bind the wrapped common factories as attributes (runs under the GIL, once per install)."""
-        for _name in self._PREBOUND:
-            _obj = self.__dict__.get(_name) or types.ModuleType.__getattribute__(self, _name)
+        """Bind all device-accepting factories in ``__dict__`` once under the GIL."""
+        for _name in list(self.__dict__.keys()):
+            if _name.startswith("_") or _name in ("device", "musa", "nn", "autograd", "set_default_device"):
+                continue
+            _obj = self.__dict__[_name]
             if _takes_device(_obj) and not getattr(_obj, "__deepinfer_cuda_defaults__", False):
-                _wrapped = _cuda_default_wrapper(_obj)
-                _wrapped.__wrapped__ = _obj
-                self._CACHE[_name] = _wrapped
-                self.__dict__[_name] = _wrapped  # found before ``__getattribute__`` runs
+                _cached = self._CACHE.get(_name)
+                if _cached is None or getattr(_cached, "__wrapped__", None) is not _obj:
+                    _cached = _cuda_default_wrapper(_obj)
+                    _cached.__wrapped__ = _obj
+                    self._CACHE[_name] = _cached
+                self.__dict__[_name] = _cached
 
 
 def _takes_device(fn: object) -> bool:
     """True for the torch tensor factories that accept a `device=`/`device` argument."""
-    if not callable(fn):
+    if isinstance(fn, (type, types.ModuleType)) or not callable(fn):
         return False
     try:
         return "device" in inspect.signature(fn).parameters
@@ -564,7 +568,7 @@ def install() -> list[str]:
             raise RuntimeError("torch_cuda_bridge.install(): torch.musa unavailable")
         patched = _apply(
             CUDAGraph=_cuda_graph_cls(),
-            graph=torch.musa.graph,
+            graph=_cuda_graph_ctx,
             is_current_stream_capturing=torch.musa.is_current_stream_capturing,
             cudart=_cudart_proxy,
             get_sync_debug_mode=_sync_mode(record=False),

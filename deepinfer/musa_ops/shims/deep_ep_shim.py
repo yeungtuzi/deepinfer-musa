@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
+import os
 
 import torch
 import torch.distributed as dist
@@ -131,6 +133,27 @@ class EPBuffer:
         self.group, self.hidden, self.num_topk = group, hidden, num_topk
         self.num_bytes = 0  # the shim allocates no symmetric buffer
         self.num_local_experts = 0
+        self._scratch: dict[tuple, torch.Tensor] = {}
+        self._pinned_scratch: set[tuple] = set()
+        self._t_buf: torch.Tensor | None = None
+        self._seen_layer_ptrs: set[int] = set()
+        self._cached_step_tmax: int | None = None
+
+    def _get_scratch(self, key: tuple, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        capturing = (device.type == "musa" and hasattr(torch, "musa") and torch.musa.is_current_stream_capturing())
+        buf = self._scratch.get(key)
+        if buf is not None and buf.device == device and tuple(buf.shape) == tuple(shape) and buf.dtype == dtype:
+            if capturing:
+                self._pinned_scratch.add(key)
+            return buf
+        if len(self._scratch) >= 256:
+            for k in [k for k in self._scratch if k not in self._pinned_scratch]:
+                self._scratch.pop(k, None)
+        buf = torch.empty(shape, dtype=dtype, device=device)
+        self._scratch[key] = buf
+        if capturing:
+            self._pinned_scratch.add(key)
+        return buf
 
     @staticmethod
     def get_buffer_size_hint(**kwargs) -> int:
@@ -145,20 +168,25 @@ class EPBuffer:
     def destroy(self) -> None:
         self.num_local_experts = 0
         self.group = None
+        self._scratch.clear()
+        self._pinned_scratch.clear()
+        self._t_buf = None
+        self._seen_layer_ptrs.clear()
+        self._cached_step_tmax = None
 
     def dispatch(self, x, num_sms: int = 0, topk_idx=None, topk_weights=None,
                  cumulative_local_expert_recv_stats=None, num_experts: int | None = None,
                  num_max_tokens_per_rank=None, expert_alignment: int = 1, previous_event=None,
                  async_with_compute_stream: bool = False, allocate_on_comm_stream: bool = False,
-                 do_handle_copy: bool = False, do_cpu_sync: bool = False, do_expand: bool = True,
+                 do_handle_copy: bool = False, do_cpu_sync: bool | None = None, do_expand: bool = True,
                  use_tma_aligned_col_major_sf: bool = True, defer_epilogue: bool = False) -> EventOverlap:
         return EventOverlap(lambda: self._dispatch(
-            x, None if topk_idx is None else topk_idx.to(torch.int64),
-            None if topk_weights is None else topk_weights.clone(),
-            num_experts or 0, cumulative_local_expert_recv_stats, do_expand))
+            x, topk_idx, topk_weights,
+            num_experts or 0, cumulative_local_expert_recv_stats, do_expand, do_cpu_sync))
 
-    def _dispatch(self, x, idx, weights, num_experts, stats, do_expand: bool = True):
+    def _dispatch(self, x, idx, weights, num_experts, stats, do_expand: bool = True, do_cpu_sync: bool | None = None):
         """Route each valid token slot to its expert owner rank, preserving exact dtypes and scales."""
+        explicit_no_sync = (do_cpu_sync is False)
         world, rank = _size(self.group), _rank(self.group)
         is_tuple = isinstance(x, tuple)
         payload = x[0] if is_tuple else x
@@ -173,7 +201,7 @@ class EPBuffer:
         topk = int(idx.shape[-1])
 
         if world == 1 and not do_expand:
-            flat_exp = idx.reshape(-1)
+            flat_exp = idx.reshape(-1).to(torch.int64)
             valid = (flat_exp >= 0) & (flat_exp < num_experts)
             counts = torch.bincount(flat_exp[valid], minlength=max(n_local, 1)).to(device=device, dtype=torch.int32)
             return self._finish(
@@ -182,8 +210,44 @@ class EPBuffer:
             )
 
         if world > 1:
-            t_all = _all_gather_tensor(torch.tensor([local_t], dtype=torch.int64, device=device), self.group).reshape(world)
-            t_max = int(t_all.max().item())
+            capturing = (device.type == "musa" and hasattr(torch, "musa") and torch.musa.is_current_stream_capturing())
+            cache_tmax_on = os.environ.get("DEEPINFER_MUSA_EP_CACHE_TMAX", "1") != "0"
+            stats_ptr = 0 if stats is None else int(stats.data_ptr())
+            can_reuse = (
+                not capturing
+                and cache_tmax_on
+                and self._cached_step_tmax is not None
+                and stats is not None
+                and explicit_no_sync
+                and stats_ptr not in self._seen_layer_ptrs
+            )
+            if capturing:
+                t_max = local_t
+            elif can_reuse:
+                self._seen_layer_ptrs.add(stats_ptr)
+                t_max = int(self._cached_step_tmax)
+            else:
+                t_buf = self._t_buf
+                if t_buf is None or t_buf.device != device or t_buf.numel() != 2:
+                    t_buf = torch.empty((2,), dtype=torch.int64, device=device)
+                    self._t_buf = t_buf
+                can_cache_req = (
+                    cache_tmax_on
+                    and explicit_no_sync
+                    and stats is not None
+                    and os.environ.get("DEEPINFER_YOCO_PREFILL_TRUNCATION_MODE", "mask") != "compact"
+                )
+                t_buf[0] = local_t
+                t_buf[1] = 0 if can_cache_req else 1
+                dist.all_reduce(t_buf, op=dist.ReduceOp.MAX, group=self.group)
+                t_vals = t_buf.tolist()
+                t_max, any_sync = int(t_vals[0]), int(t_vals[1])
+                if cache_tmax_on and any_sync == 0 and t_max <= 64 and stats is not None:
+                    self._cached_step_tmax = t_max
+                    self._seen_layer_ptrs = {stats_ptr}
+                else:
+                    self._cached_step_tmax = None
+                    self._seen_layer_ptrs.clear()
             if t_max == 0:
                 recv_x = torch.empty((0, *payload.shape[1:]), dtype=payload.dtype, device=device)
                 recv_sf = None if sfs is None else torch.empty((0, *sfs.shape[1:]), dtype=sfs.dtype, device=device)
@@ -196,20 +260,178 @@ class EPBuffer:
                     owned_slots=torch.empty((0,), dtype=torch.int64, device=device),
                     topk=topk, group=self.group, t_max=0, world=world, mine_tok=None,
                 )
-            payload_p = _pad_dim0(payload, t_max, 0)
-            sfs_p = None if sfs is None else _pad_dim0(sfs, t_max, 0)
-            idx_p = _pad_dim0(idx, t_max, -1)
-            w_p = None if weights is None else _pad_dim0(weights, t_max, 0.0)
-            all_x = _all_gather_tensor(payload_p, self.group).reshape(world * t_max, *payload.shape[1:])
-            all_sf = None if sfs_p is None else _all_gather_tensor(sfs_p, self.group).reshape(world * t_max, *sfs.shape[1:])
-            all_idx = _all_gather_tensor(idx_p, self.group).reshape(world * t_max, topk)
-            all_w = None if w_p is None else _all_gather_tensor(w_p, self.group).reshape(world * t_max, topk)
-            del payload_p, sfs_p, idx_p, w_p
+
+            def _align16(n: int) -> int:
+                return (n + 15) & ~15
+
+            def _to_u8_rows(t: torch.Tensor, rows: int, rbytes: int) -> torch.Tensor:
+                if not t.is_contiguous() or (t.ndim > 0 and t.stride(-1) != 1):
+                    tc = torch.empty(t.shape, dtype=t.dtype, device=t.device)
+                    tc.copy_(t)
+                else:
+                    tc = t
+                if tc.dtype.is_floating_point and tc.element_size() == 1:
+                    return tc.view(torch.uint8).reshape(rows, rbytes)
+                return tc.reshape(rows, -1).view(torch.uint8)
+
+            x_bytes = math.prod(payload.shape[1:]) * payload.element_size()
+            sf_bytes = 0 if sfs is None else math.prod(sfs.shape[1:]) * sfs.element_size()
+            idx_bytes = topk * 4  # pack as int32
+            w_bytes = 0 if weights is None else topk * weights.element_size()
+
+            off_x = 0
+            cur = _align16(x_bytes)
+            off_sf = cur
+            if sfs is not None:
+                cur += _align16(sf_bytes)
+            off_idx = cur
+            cur += _align16(idx_bytes)
+            off_w = cur
+            if weights is not None:
+                cur += _align16(w_bytes)
+            row_bytes = cur
+
+            dev_idx = -1 if device.index is None else int(device.index)
+            use_cache = (t_max <= 64 or capturing) and world * t_max * row_bytes <= 32 * 1024 * 1024
+            if use_cache:
+                send_slab = self._get_scratch(("send", t_max, row_bytes, dev_idx), (t_max, row_bytes), torch.uint8, device)
+                recv_slab = self._get_scratch(("recv", world, t_max, row_bytes, dev_idx), (world, t_max, row_bytes), torch.uint8, device)
+            else:
+                send_slab = torch.empty((t_max, row_bytes), dtype=torch.uint8, device=device)
+                recv_slab = torch.empty((world, t_max, row_bytes), dtype=torch.uint8, device=device)
+
+            if device.type == "musa" and n_local <= 512:
+                from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+                if mp31_gemm_musa.is_available() and mp31_gemm_musa.ep_pack_slab_musa(
+                    payload if local_t > 0 else None, x_bytes,
+                    sfs if local_t > 0 else None, sf_bytes,
+                    idx, topk,
+                    weights if local_t > 0 else None, w_bytes,
+                    send_slab, row_bytes,
+                    off_x, off_sf, off_idx, off_w,
+                    local_t, t_max,
+                ):
+                    dist.all_gather_into_tensor(recv_slab, send_slab, group=self.group)
+                    n_tok = world * t_max
+                    n_slots = n_tok * topk
+                    counts = torch.empty((max(n_local, 1),), dtype=torch.int32, device=device)
+                    if n_slots <= 4096:
+                        tot_buf = self._get_scratch(("ep_tot", dev_idx), (1,), torch.int32, device)
+                        ms_buf = self._get_scratch(("ep_ms", n_slots, dev_idx), (n_slots,), torch.int64, device)
+                        mt_buf = self._get_scratch(("ep_mt", n_slots, dev_idx), (n_slots,), torch.int64, device)
+                        blk_tmp = None
+                    else:
+                        tot_buf = torch.empty((1,), dtype=torch.int32, device=device)
+                        ms_buf = torch.empty((n_slots,), dtype=torch.int64, device=device)
+                        mt_buf = torch.empty((n_slots,), dtype=torch.int64, device=device)
+                        blk_tmp = torch.empty((256 * n_local,), dtype=torch.int32, device=device)
+                    zero_sync = ((explicit_no_sync and n_slots <= 512) or (capturing and n_slots <= 4096)) and os.environ.get("DEEPINFER_MUSA_EP_ZERO_SYNC", "1") != "0"
+                    if n_slots > 0 and mp31_gemm_musa.ep_route_plan_musa(
+                        recv_slab, off_idx, row_bytes,
+                        n_tok, topk, rank, n_local, num_experts,
+                        counts, tot_buf, blk_tmp, ms_buf, mt_buf,
+                        fill_tail=zero_sync,
+                    ):
+                        if zero_sync:
+                            rx_buf = self._get_scratch(("ep_rx", n_slots, tuple(payload.shape[1:]), payload.dtype, dev_idx), (n_slots, *payload.shape[1:]), payload.dtype, device)
+                            rsf_buf = None if sfs is None else self._get_scratch(("ep_rsf", n_slots, tuple(sfs.shape[1:]), sfs.dtype, dev_idx), (n_slots, *sfs.shape[1:]), sfs.dtype, device)
+                            rw_buf = None if weights is None else self._get_scratch(("ep_rw", n_slots, weights.dtype, dev_idx), (n_slots,), weights.dtype, device)
+                            if not mp31_gemm_musa.ep_gather_from_slab_musa(
+                                recv_slab, row_bytes,
+                                off_x, x_bytes, off_sf, sf_bytes, off_w, w_bytes, topk,
+                                ms_buf, mt_buf, rx_buf, rsf_buf, rw_buf, n_slots, total_mine_dev=tot_buf,
+                            ):
+                                raise RuntimeError("mp31_ep_gather_from_slab zero-sync unexpected fallback")
+                            # Return fresh Tensor view wrappers so caller `.data = torch.Tensor()` releases
+                            # never detach scratch storage from self._scratch.
+                            recv_x = rx_buf.view_as(rx_buf)
+                            recv_sf = None if rsf_buf is None else rsf_buf.view_as(rsf_buf)
+                            recv_w = None if rw_buf is None else rw_buf.view_as(rw_buf)
+                            mine_slots = ms_buf.view_as(ms_buf)
+                            mine_tok = mt_buf.view_as(mt_buf)
+                        else:
+                            total_mine = int(tot_buf.item())
+                            if total_mine == 0:
+                                recv_x = torch.empty((0, *payload.shape[1:]), dtype=payload.dtype, device=device)
+                                recv_sf = None if sfs is None else torch.empty((0, *sfs.shape[1:]), dtype=sfs.dtype, device=device)
+                                recv_w = None if weights is None else torch.empty((0,), dtype=weights.dtype, device=device)
+                                mine_tok = torch.empty((0,), dtype=torch.int64, device=device)
+                                mine_slots = torch.empty((0,), dtype=torch.int64, device=device)
+                            else:
+                                mine_slots = ms_buf[:total_mine].clone() if n_slots <= 4096 else ms_buf[:total_mine]
+                                mine_tok = mt_buf[:total_mine].clone() if n_slots <= 4096 else mt_buf[:total_mine]
+                                recv_x = torch.empty((total_mine, *payload.shape[1:]), dtype=payload.dtype, device=device)
+                                recv_sf = None if sfs is None else torch.empty((total_mine, *sfs.shape[1:]), dtype=sfs.dtype, device=device)
+                                recv_w = None if weights is None else torch.empty((total_mine,), dtype=weights.dtype, device=device)
+                                if not mp31_gemm_musa.ep_gather_from_slab_musa(
+                                    recv_slab, row_bytes,
+                                    off_x, x_bytes, off_sf, sf_bytes, off_w, w_bytes, topk,
+                                    mine_slots, mine_tok, recv_x, recv_sf, recv_w, total_mine,
+                                ):
+                                    raise RuntimeError("mp31_ep_gather_from_slab unexpected fallback")
+                        if not use_cache:
+                            del send_slab, recv_slab
+                        out = (recv_x, recv_sf) if is_tuple else recv_x
+                        return self._finish(
+                            out, None, recv_w, counts, stats, local_t,
+                            slot_owner=None, owned_slots=mine_slots, topk=topk,
+                            group=self.group, t_max=t_max, world=world, mine_tok=mine_tok,
+                        )
+
+            if local_t < t_max:
+                send_slab[local_t:].zero_()
+                send_slab[local_t:, off_idx : off_idx + idx_bytes].fill_(0xFF)
+            if local_t > 0:
+                if x_bytes > 0:
+                    send_slab[:local_t, off_x : off_x + x_bytes].copy_(_to_u8_rows(payload, local_t, x_bytes))
+                if sfs is not None and sf_bytes > 0:
+                    send_slab[:local_t, off_sf : off_sf + sf_bytes].copy_(_to_u8_rows(sfs, local_t, sf_bytes))
+                if idx_bytes > 0:
+                    send_slab[:local_t, off_idx : off_idx + idx_bytes].copy_(
+                        idx.to(torch.int32).contiguous().view(torch.uint8).reshape(local_t, idx_bytes)
+                    )
+                if weights is not None and w_bytes > 0:
+                    send_slab[:local_t, off_w : off_w + w_bytes].copy_(_to_u8_rows(weights, local_t, w_bytes))
+
+            dist.all_gather_into_tensor(recv_slab, send_slab, group=self.group)
+            flat_recv = recv_slab.reshape(world * t_max, row_bytes)
+            all_x = (
+                flat_recv[:, off_x : off_x + x_bytes]
+                .contiguous()
+                .view(payload.dtype)
+                .reshape(world * t_max, *payload.shape[1:])
+            )
+            all_sf = (
+                None
+                if sfs is None
+                else flat_recv[:, off_sf : off_sf + sf_bytes]
+                .contiguous()
+                .view(sfs.dtype)
+                .reshape(world * t_max, *sfs.shape[1:])
+            )
+            all_idx = (
+                flat_recv[:, off_idx : off_idx + idx_bytes]
+                .contiguous()
+                .view(torch.int32)
+                .reshape(world * t_max, topk)
+                .to(torch.int64)
+            )
+            all_w = (
+                None
+                if weights is None
+                else flat_recv[:, off_w : off_w + w_bytes]
+                .contiguous()
+                .view(weights.dtype)
+                .reshape(world * t_max, topk)
+            )
+            if not use_cache:
+                del send_slab, recv_slab, flat_recv
         else:
             t_max = local_t
             all_x = payload
             all_sf = None if sfs is None else sfs.contiguous()
-            all_idx = idx
+            all_idx = idx.to(torch.int64)
             all_w = weights
 
         flat_exp = all_idx.reshape(-1)
@@ -271,20 +493,102 @@ class EPBuffer:
                     partial.index_add_(0, handle.mine_tok, x.float())
                 out = partial + bias.float() if bias is not None else partial
                 return out.to(x.dtype), None
-            partial_all = torch.zeros((handle.world * handle.t_max, *x.shape[1:]), dtype=torch.float32, device=x.device)
-            if x.shape[0] > 0:
-                partial_all.index_add_(0, handle.mine_tok, x.float())
-            my_out = torch.empty((handle.t_max, *x.shape[1:]), dtype=torch.float32, device=x.device)
+            dev_idx = -1 if x.device.index is None else int(x.device.index)
+            if (
+                os.environ.get("DEEPINFER_MUSA_EP_BF16_COMBINE", "1") != "0"
+                and x.device.type == "musa"
+                and handle.world * handle.t_max > 64
+                and x.dtype == torch.bfloat16
+                and x.ndim == 2
+            ):
+                from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+                n_tot = handle.world * handle.t_max
+                use_bf16_cache = n_tot * int(x.shape[1]) * 4 <= 256 * 1024 * 1024
+                if use_bf16_cache:
+                    partial_f32 = self._get_scratch(("comb_pf32", n_tot, int(x.shape[1]), dev_idx), (n_tot, *x.shape[1:]), torch.float32, x.device)
+                    partial_bf16 = self._get_scratch(("comb_pbf16", n_tot, int(x.shape[1]), dev_idx), (n_tot, *x.shape[1:]), torch.bfloat16, x.device)
+                else:
+                    partial_f32 = torch.empty((n_tot, *x.shape[1:]), dtype=torch.float32, device=x.device)
+                    partial_bf16 = torch.empty((n_tot, *x.shape[1:]), dtype=torch.bfloat16, device=x.device)
+                if mp31_gemm_musa.ep_combine_scatter_add_bf16_large_musa(x, handle.mine_tok, partial_f32, partial_bf16):
+                    if not use_bf16_cache:
+                        del partial_f32
+                    my_out_bf16 = torch.empty((handle.t_max, *x.shape[1:]), dtype=torch.bfloat16, device=x.device)
+                    dist.reduce_scatter_tensor(
+                        my_out_bf16,
+                        partial_bf16.view(handle.world, handle.t_max, *x.shape[1:]),
+                        op=dist.ReduceOp.SUM,
+                        group=handle.group,
+                    )
+                    if not use_bf16_cache:
+                        del partial_bf16
+                    if n == 0:
+                        return x.new_empty((0, *x.shape[1:])), None
+                    my_slice = my_out_bf16[:n]
+                    out_fast = torch.empty((n, x.shape[1]), dtype=torch.bfloat16, device=x.device)
+                    if mp31_gemm_musa.ep_combine_finalize_bf16_musa(my_slice, bias, out_fast):
+                        return out_fast, None
+                    res = (my_slice.float() + bias.float()).to(x.dtype) if bias is not None else my_slice
+                    return (res.clone() if res.data_ptr() == my_out_bf16.data_ptr() else res), None
+                if not use_bf16_cache:
+                    del partial_f32, partial_bf16
+
+            comb_bytes = handle.world * handle.t_max * math.prod(x.shape[1:]) * 4
+            use_cache = handle.t_max <= 64 and comb_bytes <= 32 * 1024 * 1024
+            if use_cache:
+                partial_all = self._get_scratch(
+                    ("comb_all", handle.world, handle.t_max, tuple(x.shape[1:]), dev_idx),
+                    (handle.world * handle.t_max, *x.shape[1:]),
+                    torch.float32,
+                    x.device,
+                )
+                my_out = self._get_scratch(
+                    ("comb_out", handle.t_max, tuple(x.shape[1:]), dev_idx),
+                    (handle.t_max, *x.shape[1:]),
+                    torch.float32,
+                    x.device,
+                )
+            else:
+                partial_all = torch.empty((handle.world * handle.t_max, *x.shape[1:]), dtype=torch.float32, device=x.device)
+                my_out = torch.empty((handle.t_max, *x.shape[1:]), dtype=torch.float32, device=x.device)
+
+            used_fast_scatter = False
+            if x.device.type == "musa" and handle.world * handle.t_max <= 64 and x.dtype == torch.bfloat16 and x.ndim == 2:
+                from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+                used_fast_scatter = mp31_gemm_musa.ep_combine_scatter_add_f32_musa(x, handle.mine_tok, partial_all)
+            if not used_fast_scatter:
+                partial_all.zero_()
+                if x.shape[0] > 0:
+                    valid_m = (handle.mine_tok >= 0) & (handle.mine_tok < partial_all.shape[0])
+                    if valid_m.all():
+                        partial_all.index_add_(0, handle.mine_tok, x.float())
+                    elif valid_m.any():
+                        partial_all.index_add_(0, handle.mine_tok[valid_m], x[valid_m].float())
+
             dist.reduce_scatter_tensor(
                 my_out,
                 partial_all.view(handle.world, handle.t_max, *x.shape[1:]),
                 op=dist.ReduceOp.SUM,
                 group=handle.group,
             )
-            del partial_all
-            my_out = my_out[:n]
-            out = my_out + bias.float() if bias is not None else my_out
-            return out.to(x.dtype), None
+            if not use_cache:
+                del partial_all
+            if n == 0:
+                return x.new_empty((0, *x.shape[1:])), None
+            my_slice = my_out[:n]
+            if my_slice.device.type == "musa" and x.dtype == torch.bfloat16 and x.ndim == 2:
+                from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+                out_fast = torch.empty((n, x.shape[1]), dtype=torch.bfloat16, device=x.device)
+                if mp31_gemm_musa.ep_combine_finalize_bf16_musa(my_slice, bias, out_fast):
+                    return out_fast, None
+            res = my_slice + bias.float() if bias is not None else my_slice
+            out = res.to(x.dtype)
+            if out.data_ptr() == my_out.data_ptr():
+                out = out.clone()
+            return out, None
 
         return EventOverlap(_combine)
 

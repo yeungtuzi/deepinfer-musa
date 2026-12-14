@@ -339,7 +339,14 @@ def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0, *, dim: in
     if T == 0:
         w_out = _resolve_out_width(max_seqlen_k, 0, "max_seqlen_k")
         return torch.empty((0, w_out), dtype=torch.bfloat16, device=q_bf.device)
-    ks_min, ks_max, klen_max = [int(v) for v in torch.stack([ks[:T].min(), ks[:T].max(), (ke[:T] - ks[:T]).max()]).tolist()]
+    ks_min, ks_max, klen_max = [
+        int(v)
+        for v in torch.stack([
+            ks[:T].min(dim=0).values,
+            ks[:T].max(dim=0).values,
+            (ke[:T] - ks[:T]).max(dim=0).values,
+        ]).tolist()
+    ]
     w_out = _resolve_out_width(max_seqlen_k, max(0, klen_max), "max_seqlen_k")
     if w_out == 0:
         return torch.empty((T, 0), dtype=torch.bfloat16, device=q_bf.device)
@@ -407,7 +414,12 @@ def fp8_fp4_paged_mqa_logits(q, kv_cache, weights, context_lens, block_tables, s
     D = _infer_dim(q, None, dim)
     q_bf, w, T, _ = _prepare_q_w(q, weights, D)
     lens = context_lens.reshape(-1)
-    klen_max = int(lens[:T].max().item()) if T else 0
+    capturing = (q_bf.device.type == "musa" and hasattr(torch, "musa") and torch.musa.is_current_stream_capturing())
+    if capturing:
+        bt_max = int(block_tables.shape[1]) * int(kv_cache.shape[1])
+        klen_max = min(int(max_context_len), bt_max) if (max_context_len is not None and int(max_context_len) > 0) else bt_max
+    else:
+        klen_max = int(lens[:T].max(dim=0).values.item()) if T else 0
     w_out = _resolve_out_width(max_context_len, max(0, klen_max), "max_context_len")
     if T == 0 or w_out == 0:
         return torch.empty((T, w_out), dtype=torch.bfloat16, device=q_bf.device)

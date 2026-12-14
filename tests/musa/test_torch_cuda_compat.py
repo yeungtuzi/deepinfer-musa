@@ -95,3 +95,18 @@ def test_import_worker_base_or_skip(bridge):
         importlib.import_module("deepinfer.worker.base")
     except ImportError as exc:
         pytest.skip(f"needs unavailable extension: {exc}")
+
+
+def test_torch_module_no_hot_inspect_signature(bridge, monkeypatch):
+    import inspect
+    import torch
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("hot inspect.signature called during torch attribute access")
+
+    monkeypatch.setattr(inspect, "signature", _boom)
+    for attr in ("zeros", "empty", "arange", "cat", "where", "rsqrt", "bmm", "bfloat16", "float32", "Tensor"):
+        assert getattr(torch, attr) is not None
+    t0 = torch.zeros(2, device="cuda")
+    t1 = torch.empty(2, device=torch.device("cuda:0"))
+    assert t0.device.type == "musa" and t1.device.type == "musa"

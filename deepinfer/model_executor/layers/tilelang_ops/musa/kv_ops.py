@@ -1,5 +1,6 @@
-"""MUSA pure-PyTorch implementations for PRB-09 #2, #3, #5."""
+"""MUSA pure-PyTorch and MP31 `.mu` implementations for PRB-09 #2, #3, #5."""
 
+import os
 from typing import Any
 
 import torch
@@ -20,6 +21,11 @@ def _scatter_slots(
     values: torch.Tensor,
     block_size: int,
 ) -> None:
+    if cache.device.type == "musa":
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.scatter_slots_musa(cache, slots, values, block_size):
+            return
     idx = torch.nonzero(slots >= 0, as_tuple=False).reshape(-1)
     if idx.numel() == 0:
         return
@@ -144,19 +150,49 @@ def load_paged_kv_cache_tl(
     ) -> None:
         if load_segments.shape[0] == 0:
             return
+        if (
+            load_segments.device.type == "musa"
+            and load_segments.dtype == torch.int32
+            and os.environ.get("DEEPINFER_MUSA_FAST_LOAD_KV", "1") != "0"
+        ):
+            from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+            if layout.quantized_dtype is None:
+                if mp31_gemm_musa.gather_paged_kv_u8_musa(cache_value, load_segments, kv):
+                    return
+            elif not layout.do_cast:
+                kv_dst = kv.view(torch.uint8) if kv.dtype == torch.float8_e4m3fn else kv
+                cv_src = cache_value.view(torch.uint8) if cache_value.dtype == torch.float8_e4m3fn else cache_value
+                sf_dst = kv_sf.unsqueeze(-1) if (kv_sf.ndim == 1 and cache_sf.ndim == 3 and cache_sf.shape[-1] == 1) else kv_sf
+                sf_dst_u8 = sf_dst.view(torch.uint8) if sf_dst.dtype == torch.float8_e4m3fn else sf_dst
+                csf_src_u8 = cache_sf.view(torch.uint8) if cache_sf.dtype == torch.float8_e4m3fn else cache_sf
+                if mp31_gemm_musa.gather_paged_kv_u8_musa(cv_src, load_segments, kv_dst) and mp31_gemm_musa.gather_paged_kv_u8_musa(csf_src_u8, load_segments, sf_dst_u8):
+                    return
+            elif layout.quantized_dtype == "e4m3" and layout.sf_format == "ue8m0" and kv.dtype == torch.bfloat16:
+                tot_rows = int(kv.shape[0])
+                g_val = torch.zeros((tot_rows, layout.quantized_elements), dtype=torch.float8_e4m3fn, device=kv.device)
+                g_sf = torch.zeros((tot_rows, int(cache_sf.shape[-1])), dtype=torch.uint8, device=kv.device)
+                cv_src = cache_value.view(torch.uint8) if cache_value.dtype == torch.float8_e4m3fn else cache_value
+                csf_src = cache_sf.view(torch.uint8) if cache_sf.dtype == torch.float8_e4m3fn else cache_sf
+                if (
+                    mp31_gemm_musa.gather_paged_kv_u8_musa(cv_src, load_segments, g_val.view(torch.uint8))
+                    and mp31_gemm_musa.gather_paged_kv_u8_musa(csf_src, load_segments, g_sf)
+                    and mp31_gemm_musa.dequant_fp8_2d_musa(g_val, g_sf, 1, layout.elements_per_sf, out=kv) is not None
+                ):
+                    return
         src_block_ids = load_segments[:, 0]
         safe_blk = src_block_ids.to(torch.int64).clamp_min(0)
         src_begins = load_segments[:, 1].to(torch.int64)
         seg_lens = (load_segments[:, 2] - load_segments[:, 1]).to(torch.int64)
         dst_offsets = load_segments[:, 3].to(torch.int64)
 
-        dst_valid = _segment_dst_offsets(dst_offsets, seg_lens)
-        if dst_valid.numel() == 0:
+        if int(seg_lens.sum()) == 0:
             return
 
-        # Rows come out in destination order, so no (num_segments, block_size) mask is needed.
-        seg_of_row, _ = _rows_per_segment(seg_lens)
-        safe_off = _segment_src_offsets(src_begins, seg_lens).clamp(0, block_size - 1)
+        # Rows come out in destination order, so compute segment mapping once (1 sync, not 3).
+        seg_of_row, row_in_seg = _rows_per_segment(seg_lens)
+        dst_valid = dst_offsets[seg_of_row] + row_in_seg
+        safe_off = (src_begins[seg_of_row] + row_in_seg).clamp(0, block_size - 1)
         exp_blk = safe_blk[seg_of_row].unsqueeze(1)
         nonempty_rows = (src_block_ids[seg_of_row] != -1)[:, None]
 
@@ -267,6 +303,46 @@ def fused_norm_rope_hadamard_cast_store_kvcache_tl(
         n = x.shape[0]
         if n == 0:
             return
+        if x.device.type == "musa":
+            from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+            do_cache_store = (
+                cache_layout is not None
+                and cache_quant is not None
+                and cache_sf is not None
+                and slot_mapping is not None
+            )
+            if mp31_gemm_musa.fused_norm_rope_hadamard_cast_store_musa(
+                x,
+                weight,
+                norm_eps,
+                do_norm,
+                positions,
+                cos,
+                sin,
+                do_rope,
+                rotary_dim,
+                rope_offset,
+                is_neox,
+                conjugate,
+                do_hadamard,
+                hadamard_scale,
+                cast_fmt,
+                num_per_channels,
+                round_sf,
+                sf_format,
+                out_bf16 if return_bf16 else None,
+                bf16_stage,
+                return_quant,
+                out_quant,
+                sf_kernel,
+                do_cache_store,
+                cache_quant,
+                cache_sf,
+                slot_mapping,
+                block_size,
+            ):
+                return
         if do_norm:
             assert weight is not None
             xf = x.to(torch.float32)
