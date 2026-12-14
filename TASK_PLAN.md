@@ -184,3 +184,5 @@
   ④ **验证**：卡 0–1 定向 `test_spec_ops_musa -k accept` **41 passed**、`test_engram_gather_musa` **16 passed**、两文件合跑 **117 passed**；全量 `tests/musa`（排 `world8`、排另一代理改到一半的 `test_deep_gemm_shim.py`）基线 **3 failed/255 passed** → 本轮 **3 failed/287 passed**，失败组与基线一致（`test_engram_gather` ×1 轮换、`test_ep_dispatch_contract` ×2 既有红）。
   ⑤ 未做：8 卡门禁（另一代理在卡 2–7 做 MoE 反量化重构）；`gather_*_zos_tl` 的异常类型改 `KernelUnavailableError`（复核"可延后"）。
   ⑥ `[!]` 卡 0 是 `accept` 两个 bool 输出的干扰源：同一代码在卡 0 与卡 2–3 上表现不同，后续若在卡 0 复现须先排除该差异。
+- [x] T14D 收口（lead 核对并提交 `b5eea0d`）：Triton fp4 内核**不等价**（按 uint8 索引 scale、返回宽度 `(R,C_stored)` 而非 `(R,2C)`）⇒ 停用并登记；保留非 Triton 优化（4608×5120 `2.256→0.979 ms`，2.23×，逐位等价）；补 AcceptKernel 调用参数与 `golden_output=None` 守卫；`test_deep_gemm_shim.py` 13 passed、两文件 116 passed。**注：该代理自报的 5 个 commit id 在仓库中不存在，实际由 lead 提交。**
+- [ ] T14E（Neon）：定位 `_scatter_slots` + `_sinkhorn` 双线程卡死（430 s）；门禁取首段文本

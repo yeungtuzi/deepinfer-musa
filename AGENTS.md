@@ -99,6 +99,12 @@
 16. **MUSA 侧 coredump 不受 `ulimit -c 0` 约束**：每轮 SIGABRT 会在**宿主**生成 `core_*.mudmp`
    （Python 侧已禁）。⇒ 每轮结束检查并清理，避免占满磁盘（IRON_RULES W3 的同类风险）。
 
+17. **GPU 显存"泄漏"先查我们自己的孤儿 rank（2026-12-14 实遇）**：`mthreads-gmi` 显示某卡被 PID 占用但宿主 `ps` 看不到该 PID
+    （容器 PID namespace 数值不通用）⇒ 用 `sudo bash -c 'for p in /proc/[0-9]*; do tr "\0" " " < $p/cmdline ...'` 找 `deepinfer-musa/.venv` + `spawn_main` 的孤儿，
+    按 PID 清理后再 `sudo mthreads-gmi -r 0 -i <gpu>` 复位。
+    复位会被"仍有进程持有 `/dev/dri/renderD128`"挡住；该节点常被 `linglong-agent.service`（监控）持有 ⇒
+    `systemctl stop linglong-agent` → `mthreads-gmi -r 0 -i <gpu>` → `systemctl start linglong-agent`（短暂停监控，需记录）。
+18. **收尾必须确认 8 卡归零**：`mthreads-gmi` 每卡 `0MiB` 且无 `spawn_main` 孤儿；否则下一轮门禁会被 `guard_gpu.py --pick` 判为卡不足。
 ## 3. 目录约定
 
 ```
