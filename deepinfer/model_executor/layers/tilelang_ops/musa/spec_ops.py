@@ -104,54 +104,86 @@ def remap_draft_topk_tl(force_topk: int, vocab_size: int) -> Any:
     return _run
 
 
+def get_accept_result_host(
+    raw_accept: torch.Tensor,
+    golden: torch.Tensor,
+    draft_token_ids_pool: torch.Tensor,
+    read_rows: torch.Tensor,
+    candidate_token_ids: torch.Tensor,
+    is_verify: torch.Tensor,
+    ftp: torch.Tensor,
+    row_to_req: torch.Tensor,
+    token_ids_out: torch.Tensor,
+    accept_out: torch.Tensor,
+    is_final_out: torch.Tensor,
+    *,
+    has_golden: bool,
+) -> None:
+    """MUSA ``get_accept_result``: the per-row loop of ``cuda/sampler.py:248-276`` evaluated on the host.
+
+    Every operand already lives on the host as index/flag data (`_host_list`), so the loop is the kernel's own
+    loop transcribed one element at a time; the three outputs are then written back with one device scalar
+    assignment per element (the write form T14A §1 measures as landing, and ``gather_input_ids_zos_host``
+    already uses).  Two kernel details are kept, both of them visible against the device result
+    (``probe/t14c_accept_op.py``):
+
+    * the scan runs ``prev < row`` from ``ftp[row_to_req[row]]``: it inspects the *earlier rows of the same
+      request only*, so a fresh row does not block the rows after it — this differs from
+      ``get_accept_result_ref`` (``sampler.py:227-248``), which prefixes the whole packed batch;
+    * a non-``-1`` ``golden`` replaces both the acceptance decision (by comparison with the draft id at
+      ``read_rows[row]``) and the output token; ``-1`` leaves the row's ``raw_accept``/candidate standing.
+
+    Cost: one device scalar read per operand element and one scalar write per output element, ~4 device ops
+    per packed row on the decode path; ``accept_out`` / ``is_final_out`` are bool buffers, and the values
+    written are Python ints (exact).  Registered in ``docs/musa/SLOW_OPS_BACKLOG.md`` (T14C, entry 3).
+    """
+    n = int(row_to_req.numel())
+    raw_l = _host_list(raw_accept, n)
+    isv_l = _host_list(is_verify, n)
+    cand_l = _host_list(candidate_token_ids, n)
+    rows_l = _host_list(read_rows, n)
+    ftp_l = _host_list(ftp, int(ftp.numel()))
+    r2r_l = _host_list(row_to_req, n)
+    if has_golden:
+        gold_l = _host_list(golden, n)
+        pool_l = _host_list(draft_token_ids_pool, int(draft_token_ids_pool.numel()))
+    t_flat, a_flat, f_flat = token_ids_out.reshape(-1), accept_out.reshape(-1), is_final_out.reshape(-1)
+    for row in range(n):
+        accept, token = raw_l[row], cand_l[row]
+        if has_golden and gold_l[row] != -1:
+            accept, token = gold_l[row] == pool_l[rows_l[row]], gold_l[row]
+        alive = True
+        prev = ftp_l[r2r_l[row]]
+        while alive and prev < row:
+            p_raw = raw_l[prev]
+            if has_golden and gold_l[prev] != -1:
+                p_raw = gold_l[prev] == pool_l[rows_l[prev]]
+            alive = isv_l[prev] and p_raw
+            prev += 1
+        t_flat[row] = token
+        a_flat[row] = alive and isv_l[row] and accept
+        f_flat[row] = alive and (not isv_l[row] or not accept)
+
+
 @torch.compiler.disable
 def get_accept_result_tl(has_golden: bool) -> Any:
-    """Factory for ``cuda/sampler.py:228`` (kernel logic ``:248-276``).
+    """Factory slot for ``cuda/sampler.py:228`` — not produced on the device on this build; see ``*_host``.
 
-    Not routed through ``get_accept_result_ref``: that ref's expression order
-    (``torch.where(use_golden, golden == draft, accept)``, ``prefix[:-1] == partner``) returns the wrong
-    tensor on this build — device ``&``/``==``/``where`` on boolean operands can resolve to their first
-    operand (``spec_ops`` module notes). The prefix-scan form below keeps the same arithmetic and leaves
-    every mask a *non-negative integer* count (or the ``-1`` golden sentinel), which compares exactly here.
+    The device body is exact only while each request occupies at most one packed row: from the first layout
+    with two rows per request, ``accept_out`` / ``is_final_out`` collapse to the first request's first row
+    while ``token_ids_out`` stays exact (``probe/t14c_accept_op.py``: 4 of 6 layouts wrong; the operands read
+    back exact, so the divergence is inside the op body, not in its inputs).  Each operator of the body is
+    exact in isolation (``probe/t14c_accept_mask.py``: int -> bool ``copy_``, long ``&``, and host scalar writes
+    all land correctly), so the faulty composition is not one named operator and cannot be worked around
+    clause by clause.  ``gather_patch`` routes the interface entry to ``get_accept_result_host``; this symbol
+    raises for any direct caller.
     """
 
-    def _run(
-        raw_accept: torch.Tensor,
-        golden: torch.Tensor,
-        draft_token_ids_pool: torch.Tensor,
-        read_rows: torch.Tensor,
-        candidate_token_ids: torch.Tensor,
-        is_verify: torch.Tensor,
-        ftp: torch.Tensor,
-        row_to_req: torch.Tensor,
-        token_ids_out: torch.Tensor,
-        accept_out: torch.Tensor,
-        is_final_out: torch.Tensor,
-    ) -> None:
-        # ``bool -> int8 -> int64``: bool ``to(long)`` and device ``&``/``where`` on bool operands both
-        # return their first operand on this build (module notes).
-        draft_ids = _i32(draft_token_ids_pool.index_select(0, _int64(read_rows)))
-        # bool -> int32 via ``| 0``: exact here, unlike ``.to(int32)``/``copy_`` from a bool buffer, which hand
-        # back the first element for some operands (module notes).
-        accept = raw_accept | 0
-        if has_golden:
-            golden_l = _i32(golden).clone()
-            forced = (golden_l + 1).clamp(0, 1)  # 0 <=> golden == -1 ("leave this row alone")
-            accept = forced * (golden_l == draft_ids).long() + (1 - forced) * accept
-            token = torch.where(golden_l >= 0, golden_l, _i32(candidate_token_ids).clone())
-        else:
-            token = _i32(candidate_token_ids).clone()
-        verify = is_verify | 0
-        blocked = 1 - verify * accept
-        prefix = torch.cat([torch.zeros(1, dtype=torch.int64, device=ftp.device), blocked.cumsum(0)])
-        partner = torch.nn.functional.embedding(row_to_req.long(), ftp.long().unsqueeze(1)).flatten().long()
-        alive = (prefix[:-1] == partner).long()
-        # Materialize every mask to a fresh contiguous tensor before use: a *view* into a bool buffer makes
-        # ``.to(int32)`` expose just its first element, and chained reads of an un-materialized buffer look
-        # like stale/aliased memory (module notes).
-        _write(token_ids_out, token.to(torch.int32))
-        _write(accept_out, alive * verify * accept)  # int 0/1 written into a bool buffer
-        _write(is_final_out, alive * blocked)
+    def _run(*_args: torch.Tensor) -> None:
+        raise RuntimeError(
+            "get_accept_result_tl: unavailable on MUSA — the device body collapses accept_out/is_final_out to "
+            "the first packed row once a request occupies two or more rows; the interface entry is routed to "
+            "spec_ops.get_accept_result_host instead (docs/musa/T14C_REVIEW_FIXES.md §1)")
 
     return _run
 
@@ -361,10 +393,13 @@ def gather_input_ids_zos_host(
 ) -> None:
     """MUSA ``gather_input_ids_zos``: writes ``out_input_ids`` from a *function* (not a factory closure).
 
-    Measured limit (``docs/musa/T13Y_SPEC_OPS.md`` §4, ``probe/t13y_gather5.py``): a device write issued from
-    inside a factory closure reports success but never reaches the caller's buffer, so ``*_tl`` cannot implement
-    this kernel.  Called from the interface module, this function's writes land.  Cost: one host read per
-    request/position on the decode path (no GPU round trip for the arithmetic: the values are index data).
+    Supplied from here rather than from a ``*_tl`` factory because the kernel had no MUSA implementation at
+    all (``gather_input_ids_zos_tl`` is a raising slot; T13Y §4.1 read the earlier missing output as a
+    closure-write loss, which T14A disproved — 16/16 writes landed, ``docs/musa/T14A_CLOSURE_WRITE.md``).
+    The loop order, the fresh/prev branch and the ``j == 0`` sampled-token case follow
+    ``cuda/gather_input_ids_zos.py``.  Cost: one device scalar read per request/position on the decode path
+    (no GPU round trip for the arithmetic: the values are index data); registered in
+    ``docs/musa/SLOW_OPS_BACKLOG.md``.
     """
     n_seq_ = int(seqlens_q.numel())
     idx_sq = [int(seqlens_q[k_]) for k_ in range(n_seq_)]
@@ -389,17 +424,18 @@ def gather_input_ids_zos_host(
 
 @torch.compiler.disable
 def gather_input_ids_zos_tl(max_seqlen_q: int) -> Any:  # noqa: ARG001
-    """Factory slot for ``cuda/gather_input_ids_zos.py:14`` — not implementable on this build.
+    """Factory slot for ``cuda/gather_input_ids_zos.py:14`` — not implemented on the device; see ``*_host``.
 
-    ``_write``-style writes launched from a factory closure are dropped (see ``gather_input_ids_zos_host``), so
-    the ``*_tl`` symbol raises; ``musa/gather_patch.py`` routes the interface entry to the host function above.
+    The kernel had no MUSA implementation (a raising slot; the earlier "closure write is dropped" reading was
+    disproved by T14A, ``docs/musa/T14A_CLOSURE_WRITE.md``), so this symbol raises and ``musa/gather_patch.py``
+    routes the interface entry to the host function above.
     """
 
     def _run(*_args: torch.Tensor) -> None:
         raise RuntimeError(
-            "gather_input_ids_zos_tl: unavailable on MUSA — a device write issued inside a factory closure does "
-            "not reach the caller's buffer on this build; the interface entry is routed to "
-            "spec_ops.gather_input_ids_zos_host instead (docs/musa/T13Y_SPEC_OPS.md §4)")
+            "gather_input_ids_zos_tl: unavailable on MUSA — no device implementation for this kernel on the "
+            "MUSA backend; the interface entry is routed to spec_ops.gather_input_ids_zos_host instead "
+            "(docs/musa/T14C_REVIEW_FIXES.md §3)")
 
     return _run
 
@@ -417,26 +453,36 @@ def gather_engram_tokens_zos_host(
     cu_seqlens_q: torch.Tensor,
     out_ngram_token_ids: torch.Tensor,
     *,
+    max_seqlen_q: int,
     max_ngram_size: int,
     engram_compressed_pad_token: int,
     image_sentinel: int,
 ) -> None:
     """MUSA ``gather_engram_tokens_zos``: writes ``out_ngram_token_ids`` from a *function*.
 
-    Same build limit as ``gather_input_ids_zos_host`` (a device write issued inside a factory closure never
-    reaches the caller's buffer), and the same cost model: the operands are index data, so they are read to
-    the host once per call and the result is written back in one device-to-device ``copy_``.  The loop order,
-    the fresh/prev branch and the VL sentinel cut-off follow ``cuda/gather_engram_tokens_zos.py:41-74``.
+    Same reason as ``gather_input_ids_zos_host``: the kernel had no MUSA implementation, only a raising slot
+    (not a closure-write loss; T14A disproved that reading, ``docs/musa/T14A_CLOSURE_WRITE.md``).  Cost model
+    identical: the operands are index data, read to the host once per call, result written back in one
+    device ``copy_``.  The loop order, the fresh/prev branch and the VL sentinel cut-off follow
+    ``cuda/gather_engram_tokens_zos.py:41-74`` via ``gather_engram_tokens_zos_ref``.
 
-    Requires ``win_compressed.shape[1] == nextn + max_ngram_size - 1`` with ``nextn = max_seqlen_q - 1``;
-    rows are read at ``base = window_size - num_reject`` (``cuda/...:49-50``).
+    ``max_seqlen_q`` is the **caller's** value, as in the kernel: ``nextn = max_seqlen_q - 1`` and
+    ``window_size = nextn + max_ngram_size - 1``, and rows are read at ``base = window_size - num_reject``
+    (``cuda/...:49-50``).  Deriving ``nextn`` from ``win_compressed.shape[1]`` instead (T13Z) agreed only
+    while the two were equal; the argument is now required and a mismatch between
+    ``win_compressed.shape[1]`` and ``window_size`` raises, because the reference indexes that width
+    unchecked.
     """
     if win_compressed.numel() == 0:
         return
     from deepinfer.model_executor.layers.tilelang_ops.gather_engram_tokens_zos import gather_engram_tokens_zos_ref
 
-    window_size_ = int(win_compressed.shape[1])
-    nextn_ = window_size_ - int(max_ngram_size) + 1
+    window_size_ = int(max_seqlen_q) - 1 + int(max_ngram_size) - 1
+    if int(win_compressed.shape[1]) != window_size_:
+        raise ValueError(
+            f"gather_engram_tokens_zos_host: win_compressed.shape[1]={int(win_compressed.shape[1])} but "
+            f"max_seqlen_q={int(max_seqlen_q)}, max_ngram_size={int(max_ngram_size)} imply window_size="
+            f"{window_size_} (cuda/gather_engram_tokens_zos.py:22-24)")
     total_q_ = int(out_ngram_token_ids.shape[0])
     ref_ = gather_engram_tokens_zos_ref(
         win_compressed,
@@ -449,7 +495,7 @@ def gather_engram_tokens_zos_host(
         seqlens_q,
         cu_seqlens_q,
         total_q_,
-        max_seqlen_q=nextn_ + 1,
+        max_seqlen_q=int(max_seqlen_q),
         max_ngram_size=int(max_ngram_size),
         engram_compressed_pad_token=int(engram_compressed_pad_token),
         image_sentinel=int(image_sentinel),
@@ -464,16 +510,17 @@ def gather_engram_tokens_zos_tl(
     engram_compressed_pad_token: int,
     image_sentinel: int,
 ) -> Any:  # noqa: ARG001
-    """Factory slot for ``cuda/gather_engram_tokens_zos.py:13`` — not implementable on this build.
+    """Factory slot for ``cuda/gather_engram_tokens_zos.py:13`` — not implemented on the device; see ``*_host``.
 
-    ``_write``-style writes launched from a factory closure are dropped, so this symbol raises; the interface
-    entry is routed to ``gather_engram_tokens_zos_host`` above by ``musa/gather_patch.py``.
+    The kernel had no MUSA implementation (a raising slot, as for ``gather_input_ids_zos_tl``; T14A disproved
+    the earlier "closure write is dropped" reading, ``docs/musa/T14A_CLOSURE_WRITE.md``), so this symbol raises
+    and the interface entry is routed to ``gather_engram_tokens_zos_host`` by ``musa/gather_patch.py``.
     """
 
     def _run(*_args: torch.Tensor) -> None:
         raise RuntimeError(
-            "gather_engram_tokens_zos_tl: unavailable on MUSA — a device write issued inside a factory closure "
-            "does not reach the caller's buffer on this build; the interface entry is routed to "
-            "spec_ops.gather_engram_tokens_zos_host instead (docs/musa/T13Z_GATE_RERUN.md §2)")
+            "gather_engram_tokens_zos_tl: unavailable on MUSA — no device implementation for this kernel on "
+            "the MUSA backend; the interface entry is routed to spec_ops.gather_engram_tokens_zos_host "
+            "instead (docs/musa/T14C_REVIEW_FIXES.md §3)")
 
     return _run

@@ -13,7 +13,7 @@ BACKEND_PATCHES = ("gather_patch",)
 
 
 def install_backend_patches() -> None:
-    """``ops.register_patch`` hook: route interface entries a factory closure cannot serve (see ``gather_patch``).
+    """``ops.register_patch`` hook: route interface entries the device path cannot serve (see ``gather_patch``).
 
     ``ops`` calls this from ``apply_patches()`` once every backend symbol is registered and all interface
     modules are imported (T13Z).  Running it from this ``__init__`` instead is too early: ``ops`` is still
@@ -29,13 +29,19 @@ def _register_ops_hook() -> None:
     """Hand ``install_backend_patches`` to ``ops`` while it is importing this package.
 
     ``ops`` is only half-initialised here (it is importing this very module), so the hook goes straight into
-    the registry it created before importing the backend; ``register_patch`` is not defined yet.
+    the registry it created before importing the backend, and ``register_patch`` (T14C) is used for the same
+    purpose when it is already defined (a backend package imported *after* ``ops`` finished, e.g. a reload).
     """
     import sys
 
     ops_mod = sys.modules.get("deepinfer.model_executor.layers.tilelang_ops.ops")
-    hooks = getattr(ops_mod, "_PATCH_HOOKS", None) if ops_mod is not None else None
-    if hooks is not None and install_backend_patches not in hooks:
+    if ops_mod is None:
+        return
+    hooks = getattr(ops_mod, "_PATCH_HOOKS", None)
+    register = getattr(ops_mod, "register_patch", None)
+    if callable(register):
+        register(install_backend_patches)
+    elif hooks is not None and install_backend_patches not in hooks:
         hooks.append(install_backend_patches)
 
 

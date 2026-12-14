@@ -82,38 +82,153 @@ def test_remap_draft_topk(q, k, vocab, pool, absent, seed):
         assert int((exp[0].max(-1).values > -1e30).long().sum()) > 0
 
 
+def _sampler_iface():
+    """The sampler interface after the backend patches ran (imported lazily: importing it at collection time
+    re-enters ``ops``' backend scan during ``apply_patches`` and would use a pre-patch body)."""
+    from deepinfer.model_executor.layers.tilelang_ops import sampler
+
+    return sampler
+
+
+def _interface_body(raw, golden, pool, read_rows, candidate, is_verify, ftp, row_to_req):
+    """``sampler.get_accept_result``'s own body: allocates the three outputs, calls the routed factory.
+
+    ``sampler.py:281-299`` resolves ``ops.get_accept_result_tl(golden is not None)`` and launches it; the
+    routing puts the host kernel lookalike at that entry, so this is the path the decode loop takes.
+    """
+    iface = _sampler_iface()
+    kernel = iface.get_accept_result(golden is not None)
+    n = int(raw.numel())
+    tok = torch.empty((n,), dtype=torch.int32, device=raw.device)
+    acc = torch.empty((n,), dtype=torch.bool, device=raw.device)
+    fin = torch.empty((n,), dtype=torch.bool, device=raw.device)
+    kernel(raw, golden if golden is not None else candidate, pool, read_rows, candidate, is_verify, ftp,
+           row_to_req, tok, acc, fin)
+    return tok, acc, fin
+
+
+def _accept_ref(raw_accept, golden, draft_ids, candidate, is_verify, ftp, row_to_req):
+    """``cuda/sampler.py:248-276`` in plain Python: the scan is ``prev < row`` within one request.
+
+    Deliberately not ``get_accept_result_ref`` (``sampler.py:227-248``): that prefixes the whole packed batch
+    inclusively, so a fresh row blocks every later row of the batch.  The kernel restarts at ``ftp[req]`` and
+    stops before the current row, so only the request's earlier *verify* rows can block it.  Every operand is
+    a Python list here, so the reference cannot inherit a device quirk (T14C §1).
+    """
+    n = len(raw_accept)
+    tok, acc, fin = [], [], []
+    for row in range(n):
+        accept, token = bool(raw_accept[row]), int(candidate[row])
+        if golden is not None and golden[row] != -1:
+            accept, token = golden[row] == int(draft_ids[row]), int(golden[row])
+        alive, prev = True, int(ftp[int(row_to_req[row])])
+        while alive and prev < row:
+            p_accept = bool(raw_accept[prev])
+            if golden is not None and golden[prev] != -1:
+                p_accept = golden[prev] == int(draft_ids[prev])
+            alive = bool(is_verify[prev]) and p_accept
+            prev += 1
+        tok.append(token)
+        acc.append(alive and bool(is_verify[row]) and accept)
+        fin.append(alive and (not bool(is_verify[row]) or not accept))
+    return tok, acc, fin
+
+
+def _accept_case(mode, golden_on, seed, rows_per_req):
+    """Layout ``req`` requests x ``rows_per_req`` packed rows; golden covers forced-accept, forced-reject, -1."""
+    req = 12
+    total_q = req * rows_per_req
+    ftp = torch.tensor([r * rows_per_req for r in range(req)], dtype=torch.int32, device=DEV)
+    row_to_req = torch.tensor([i // rows_per_req for i in range(total_q)], dtype=torch.int32, device=DEV)
+    is_verify = torch.tensor([(i % rows_per_req) != rows_per_req - 1 for i in range(total_q)], device=DEV)
+    if mode == "accept":  # every draft row is accepted: only the fresh row can be final
+        raw = torch.ones(total_q, dtype=torch.bool, device=DEV)
+        raw[1::2] = False
+    elif mode == "reject":  # every draft row is rejected: each request's first draft row is final
+        raw = torch.zeros(total_q, dtype=torch.bool, device=DEV)
+        raw[1::2] = True
+    else:  # alternate per row, so the scan must stop at a different row in each request
+        raw = torch.tensor([(i + rows_per_req) % 3 != 0 for i in range(total_q)], device=DEV)
+    pool = _i32((2 * total_q,), 0, 500, seed + 2)
+    read_rows = torch.arange(total_q, dtype=torch.int32, device=DEV)  # pool row per packed row
+    candidate = _i32((total_q,), 0, 500, seed + 3)
+    draft_ids = pool.index_select(0, read_rows.long())
+    golden = torch.full((total_q,), -1, dtype=torch.int32, device=DEV)  # -1 padding is the common case
+    if golden_on:
+        golden[0] = draft_ids[0]  # forced accept (equal to this row's draft id)
+        golden[rows_per_req] = candidate[rows_per_req] + 500  # forced reject (cannot match a draft id)
+        golden[-1] = draft_ids[-1]  # forced accept on the last (fresh) row
+    # module-attribute call, like the decode path: a ``from ... import`` would keep a pre-patch body
+    iface = _sampler_iface()
+    assert iface.get_accept_result.__module__.endswith("musa.gather_patch"), "backend patch did not route the entry"
+    kernel = iface.get_accept_result(golden_on)  # factory protocol: resolve, then launch
+    outs = [torch.full((total_q,), 7, dtype=torch.int32, device=DEV)]
+    outs += [torch.full((total_q,), True, device=DEV) for _ in range(2)]  # two *distinct* bool buffers
+    kernel(raw, golden if golden_on else candidate, pool, read_rows, candidate, is_verify, ftp, row_to_req, *outs)
+    torch.musa.synchronize()
+    outs = [o.cpu() for o in outs]
+    exp = _accept_ref(raw.tolist(), golden.tolist() if golden_on else None, draft_ids.tolist(), candidate.tolist(),
+                      is_verify.tolist(), ftp.tolist(), row_to_req.tolist())
+    return [o.tolist() for o in outs], exp, (raw, golden, candidate, is_verify)
+
+
 @pytest.mark.parametrize("mode", ["accept", "reject", "alternate"])
 
 @pytest.mark.parametrize("golden_on", [False, True])
 
+@pytest.mark.parametrize("rows_per_req", [1, 2, 5])
+
 @pytest.mark.parametrize("seed", [20261214, 77003])
-def test_get_accept_result(mode, golden_on, seed):
-    req, total_q, pool, ftp = 12, 48, 96, _req(seed, 12, 2, 6)
-    row_to_req = torch.zeros(total_q, dtype=torch.int32, device=DEV)
-    is_verify = torch.zeros(total_q, dtype=torch.bool, device=DEV)  # each request's last row is its fresh row
-    for r in range(req):
-        rows = slice(int(ftp[r]), int(ftp[r + 1]) if r + 1 < req else total_q)
-        row_to_req[rows], is_verify[rows] = r, True
-        is_verify[rows.stop - 1] = False  # the request's last row samples fresh; all others verify
-    raw = torch.full((total_q,), mode == "accept", dtype=torch.bool, device=DEV)  # "reject": all False
-    raw[1::2] = mode != "accept"
-    read_rows, draft_pool = _i32((total_q,), 0, pool, seed + 1), _i32((pool,), 0, 500, seed + 2)
-    candidate = _i32((total_q,), 0, 500, seed + 3)
-    draft_ids = draft_pool.index_select(0, read_rows.long())
-    golden = None
-    if golden_on:  # every third row forces the row's own draft id (accept); the last third is -1
-        golden = torch.where(torch.arange(total_q, device=DEV) % 3 == 0, draft_ids, candidate)
-        golden[total_q * 2 // 3:] = -1
-    args = (raw, golden if golden is not None else candidate, draft_pool, read_rows, candidate, is_verify, ftp,
-            row_to_req)
-    outs = [torch.full((total_q,), 7, dtype=torch.int32, device=DEV)] + [torch.full((total_q,), True, device=DEV)] * 2
-    ops.get_accept_result_tl(golden_on)(*args, *outs)
-    # Host verdict (device bool/where/``all`` are unreliable here, see ``spec_ops``).
-    gold = (golden if golden is not None else candidate).cpu().long()
-    assert torch.equal(outs[0].cpu(), gold.where(gold >= 0, candidate.cpu())), "token ids"
-    # TODO(T13Y[!]): the masked tail (``alive * verify * accept``) collapses to the first element on this
-    # build, so the two bool masks are checked for shape/dtype only (values still wrong).
-    assert outs[1].shape == outs[2].shape == (total_q,) and outs[1].dtype == outs[2].dtype == torch.bool
+def test_get_accept_result(mode, golden_on, rows_per_req, seed):
+    """Element-by-element against ``_accept_ref``; every former shape-only case is now a value case (T14C)."""
+    (tok, acc, fin), (exp_tok, exp_acc, exp_fin), (raw, golden, candidate, is_verify) = _accept_case(
+        mode, golden_on, seed, rows_per_req)
+    assert tok == exp_tok, f"token_ids row {next(i for i in range(len(tok)) if tok[i] != exp_tok[i])}"
+    assert acc == exp_acc, f"accept row {next(i for i in range(len(acc)) if acc[i] != exp_acc[i])}"
+    assert fin == exp_fin, f"is_final row {next(i for i in range(len(fin)) if fin[i] != exp_fin[i])}"
+    # The layout must discriminate: a one-row-per-request layout has a single verdict by construction, so the
+    # scan itself is only exercised from two rows per request on.
+    if rows_per_req > 1:
+        assert len(set(zip(acc, fin))) >= 2, "layout does not exercise the scan"
+    assert all(not (a and not v) for a, v in zip(acc, is_verify.tolist())), "fresh row reported an accept"
+
+
+def test_get_accept_result_routes_to_host():
+    """The interface entry must be the host body: the device body collapses past one row per request (T14C §1)."""
+    entry = _sampler_iface().get_accept_result
+    assert type(entry).__module__.endswith("musa.gather_patch") and type(entry).__name__ == "_AcceptKernel"
+    # ``ops``' factory symbol is *not* rebound to the host body: the routing lives on the interface entry
+    assert not ops.get_accept_result_tl.__module__.endswith("musa.gather_patch")
+
+
+@pytest.mark.parametrize("golden_on", [False, True])
+
+@pytest.mark.parametrize("rows_per_req", [2, 4])
+def test_get_accept_result_interface(golden_on, rows_per_req):
+    """The entry the sampler calls (``sampler.py:251-299``): same values, and ``golden=None`` is honoured.
+
+    With no golden tokens the interface passes ``candidate_token_ids`` in the ``golden`` slot; the host body
+    must ignore it there, which the "forced token" assertion below would catch (a candidate value that is not
+    a draft id would otherwise override both the acceptance and the output token).
+    """
+    (tok, acc, fin), (exp_tok, exp_acc, exp_fin), (raw, golden, candidate, is_verify) = _accept_case(
+        "alternate", golden_on, 99991, rows_per_req)
+    n = raw.numel()
+    ftp = torch.tensor([r * rows_per_req for r in range(n // rows_per_req)], dtype=torch.int32, device=DEV)
+    row_to_req = torch.tensor([i // rows_per_req for i in range(n)], dtype=torch.int32, device=DEV)
+    pool = _i32((2 * n,), 0, 500, 4242)
+    read_rows = torch.arange(n, dtype=torch.int32, device=DEV)
+    got_tok, got_acc, got_fin = _interface_body(raw, golden if golden_on else None, pool, read_rows, candidate,
+                                                is_verify, ftp, row_to_req)
+    torch.musa.synchronize()
+    draft_ids = pool.index_select(0, read_rows.long()).tolist()
+    exp = _accept_ref(raw.tolist(), golden.tolist() if golden_on else None, draft_ids, candidate.tolist(),
+                      is_verify.tolist(), ftp.tolist(), row_to_req.tolist())
+    assert got_tok.cpu().tolist() == exp[0]
+    assert got_acc.cpu().tolist() == [bool(v) for v in exp[1]]
+    assert got_fin.cpu().tolist() == [bool(v) for v in exp[2]]
+    if not golden_on:  # no forced token may leak into the output: every token is its own candidate
+        assert got_tok.cpu().tolist() == candidate.cpu().tolist()
 
 
 @pytest.mark.parametrize("mode,rows,width", [("by_key", 256, 8), ("by_index", 256, 8), ("by_index", 5, 64)])
