@@ -19,6 +19,7 @@ from deepinfer.model_executor.layers.tilelang_ops.state_cache import load_state_
 from deepinfer.model_executor.layers.tilelang_ops.store_mtp_info import store_mtp_info_ref
 from deepinfer.model_executor.layers.tilelang_ops.structure_output import apply_token_bitmask_by_step_inplace_ref
 from deepinfer.model_executor.layers.tilelang_ops.sum_smaller_probs import sum_smaller_probs_ref
+from deepinfer.model_executor.layers.tilelang_ops.musa.gather_patch import _accept_entry as _accept_body
 
 pytest.importorskip("torch_musa")
 torch.musa.set_device(0)
@@ -91,20 +92,13 @@ def _sampler_iface():
 
 
 def _interface_body(raw, golden, pool, read_rows, candidate, is_verify, ftp, row_to_req):
-    """``sampler.get_accept_result``'s own body: allocates the three outputs, calls the routed factory.
+    """``sampler.get_accept_result``'s own body: returns the entry's triple (``tilelang_ops/sampler.py:251``).
 
-    ``sampler.py:281-299`` resolves ``ops.get_accept_result_tl(golden is not None)`` and launches it; the
-    routing puts the host kernel lookalike at that entry, so this is the path the decode loop takes.
+    The routed entry takes the eight verification arguments and allocates the three outputs itself; the
+    kernel-factory indirection lives *inside* the interface body, not in the sampler's call.
     """
-    iface = _sampler_iface()
-    kernel = iface.get_accept_result(golden is not None)
-    n = int(raw.numel())
-    tok = torch.empty((n,), dtype=torch.int32, device=raw.device)
-    acc = torch.empty((n,), dtype=torch.bool, device=raw.device)
-    fin = torch.empty((n,), dtype=torch.bool, device=raw.device)
-    kernel(raw, golden if golden is not None else candidate, pool, read_rows, candidate, is_verify, ftp,
-           row_to_req, tok, acc, fin)
-    return tok, acc, fin
+    return _sampler_iface().get_accept_result(raw, golden if golden is not None else candidate, pool, read_rows,
+                                              candidate, is_verify, ftp, row_to_req)
 
 
 def _accept_ref(raw_accept, golden, draft_ids, candidate, is_verify, ftp, row_to_req):
@@ -161,15 +155,16 @@ def _accept_case(mode, golden_on, seed, rows_per_req):
     # module-attribute call, like the decode path: a ``from ... import`` would keep a pre-patch body
     iface = _sampler_iface()
     assert iface.get_accept_result.__module__.endswith("musa.gather_patch"), "backend patch did not route the entry"
-    kernel = iface.get_accept_result(golden_on)  # factory protocol: resolve, then launch
     outs = [torch.full((total_q,), 7, dtype=torch.int32, device=DEV)]
     outs += [torch.full((total_q,), True, device=DEV) for _ in range(2)]  # two *distinct* bool buffers
-    kernel(raw, golden if golden_on else candidate, pool, read_rows, candidate, is_verify, ftp, row_to_req, *outs)
+    _accept_body(raw, golden if golden_on else candidate, pool, read_rows, candidate, is_verify, ftp, row_to_req,
+                  *outs)
     torch.musa.synchronize()
     outs = [o.cpu() for o in outs]
     exp = _accept_ref(raw.tolist(), golden.tolist() if golden_on else None, draft_ids.tolist(), candidate.tolist(),
                       is_verify.tolist(), ftp.tolist(), row_to_req.tolist())
-    return [o.tolist() for o in outs], exp, (raw, golden, candidate, is_verify)
+    return [o.tolist() for o in outs], exp, (raw, golden if golden_on else candidate, pool, read_rows, candidate,
+                                             is_verify, ftp, row_to_req)
 
 
 @pytest.mark.parametrize("mode", ["accept", "reject", "alternate"])
@@ -181,7 +176,7 @@ def _accept_case(mode, golden_on, seed, rows_per_req):
 @pytest.mark.parametrize("seed", [20261214, 77003])
 def test_get_accept_result(mode, golden_on, rows_per_req, seed):
     """Element-by-element against ``_accept_ref``; every former shape-only case is now a value case (T14C)."""
-    (tok, acc, fin), (exp_tok, exp_acc, exp_fin), (raw, golden, candidate, is_verify) = _accept_case(
+    (tok, acc, fin), (exp_tok, exp_acc, exp_fin), (_, _, _, _, _, is_verify, _, _) = _accept_case(
         mode, golden_on, seed, rows_per_req)
     assert tok == exp_tok, f"token_ids row {next(i for i in range(len(tok)) if tok[i] != exp_tok[i])}"
     assert acc == exp_acc, f"accept row {next(i for i in range(len(acc)) if acc[i] != exp_acc[i])}"
@@ -193,12 +188,38 @@ def test_get_accept_result(mode, golden_on, rows_per_req, seed):
     assert all(not (a and not v) for a, v in zip(acc, is_verify.tolist())), "fresh row reported an accept"
 
 
+def test_get_accept_result_with_absent_golden_tensor():
+    """T14D: ``golden_output`` is a ``std::optional`` and is None on plain decode steps (gate crash).
+
+    ``sampler.py:474`` forwards it verbatim; the host body must read a missing tensor as "no golden rows"
+    instead of calling ``reshape`` on ``None``, and the golden-free result must match ``_accept_ref``.
+    """
+    (tok, acc, fin), (exp_tok, exp_acc, exp_fin), case = _accept_case("alternate", False, 99993, 2)
+    raw, candidate, is_verify, ftp, row_to_req = case[0], case[4], case[5], case[6], case[7]
+    got = _sampler_iface().get_accept_result(raw, None, case[2], case[3], candidate, is_verify, ftp, row_to_req)
+    assert tuple(got[0].shape) == (raw.numel(),)
+    assert (got[0].tolist(), got[1].tolist(), got[2].tolist()) == (exp_tok, exp_acc, exp_fin)
+
+
 def test_get_accept_result_routes_to_host():
     """The interface entry must be the host body: the device body collapses past one row per request (T14C §1)."""
     entry = _sampler_iface().get_accept_result
     assert type(entry).__module__.endswith("musa.gather_patch") and type(entry).__name__ == "_AcceptKernel"
     # ``ops``' factory symbol is *not* rebound to the host body: the routing lives on the interface entry
     assert not ops.get_accept_result_tl.__module__.endswith("musa.gather_patch")
+
+
+def test_get_accept_result_matches_sampler_call_shape():
+    """T14D: ``sampler.py:474`` passes the eight verification arguments and unpacks three tensors.
+
+    The routed entry is called *directly*, not through the kernel-factory protocol (``kernel(has_golden)``).
+    A factory-shaped stand-in raised ``TypeError: takes 2 positional arguments but 9 were given`` on the first
+    decode step of the P4 gate; this pins the interface contract without going through the factory.
+    """
+    _, (exp_tok, exp_acc, exp_fin), case = _accept_case("alternate", True, 99992, 2)
+    entry = _sampler_iface().get_accept_result
+    token_ids, accept, is_final = entry(*case)
+    assert (token_ids.tolist(), accept.tolist(), is_final.tolist()) == (exp_tok, exp_acc, exp_fin)
 
 
 @pytest.mark.parametrize("golden_on", [False, True])
@@ -211,7 +232,7 @@ def test_get_accept_result_interface(golden_on, rows_per_req):
     must ignore it there, which the "forced token" assertion below would catch (a candidate value that is not
     a draft id would otherwise override both the acceptance and the output token).
     """
-    (tok, acc, fin), (exp_tok, exp_acc, exp_fin), (raw, golden, candidate, is_verify) = _accept_case(
+    (tok, acc, fin), (exp_tok, exp_acc, exp_fin), (raw, golden, _, _, candidate, is_verify, _, _) = _accept_case(
         "alternate", golden_on, 99991, rows_per_req)
     n = raw.numel()
     ftp = torch.tensor([r * rows_per_req for r in range(n // rows_per_req)], dtype=torch.int32, device=DEV)

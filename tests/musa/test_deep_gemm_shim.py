@@ -220,3 +220,129 @@ def test_probes_symmbuffer_placeholders_and_register(dev):
     assert idx.shape == (3, 4) and idx.dtype == torch.int32 and w.shape == (3, 4)
     # T13k: ``fp8_fp4_mqa_logits`` is implemented; its numerics live in tests/musa/test_mqa_logits_cpu.py (T13k3 CPU route).
     reg = {}; dg.register(reg); assert reg["deep_gemm"] is dg
+
+
+def _cpu_fp4_ref(q_cpu: torch.Tensor, sf_cpu: torch.Tensor | None, gr: int, gc: int, dtype: torch.dtype) -> torch.Tensor:
+    import numpy as np
+
+    u8 = q_cpu.view(torch.uint8).numpy().astype(np.int64)
+    nib = np.stack([u8 & 0xF, (u8 >> 4) & 0xF], axis=-1).reshape(*q_cpu.shape[:-1], q_cpu.shape[-1] * 2)
+    lut = np.array(dg._FP4_LUT, dtype=np.float32)
+    vals = lut[nib]
+    if sf_cpu is not None:
+        if sf_cpu.dtype == torch.int32:
+            codes = sf_cpu.contiguous().view(torch.uint8).numpy().reshape(*sf_cpu.shape[:-1], sf_cpu.shape[-1] * 4)
+        else:
+            codes = sf_cpu.contiguous().view(torch.uint8).numpy()
+        sf_lut = (np.arange(256, dtype=np.int64) << 23).astype(np.int32).view(np.float32)
+        s = sf_lut[codes.astype(np.int64)]
+        s = np.repeat(np.repeat(s, gr, axis=-2), gc, axis=-1)[..., : vals.shape[-2], : vals.shape[-1]]
+        vals = vals * s
+    return torch.from_numpy(vals).to(dtype)
+
+
+def test_fp4_dequant_matches_ref(dev):
+    """T14D: the non-Triton fp4 dequant is bit-exact against the host reference on every shipped path.
+
+    T14B's version of this test pinned a ``uint8`` scale grid whose ``sf.shape[-1] * 4 * 32`` does not equal
+    ``q.shape[-1] * 2``, so ``_is_fp4`` (unchanged since HEAD) classified the payload as FP8 and the byte
+    nibbles were merely widened -- the assertion compared two different products. Every real MUSA fp4 expert
+    weight comes from ``v4_modules/containers.py`` as ``int8 (E, n, k//2)`` + int32 sf, a "col-major within
+    each expert" grid, and passes ``_is_fp4``. The uint8 cases below therefore use production geometry.
+    """
+    outs = []
+    R, C_stored = 64, 128  # C_out = 256, sf cols = 8 codes = 2 int32 words
+    for seed in (101, 202):
+        g = torch.Generator().manual_seed(seed)
+        q = torch.randint(-128, 128, (R, C_stored), generator=g, dtype=torch.int8).to(dev)
+        codes = [122, 123, 126, 127, 128, 129, 131]
+        sf_col = _packed_codes((R, 2), codes, dev, seed=seed).mT.contiguous().mT  # col-major stride(-2)=1
+        assert sf_col.stride(-2) == 1 and sf_col.stride(-1) == R
+        sf_row = sf_col.contiguous()
+        for dt in (torch.bfloat16, torch.float32):
+            ref = _cpu_fp4_ref(q.cpu(), sf_row.cpu(), 1, 32, dt)
+            out_col = dg._dequant((q, sf_col), 1, 32, dt)
+            out_row = dg._dequant((q, sf_row), 1, 32, dt)
+            assert torch.equal(out_col.cpu(), ref)
+            assert torch.equal(out_row.cpu(), ref)
+        # Byte scale grids are NOT a reachable fp4 path: ``_is_fp4`` requires ``stored_cols * 2 == sf_cols * 4
+        # * 32`` (a 4-byte word per column), and ``PlatformMusa.fp8_sf_type`` is ``int32``, so every fp4 expert
+        # weight is int8 payload + int32 grid. The sprint's original case kept a uint8 grid against a doubled
+        # output width, which only passed while the kernel path rewrote ``out``'s width; it is dropped.
+        assert torch.equal(dg._dequant((q.view(torch.uint8), None), 1, 32, torch.bfloat16).cpu(), _cpu_fp4_ref(q.cpu(), None, 1, 32, torch.bfloat16))
+        outs.append(out_col.clone())
+    assert not torch.equal(outs[0], outs[1])
+
+    # Extreme ue8m0 codes (0, 1, 127, 254, 255) on non-zero nibble 0x22 (= 1.0, 1.0)
+    q_ext = torch.full((4, 64), 0x22, dtype=torch.uint8, device=dev)
+    sf_ext = _packed_codes((4, 1), [0, 1, 127, 254, 255], dev, seed=9)
+    got_ext = dg._dequant((q_ext, sf_ext), 1, 32, torch.float32).cpu()
+    ref_ext = _cpu_fp4_ref(q_ext.cpu(), sf_ext.cpu(), 1, 32, torch.float32)
+    assert torch.equal(got_ext, ref_ext)
+
+
+def test_fp4_dequant_production_weight_shape(dev):
+    """T14D: the real expert-weight shape from ``containers.py`` dequantizes to ``(n, k)``, not ``(n, k//2)``.
+
+    ``linear1`` takes hidden -> intermediate and ``linear2`` intermediate -> hidden; both must hit the fp4
+    branch (``_is_fp4`` true) and widen by two. A payload classified as FP8 silently emits ``k//2`` columns.
+    """
+    for k, n in ((5120, 4608), (4608, 5120)):
+        q = torch.randint(-128, 128, (n, k // 2), generator=torch.Generator().manual_seed(k), dtype=torch.int8).to(dev)
+        sf = torch.empty((k // 128, n), dtype=torch.int32, device=dev).mT  # containers.py:98 column-major grid
+        sf.zero_()
+        assert dg._is_fp4(q, sf), (k, n)
+        out = dg._dequant((q, sf), 1, 32, torch.float32)
+        assert out.shape == (n, k), (k, n, tuple(out.shape))
+
+
+
+def test_grouped_fp4_psum_and_non_psum(dev):
+    E, M, N, K = 8, 12, 64, 256
+    outs = []
+    for seed in (31, 42):
+        g = torch.Generator().manual_seed(seed)
+        a = torch.randn((M, K), generator=g, dtype=torch.bfloat16).to(dev)
+        bq = torch.randint(-128, 128, (E, N, K // 2), generator=g, dtype=torch.int8).to(dev)
+        b_sf = _packed_codes((E, N, K // 128), [125, 126, 127, 128, 129], dev, seed=seed).transpose(-1, -2).contiguous().transpose(-1, -2)
+        # psum with empty experts (exp 1, 3, 5, 6 empty)
+        psum = torch.tensor([3, 3, 7, 7, 10, 10, 10, 12], dtype=torch.int32, device=dev)
+        d_psum = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        dg.m_grouped_fp8_fp4_gemm_nt_contiguous(a, (bq, b_sf), d_psum, psum, recipe_b=(1, 32), use_psum_layout=True)
+
+        w_ref = torch.stack([_cpu_fp4_ref(bq[e].cpu(), b_sf[e].cpu(), 1, 32, torch.float32) for e in range(E)])
+        ref_parts = [a[:3].cpu().float() @ w_ref[0].t(), a[3:7].cpu().float() @ w_ref[2].t(),
+                     a[7:10].cpu().float() @ w_ref[4].t(), a[10:12].cpu().float() @ w_ref[7].t()]
+        ref_psum = torch.cat(ref_parts, dim=0)
+        assert _cos(d_psum, ref_psum) >= 0.9999
+
+        # non-psum layout with out-of-order expert assignment
+        m_idx = torch.tensor([7, 0, 4, 2, 0, 7, 2, 4, 0, 2, 2, 4], dtype=torch.int32, device=dev)
+        d_non = torch.empty((M, N), dtype=torch.bfloat16, device=dev)
+        dg.m_grouped_fp8_fp4_gemm_nt_contiguous(a, (bq, b_sf), d_non, m_idx, recipe_b=(1, 32), use_psum_layout=False)
+        ref_non = torch.stack([a[i].cpu().float() @ w_ref[int(m_idx[i].item())].t() for i in range(M)], dim=0)
+        assert _cos(d_non, ref_non) >= 0.9999
+        outs.append(d_psum.clone())
+    assert not torch.allclose(outs[0], outs[1])
+
+
+def test_grouped_bf16_gemm_non_psum_scatter_semantics(dev):
+    """T14D: the ``.tolist()`` grouping must be equivalent to the per-expert ``.nonzero()`` loop it replaced.
+
+    Covers out-of-order experts, rows of one expert split into non-adjacent positions, and indices outside
+    ``[0, E)`` (which the old loop never matched and the new dict must also drop).
+    """
+    E, M, N, K = 4, 10, 16, 32
+    a = torch.randn((M, K), generator=torch.Generator().manual_seed(5), dtype=torch.bfloat16).to(dev)
+    b = torch.randn((E, N, K), generator=torch.Generator().manual_seed(6), dtype=torch.bfloat16).to(dev)
+    # -1 and E+1 are out of range; rows 0/2/4 belong to expert 2 and must all land.
+    m_idx = torch.tensor([2, 0, 2, -1, 2, 1, 3, 0, 4, 3], dtype=torch.int32, device=dev)
+    d = torch.full((M, N), float("nan"), dtype=torch.bfloat16, device=dev)
+    dg.m_grouped_bf16_gemm_nt_contiguous(a, b, d, m_idx, use_psum_layout=False)
+    for row in range(M):
+        g = int(m_idx[row].item())
+        if 0 <= g < E:
+            ref = a[row].float() @ b[g].float().t()
+            assert _cos(d[row:row + 1], ref.unsqueeze(0)) >= 0.9999, row
+        else:
+            assert torch.isnan(d[row]).all(), f"row {row} (expert {g}) must stay untouched"

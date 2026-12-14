@@ -144,6 +144,10 @@ def get_accept_result_host(
     rows_l = _host_list(read_rows, n)
     ftp_l = _host_list(ftp, int(ftp.numel()))
     r2r_l = _host_list(row_to_req, n)
+    # ``DriverSamplingInputs.golden_output`` is ``std::optional<torch::Tensor>`` (csrc/engine/prepare_sample.hpp:53),
+    # so it is None on every plain decode step; the P4 gate reached here with ``has_golden=True`` and crashed
+    # on ``None.reshape`` (T14D, 2026-12-14). Treat a missing tensor as "no golden rows" (all ``-1``).
+    has_golden = has_golden and golden is not None
     if has_golden:
         gold_l = _host_list(golden, n)
         pool_l = _host_list(draft_token_ids_pool, int(draft_token_ids_pool.numel()))

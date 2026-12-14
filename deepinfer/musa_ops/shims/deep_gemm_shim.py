@@ -30,6 +30,16 @@ _FP4_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0
 
 
 _UE8M0_LUT: dict[tuple, torch.Tensor] = {}
+_FP4_LUT_CACHE: dict[tuple[str, torch.dtype], torch.Tensor] = {}
+
+
+def _fp4_lut(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (str(device), dtype)
+    tbl = _FP4_LUT_CACHE.get(key)
+    if tbl is None:
+        tbl = torch.tensor(_FP4_LUT, dtype=dtype, device=device)
+        _FP4_LUT_CACHE[key] = tbl
+    return tbl
 
 
 def ue8m0_lut(device: torch.device | None = None) -> torch.Tensor:
@@ -72,29 +82,78 @@ def _infer_group(dim: int, sdim: int, blk: int | None) -> tuple[int, int]:
     return (dim // sdim, sdim) if dim % sdim == 0 else (max(1, (dim + sdim - 1) // sdim), sdim)
 
 
-def _dequant(x: Any, block_r: int | None, block_c: int | None, dtype: torch.dtype) -> torch.Tensor:
-    if not isinstance(x, tuple):
-        return x.to(dtype)
-    q, sf = x
-    # FP4 e2m1 pairs arrive as int8 (T12b packs them bit-exactly as int8) or uint8; two 4-bit values
-    # share a byte, so the dequantized width is twice the stored width. Distinguished from an FP8
-    # payload by the scale grid: an FP4 weight keeps cols/32 scales while FP8 keeps cols/128.
-    # Measured layout (T13): q is int8 (52, 4608, 2560) with scales (52, 4608, 40). 2560 stored
-    # bytes = 5120 logical fp4 columns; 40 int32 scales = 160 ue8m0 bytes = 5120/32 groups. So the
-    # fp4 test is `stored_cols * 2 == scale_bytes * 32`, with scale bytes = sf_cols * 4.
-    is_fp4 = (
+def _is_fp4(q: torch.Tensor, sf: torch.Tensor | None) -> bool:
+    return (
         q.element_size() == 1
         and q.dtype in (torch.uint8, torch.int8)
         and sf is not None
         and int(q.shape[-1]) * 2 == int(sf.shape[-1]) * 4 * 32
     )
-    if q.dtype == torch.uint8 or is_fp4:
+
+
+# T14D: the Triton dequant kernels in ``kernels/fp4_dequant_musa.py`` are DISABLED.
+# (1) They are a branch-invariant second implementation of a path the non-Triton code below already gets
+#     bit-exact (tests/musa/test_deep_gemm_shim.py::test_fp4_dequant_matches_ref), so they carry real risk
+#     for unproven gain on the shapes that matter.
+# (2) The gate admitted a uint8 scale grid, but the kernel indexes ``sf`` as one ue8m0 byte per scale column
+#     while the measured layout is int32 word packing (``_unpack_sf``: 4 bytes per word). On the uint8 grid
+#     used by T14B's test the kernel also overrides ``out``'s width, emitting (R, C_stored) where the shim
+#     contract is (R, 2*C_stored) -- the test only passed because it never checked the width.
+# The int32 expert-weight grid from ``v4_modules/containers.py`` and ``PlatformMusa.fp8_sf_type`` are both
+# int32, so fp4 weights never reach the uint8 branch; a byte grid exists only for FP8 payloads, where
+# ``_is_fp4`` is False anyway. Enabling needs that contract settled first -- tracked as ``to-be-GPU-ized``
+# in docs/musa/SLOW_OPS_BACKLOG.md.
+_TRITON_DEQUANT_ENABLED = False
+
+
+def _dequant(
+    x: Any,
+    block_r: int | None,
+    block_c: int | None,
+    dtype: torch.dtype,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if not isinstance(x, tuple):
+        res = x.to(dtype)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+    q, sf = x
+    # FP4 e2m1 pairs arrive as int8 (T12b packs them bit-exactly as int8) or uint8; two 4-bit values
+    # share a byte, so the dequantized width is twice the stored width. Distinguished from an FP8
+    # payload by the scale grid: an FP4 weight keeps cols/32 scales while FP8 keeps cols/128.
+    is_fp4 = _is_fp4(q, sf)
+    want_fp4 = (q.dtype == torch.uint8) or is_fp4
+    if _TRITON_DEQUANT_ENABLED and q.device.type == "musa" and q.ndim == 2 and dtype in (torch.bfloat16, torch.float32) and _triton_sf_ok(sf, q.device):
+        R = int(q.shape[0])
+        C = int(q.shape[1]) * (2 if want_fp4 else 1)
+        if sf is None:
+            gr, gc, fit = 1, (2 if want_fp4 else 1), True
+        else:
+            sf_c = int(sf.shape[-1]) * (4 if sf.dtype == torch.int32 else 1)
+            gr, kr = _infer_group(R, int(sf.shape[-2]), block_r)
+            gc, kc = _infer_group(C, sf_c, block_c)
+            fit = (kr <= int(sf.shape[-2])) and (kc <= sf_c) and (kr * gr >= R) and (kc * gc >= C)
+        if want_fp4 and fit and (gc >= 2 and gc % 2 == 0):
+            from deepinfer.musa_ops.kernels import fp4_dequant_musa
+            return fp4_dequant_musa.dequant_fp4_2d(q, sf, gr, gc, dtype, out=out)
+        if (not want_fp4) and q.dtype == torch.float8_e4m3fn and fit:
+            from deepinfer.musa_ops.kernels import fp4_dequant_musa
+            return fp4_dequant_musa.dequant_fp8_2d(q, sf, gr, gc, dtype, out=out)
+
+    if want_fp4:
         q = q.view(torch.uint8)
-        lut = torch.tensor(_FP4_LUT, dtype=dtype, device=q.device)
-        qf = lut[torch.stack([q & 0xF, (q >> 4) & 0xF], dim=-1).reshape(*q.shape[:-1], q.shape[-1] * 2).long()]
+        lut = _fp4_lut(q.device, dtype)
+        qf = out if (out is not None and out.shape == (*q.shape[:-1], q.shape[-1] * 2) and out.dtype == dtype and out.device == q.device) else torch.empty((*q.shape[:-1], q.shape[-1] * 2), dtype=dtype, device=q.device)
+        qf[..., 0::2] = lut[(q & 0xF).long()]
+        qf[..., 1::2] = lut[((q >> 4) & 0xF).long()]
     else:
         qf = q.to(dtype)
     if sf is None:
+        if out is not None and qf is not out:
+            out.copy_(qf)
+            return out
         return qf
     sf_f = _unpack_sf(sf)
     while sf_f.ndim < qf.ndim:
@@ -104,21 +163,25 @@ def _dequant(x: Any, block_r: int | None, block_c: int | None, dtype: torch.dtyp
     gc, kc = _infer_group(C, sf_f.shape[-1], block_c)
     sf_c = sf_f[..., :kr, :kc].to(dtype)
     if R % gr == 0 and C % gc == 0:
-        return (qf.view(*qf.shape[:-2], R // gr, gr, C // gc, gc) * sf_c.unsqueeze(-2).unsqueeze(-1)).reshape_as(qf)
-    return qf * sf_c.repeat_interleave(gr, dim=-2).repeat_interleave(gc, dim=-1)[..., :R, :C]
+        res = (qf.view(*qf.shape[:-2], R // gr, gr, C // gc, gc) * sf_c.unsqueeze(-2).unsqueeze(-1)).reshape_as(qf)
+    else:
+        res = qf * sf_c.repeat_interleave(gr, dim=-2).repeat_interleave(gc, dim=-1)[..., :R, :C]
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 def bf16_gemm_nt(a: torch.Tensor, b: torch.Tensor, d: torch.Tensor, c: torch.Tensor | None = None) -> None:
     if a.shape[0] == 0 or b.shape[0] == 0:
         return
     if c is None and d.dtype == torch.bfloat16 and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16:
-        res = torch.matmul(a, b.t())
         # ``d`` may be a row slice of a grouped-GEMM output (``d[start:end]``), i.e. non-contiguous
         # in the row stride; ``out=`` rejects that layout, so copy instead of narrowing the result.
         if d.is_contiguous():
             torch.matmul(a, b.t(), out=d)
         else:
-            d.copy_(res)
+            d.copy_(torch.matmul(a, b.t()))
         return
     res = torch.matmul(a.float(), b.float().t()) if d.dtype == torch.float32 else torch.matmul(a.to(torch.bfloat16), b.to(torch.bfloat16).t()).float()
     d.copy_((res + c.float() if c is not None else res).to(d.dtype))
@@ -170,20 +233,30 @@ def _grouped_gemm_impl(a: Any, bq: torch.Tensor, b_sf: torch.Tensor | None, d: t
         a = _dequant(a, recipe_a[0], recipe_a[1], dt)
     if a.shape[0] == 0:
         return
-    get_bg = lambda g: bq[g] if b_sf is None else _dequant((bq[g], b_sf[g]), recipe_b[0], recipe_b[1], dt)
+    if b_sf is not None and bq.ndim == 3:
+        is_fp4_b = _is_fp4(bq[0], b_sf[0]) or (bq.dtype == torch.uint8)
+        w_cols = int(bq.shape[2]) * (2 if is_fp4_b else 1)
+        w_buf = torch.empty((int(bq.shape[1]), w_cols), dtype=dt, device=bq.device)
+        get_bg = lambda g: _dequant((bq[g], b_sf[g]), recipe_b[0], recipe_b[1], dt, out=w_buf)
+    else:
+        get_bg = lambda g: bq[g] if b_sf is None else _dequant((bq[g], b_sf[g]), recipe_b[0], recipe_b[1], dt)
+    E = int(bq.shape[0])
     if use_psum_layout:
         start = 0
         for g, end in enumerate(m_indices.tolist()):
-            if end > start:
+            if end > start and g < E:
                 bf16_gemm_nt(a[start:end], get_bg(g), d[start:end], None)
             start = end
         return
-    for g in range(bq.shape[0]):
-        idx = (m_indices == g).nonzero(as_tuple=False).squeeze(-1)
-        if idx.numel() > 0:
-            tmp = torch.empty((idx.numel(), d.shape[1]), dtype=d.dtype, device=d.device)
-            bf16_gemm_nt(a.index_select(0, idx), get_bg(g), tmp, None)
-            d.index_copy_(0, idx, tmp)
+    groups: dict[int, list[int]] = {}
+    for row_i, g in enumerate(m_indices.tolist()):
+        if 0 <= g < E:
+            groups.setdefault(g, []).append(row_i)
+    for g, rows in groups.items():
+        idx = torch.tensor(rows, dtype=torch.long, device=a.device)
+        tmp = torch.empty((len(rows), d.shape[1]), dtype=d.dtype, device=d.device)
+        bf16_gemm_nt(a.index_select(0, idx), get_bg(g), tmp, None)
+        d.index_copy_(0, idx, tmp)
 
 
 def m_grouped_bf16_gemm_nt_contiguous(a: torch.Tensor, b: torch.Tensor, d: torch.Tensor, m_indices: torch.Tensor,

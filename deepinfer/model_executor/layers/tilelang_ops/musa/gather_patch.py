@@ -110,14 +110,23 @@ def _accept_entry(
 
 
 class _AcceptKernel:
-    """``ops.get_accept_result_tl``-shaped lookalike: ``kernel(has_golden)(*args)`` runs ``_accept_entry``."""
+    """Full-body stand-in for ``sampler.get_accept_result``.
 
-    def __call__(self, has_golden: bool) -> Any:
-        def _run(*args: Any) -> None:
-            _accept_entry(*args)
+    ``sampler.py:474`` calls it with the eight verification arguments and expects the three tensors back,
+    i.e. the interface's own signature (``tilelang_ops/sampler.py:251``), which allocates the outputs and
+    runs ``ops.get_accept_result_tl(has_golden)(...)`` internally. Mirroring the kernel-factory shape instead
+    (``kernel(has_golden)(*args)``) raises ``TypeError: takes 2 positional arguments but 9 were given`` on the
+    first decode step (T14D gate, 2026-12-14). ``has_golden`` is derived exactly as the interface derives it.
+    """
 
-        _run.__name__ = "get_accept_result_tl"
-        return _run
+    def __call__(self, raw_accept, golden, draft_token_ids_pool, read_rows, candidate_token_ids,
+                 is_verify, ftp, row_to_req):
+        accept = torch.empty_like(raw_accept)
+        is_final = torch.empty_like(raw_accept)
+        token_ids = torch.empty_like(candidate_token_ids)
+        _accept_entry(raw_accept, golden, draft_token_ids_pool, read_rows, candidate_token_ids, is_verify,
+                      ftp, row_to_req, token_ids, accept, is_final)
+        return token_ids, accept, is_final
 
 
 def _route(iface_name: str, attr_factory: str, attr: str, entry: Any) -> bool:
