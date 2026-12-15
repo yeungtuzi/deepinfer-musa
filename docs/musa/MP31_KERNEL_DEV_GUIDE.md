@@ -216,4 +216,40 @@ MP31 每个线程的可用物理寄存器极其宝贵，一旦超限编译器会
 4. **直调 `llm_engine.step()` 须用 `RequestOutput.clone(raw_output)` 解包**：
    - `llm_engine.step()` 返回 C++ `np.uint64` 句柄；直接读取 `.request_id` 会抛 `AttributeError: 'numpy.uint64' object has no attribute 'request_id'`（导致 rank 0 崩溃、其余 7 卡阻塞）。须遵循 [llm.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/entrypoints/llm.py#L181) 调用 `RequestOutput.clone(raw_output)` 后再访问字段。
 
+---
+
+## 12. 方案 B：MP31 原生 MXFP4 MegaMoE（MTLink P2P IPC + SMEM 直查表）实测经验
+
+> 基于 `MooreThreads/mate` v0.2.8.post3 与 `MUTLASS` 改造，将 Decode（`T <= 128` tokens/rank）阶段 40 层 MoE 的 `EP dispatch + 2×Grouped GEMM + SwiGLU + EP combine` 收口为 2 个持久化 TME + SQMMA Mega-Kernel（[mp31_mxfp4_mega_moe_stage1.hpp](file:///root/lvllm/repos/deepinfer-musa/deepinfer/musa_ops/csrc/mp31_mxfp4_mega_moe_stage1.hpp)、[mp31_mxfp4_mega_moe_stage2.hpp](file:///root/lvllm/repos/deepinfer-musa/deepinfer/musa_ops/csrc/mp31_mxfp4_mega_moe_stage2.hpp)），**零额外权重显存**（在线 MXFP4→FP8 SMEM 解包），`T > 128` 自动走 `EPBuffer` 回退保留 Prefill 全速。环境变量 `DEEPINFER_MUSA_MEGA_MOE=1` 默认开启（设为 `0` 可切回 Round 11 MCCL/EP 路径）。
+
+### 12.1 持久核资源配比、TME 编译器约束与 SF 布局消融（MP31 实测）
+
+1. **Producer Warp Occupancy 决定一切（4 warp 慢 10× → 16 warp 快 4.75×）**：
+   - MTT S5000 单 MP 拥有 `regsPerBlock = 131,072`、`maxThreadsPerBlock = 1024`、`maxThreadsPerMP = 3072`、`smemPerBlock = 196,608 B`（60 MP）。
+   - V2 若只给 Producer 配 4 个 warp（每 sub-core 仅 1 warp），ALU 解码与 SMEM 访存延迟完全暴露，单卡 `T=32` 高达 `8,092–12,070 us`（对照 TME-only 空核仅 `765.4 us`）；充分利用 MP31 大寄存器/大线程块红利扩展为 **16 个 Producer warp（512T）+ 8 个 Consumer warp（256T）+ 4 个 Dispatch/Store warp（128T）= 896T CTA**，实测 `regs = 105..107, localSizeBytes = 0`（零溢出），单卡 `T=32` 骤降至 **`2,573.9 us`**（Stage1 `1,691.2 us` + Stage2 `887.9 us`，加速 `4.75×`）。
+2. **`mcc 5.1.0` 单调用点 TME 寄存器约束**：
+   - 对同一个 `MUtensorDescriptor` 在源码中展开两个 `MP31_TME_LOAD_3D` 调用点（prologue + mainloop）时，`mcc 5.1.0` 会触发 `no registers from class available to allocate`（退出码 `70`）失败。
+   - **规范**：将预取与主循环收拢进单个统一 `step = 0..kNumKBlocks` 循环体 + 标量阶段翻转标志（`w_load_stage / w_empty_phase / w_use_stage / w_full_phase`），配合 `-Od3 -O2 -mllvm -mtgpu-load-cluster-mutation=1 -mllvm --num-dwords-of-load-in-mutation=64` 稳定通过且零局部内存溢出。
+3. **行主序 `sf` 读 + 4-lane `__shfl_sync` 广播优于列主序 `sf`**：
+   - 每 4 个相邻 `k_grp` 线程共享同一个 `int32` SF 打包字（含 4 组 `gk=32`），仅 `k_grp == 0` 发起 `__ldg` 再经 `__shfl_sync`  warp 内广播可减少 4× SF 访存；实测行主序 SF + 4-lane 广播在 `kb=0..39` 上 L1 命中率显著高于列主序跨步读取（`2,599 us` vs `2,882 us`）。
+4. **解包原语终版选型：`EXP_SHIFT = +6` 的 9.5 KB SMEM 直接查表**：
+   - MP31 标量 HW FP4 指令 `__musa_cvt_fp4x2_to_halfraw2` 实测最慢（`29,308 us`）；1 KB SWAR112 LUT（`EXP_SHIFT = +9`, `sf ∈ [112..124]`）虽降至 `1,353 us`，但**全模型扫描发现真实权重超出 `[112..124]`**（见 §12.2）。
+   - V4 改用 `uint16_t lut_fp8[19][256]`（`9,728 B`, `EXP_SHIFT = +6`, `w_inv_scale = 2^-6 = 1/64.0`）：行 0 全零映射 `<=109`，行 `1..18` 覆盖 `110..127`——其中 **`[113..127]` 100% 位精确**、`[110..112]` 精确 IEEE-754 最近偶数舍入，既消灭原 SWAR 移位/掩码算术指令，又把 8 卡精度提升至 **`cos = 0.999972..0.999977`**、8 卡算子较 R11 再加速至 **`2.08×–2.72×`**。同时须保证 `Stage1`（`192,256 B`）与 `Stage2`（`173,824 B`）动态 SMEM 不超 `196,608 B`，且宿主侧 `_DECODE_SWAR112_INV_SCALE` 与设备侧 `l2_w_inv_scale` **必须成对保持 `1.0/64.0`**。
+
+### 12.2 真实权重分布、Graph 跨卡分叉死锁与 IPC 工程红线
+
+1. **全量 40 层 `DeepSeek-V4.1-Flash-1017` MXFP4 scale 分布（实测 47,232 张量 / 174 亿块）**：
+   - `w1: [112, 125]`、`w2: [112, 127]`、`w3: [111, 126]`，全局 **`[111, 127]`**（如 `layers.0.ffn.experts.79.w2.scale` 即含 `125`）。合成单测仅测 `[112, 124]` 会掩盖该问题。
+2. **⛔ MUSA Graph Capture 绝不能跳过跨卡一致性决议（`bench_p7` 挂死根因）**：
+   - 当 Rank 1 持有 `sf_code = 125` 而其余 7 卡均 `<= 124` 时，Warmup 因走了 `dist.all_reduce(MAX)` 全部统一回退 `EPBuffer` 得以顺利通过；但 Graph Capture 曾以 `if not capturing` 跳过跨卡 `all_reduce`，导致 7 张卡把 `MegaMoE`（`mtlink_barrier`）录进图、1 张卡把 `EPBuffer`（`MCCL`）录进图，进入真实 replay 瞬间 8 卡 `100% GPU` 永久死锁。
+   - **规范**：通过 `MusaMegaMoESymmBuffer.resolve_use_decode(...)` 将 Eager Warmup 阶段的跨卡权重安全共识（`all_reduce(MAX)`）缓存在 `_global_weight_ok_cache` 中供 Capture 期直接复用，捕获前若缓存未命中宁可统一返回 `False` 走 `EPBuffer` 也不许局部私自进 `MegaMoE`；同时取消 `is_mxfp4_swar112_weight_safe` 中易误驱逐缓存的 `weakref` 回调。
+3. **跨卡 P2P IPC 对称缓冲区分配与对齐铁律**：
+   - 对称缓冲区必须使用 **原生 `musaMalloc` + `musaMemset`**（4096 B 对齐，`MUSACachingAllocator` 显存池指针不可安全用于多进程 IPC 导出）；
+   - `unified::BufferLayout` 要求 `num_max_tokens_per_rank % 256 == 0`（不可直接传 `128` 构造布局）；
+   - EPLB 冗余专家（`examples/_config.py` 默认 `+32`）使实际物理专家数为 **`416`**（每卡 `52`）而非 `384`（`48`），核模板与 `SymmBuffer` 准入必须同时实例化 `(8, 384)`、`(8, 416)` 与 `(1, 48)`。
+4. **其余关键坑点（实测捕获并修复）**：
+   - **`prepare_inputs` 无符号下溢**：32-elem 子块全零（`c_sub = 0`）且相邻子块 `cmax >= 127` 时，无符号减法 `c_sub - cmax + 127u` 会回绕生成 `2^127` 极值并污染输入；必须先求 `diff = cmax - c_sub`，`diff >= 127u` 时直接置 `ratio = 0.0f`；
+   - **`torch_musa` `index_add_` 损坏行数据**：参考验证改用显式逐行 `.add_`；
+   - **`shared_l1_acts_sf` M-major + 共享专家 `c=None` 快路径**：Placeholder 与 `MusaMegaMoESymmBuffer` 的 `shared_l1_acts_sf` 均须按 `hidden // 128`（非 `intermediate_hidden // 128`）分配为 `128` 行对齐 M-major 视图以匹配 Layer 0 `norm.py`；`_run_shared_expert_for_mega_moe` 必须保持 `c=None` 传入 `fp8_fp4_gemm_nt(..., recipe=(1, 1, 32))`（`c` 非空会跳过 `fp8_block_gemv_musa`）再 `.add_(shared_out)`。
+
 

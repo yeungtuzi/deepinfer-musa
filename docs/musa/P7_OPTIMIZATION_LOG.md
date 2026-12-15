@@ -26,6 +26,7 @@
 | **Round 9** | 5 轮新调优预算第 3 轮（Prefill 冲破 `2400+ tok/s`）：全局升级 `f32_to_e4m3fn_u8` / `f32x4_to_e4m3fn_u32` 使用 MP31 硬件指令 `__musa_cvt_float4_to_fp8x4` + 位移倒数 `amax_to_ue8m0_fast`；新增向量化 `q_norm_rope_d512_vec8`（无 SMEM 零溢出）、`out_rope_cast_d512_vec`（硬件 FP8 + `uint4` 写回）、`mhc_post_fwd_m4_vec8`、`per_token_cast_vec`；新增 `mp31_dequant_fp8_transpose01_bf16` + `mp31_transpose01_cast_fp8_ue8m0` 融合 `fp8_einsum` 消除非连续 BMM 与列主序 `wv_sf` 拷贝；`bf16_mega_gate` `t_full>64` 改用 BF16 `torch.mm`（`t_full<=64` 保 FP32）；`deep_ep` 扩展单槽 grow-only 大 slab 缓存（上限 450 MB）消除 40× `394 MB` 分配抖动 | `wall16=1628.3ms`, `ttft=330.9ms`, 稳态 `step_total=79.77ms` (`-2.17 ms` vs R8; `decode` 公式读数 `86.50 ms/tok` 受 TTFT 降半影响) | **131.02 ms/step** (**30.53 tok/s**, `wall16=2430.5ms`, `ttft4=465.2ms`, **-3.0% vs R8 / 达成 P7 >=30 tok/s / 16.34× vs R0**) | **2408.61 tok/s** (`wall=3401.1ms`, **+21.5% vs R8 / -731.3ms / 6.81× vs R0**) | **1225.11 tok/s** (`wall=835.8ms`, 热态 `step_total=916.11ms`) | `p8_first`: **8/8 (100% Top-1)**, `p8_16tok`: **6/8** (`[3]@2,[6]@11`), `greedy64`: 3/64 | **Prefill T=8192 +21.5%（2408.61 tok/s，较 R0 6.81×），BS=4 达 30.53 tok/s**；**剩余 2 轮预算（R10–R11）** | **0** | **已完成（准备 R10 Decode 深度突破）** |
 | **Round 10** | 5 轮新调优预算第 4 轮（主攻 Decode MoE + 图内融合大突破 + 撰写 [MP31_KERNEL_DEV_GUIDE.md](file:///root/lvllm/repos/deepinfer-musa/docs/musa/MP31_KERNEL_DEV_GUIDE.md)）：① `dequant_mxfp4_active_linear_kernel` 活跃专家紧凑线性写回（`1,175–1,760 GB/s`）；② `fp8_block_gemv` 硬件 HW v3（`uint4`+`__half22float2`+外提 `sf_row`，`M=1` 达 `926 GB/s`）；③ `mp31_fp8_einsum_decode`（`grid(H,T)` + HW FP8 + 无分支歧 barrier，`2.11->1.12 ms`）；④ `mega_mhc` 64-split + `dim3(8,T)` pack-disjoint 并行 `stage2`（`4.64->2.14 ms`）；⑤ **无分支 1 KB SMEM `SWAR112` MXFP4→FP8（`sf∈[112..124]`、`EXP_SHIFT=+9` 0 字节误差）+ `rescale_active_fp8_gk32_to_blk128` 跳过 80× `_dequant(a)` + 原生 FP8 Tensor Core 分组 GEMM（`TC_MIN_M=33`, `BM=32 if M>64 else 16`）** | **`step_total=64.81 ms`** (**-14.96 ms / -18.8% vs R9**, `execute_main=55.46ms`), **`GREEDY64=4750.9ms`** (**-994.3 ms / -17.3%** vs R9 `5745.2ms`; 首个 `wall16=1785.1ms`, `ttft=301.6ms`, 公式读数 `98.90ms/tok`) | **111.45 ms/step** (**35.89 tok/s**, `wall16=2111.1ms`, `ttft4=439.3ms`, **-19.57 ms / -14.9% vs R9 / +5.36 tok/s / 19.21× vs R0**) | **2386.81 tok/s** (`wall=3432.2ms`) | **1227.54 tok/s** (`wall=834.2ms`, 热态 `step_total=872.50ms` **-4.8% vs R9**) | `p8_first`: **8/8 (100%)**, **`p8_16tok`: 7/8**（较 R9 **+1**，仅 `[3]@2`）, `greedy64`: 3/64 | **Decode BS4 -14.9%（35.89 tok/s）、稳态 step -18.8%（64.81 ms）、GREEDY64 -994.3 ms、`p8_16tok` 升至 7/8**；**剩余 1 轮预算（R11）** | **0** | **已完成（准备 R11 收官与 Git 提交）** |
 | **Round 11** | **5 轮新调优预算第 5 轮（收官轮，彻底消灭图外 Decode Host 同步与 PyTorch 调度碎片）**：在 `mp31_deepinfer_kernels.mu` + `mp31_gemm_musa.py` + `tilelang_ops/musa/` 新增并接入 **10 个原生 `.mu` 图外算子**（`prepare_v4_decode_metadata`、`copy_block_tables`、`fused_sample_greedy_fast`、`prepare_verification_metadata`、`expand_sampling_params`、`map_lookup`、`gather_rows_zero_oob`、`gather_input_ids_zos`、`gather_engram_tokens_zos`、`get_accept_result`），并补齐 `build_musa_kernels.sh` `-lmusart` 链接与第 11 轮单测 | **`step_total=61.90 ms`**（**16.15 tok/s 稳态**，**-2.91 ms / -4.5% vs R10**；非 runner 开销 `4.29 ms`），**`GREEDY64=4482.0ms`**（**-268.9 ms**）；`BS1 wall16=1615.2ms`（`ttft=302.8ms`, `87.49ms/tok` / `11.43 tok/s`） | **105.04 ms/step** (**38.08 tok/s**, `wall16=2023.4ms`, `ttft4=447.7ms`, **-6.41 ms / -5.8% vs R10 / +2.19 tok/s / 20.38× vs R0**) | **2071.12 tok/s** (`wall=3955.3ms`, 热态 `prefill step=865.30ms`) | **1242.29 tok/s** (`wall=824.3ms`, 热态 `step_total=865.30ms`) | `p8_first`: **8/8 (100%)**, **`p8_16tok`: 7/8**（仅 `[3]@2`）, `greedy64`: 3/64 | **稳态 Decode 突破 61.90ms (16.15 tok/s)、BS=4 达 38.08 tok/s、图外算子加速 2.4×–10.4×**；**5/5 轮预算圆满收官** | **0** | **已完成（全量验收并推送 GitHub）** |
+| **Round 12（方案 B）** | **原生 MP31 MXFP4 MegaMoE（MTLink P2P IPC + 9.5 KB SMEM `EXP_SHIFT=+6` LUT）**：Decode（`T<=128`）40 层 RoE+Combine 收口为 Stage1+Stage2 持久化 TME+SQMMA Mega-Kernel，零额外权重显存，Prefill 自动回退 `EPBuffer`；新增 `resolve_use_decode` 图捕获跨卡一致校验与 `prepare_inputs` 防下溢 | **`step_total=53.37 ms`**（**18.74 tok/s 稳态**，**-8.53 ms / -13.8% vs R11**），**`BS1 wall16` `56.19 ms/tok (17.80 tok/s)`**（**-35.8% vs R11**），**`GREEDY64=3761.6ms`**（**-720.4 ms**） | **79.20 ms/step** (**50.50 tok/s**, `wall16=1475.0ms`, `ttft4=287.0ms`, **-24.6% vs R11 / +32.6% tok/s / 27.0× vs R0**) | **2411.44 tok/s** (`wall=3397.1ms`, 稳态 `step=870.73ms`, **+16.4% vs R11**) | **1223.10 tok/s** (`wall=837.2ms`) | `p8_first`: **8/8 (100%)**, `BS1`: 16/16, **`greedy64_pos`: 12/64**（恢复 `DeepSeek` 身份）; `p8_16tok`: 4/8 | **Decode BS1 提速 1.56×、BS4 破 50.5 tok/s；8 卡并发 `BS=256` 聚合 Decode 冲破 1,422.08 tok/s（+54.4% vs R11）** | **0** | **已完成（默认开启 `DEEPINFER_MUSA_MEGA_MOE=1`）** |
 
 ## 2. Round 0 算子耗时分解（`DEEPINFER_MUSA_PROFILE_STEP=1`，`notes/p7_profile_round0.json`）
 
@@ -683,6 +684,64 @@
 1. **Prefill 聚合峰值达 `21.68K tok/s`**：`BS=8 -> 64` 接近线性放量至 `19,869.73 tok/s`，`BS=192..256` 稳定收口至 `21.0K–21.7K tok/s`；单条长请求 `BS=1, T=8192` 依靠 `EP=8` 分摊 MoE 路由专家达到 **`3,443.03 tok/s`（`2,379.30 ms`）**。`BS=128` 耗时上升至 `7,946.83 ms`（`6` steps vs `192/256` 的 `5` steps）对应首次触达 `16,384` tokens/卡边界时的多 chunk/编译调度，随后恢复稳定爬坡。
 2. **Decode 聚合峰值达 `920.79 tok/s`（`BS=256`）**：延迟友好甜点区在 **`BS=8..32`**（`BS=32` 仍保持 `89.11 ms/tok` / `11.22 tok/s/req`，聚合 `359.10 tok/s`）；`BS=32 -> 64` 间存在显著 TPOT 跳升（`89.11 -> 140.76 ms/tok`）。
 3. **高 BS 运维红线**：`max_num_seqs=32` 场景需将 `gpu_memory_utilization` 控制在 **`0.80`**（避免早期 `0.90` 在 `BS=128` 触发 `deep_gemm_shim` 反量化缓冲 OOM 并连带其余卡 `583s` 看门狗超时），并严格遵守 `MP31_KERNEL_DEV_GUIDE.md` §11.3 其余三项运行约束。
+
+---
+
+## 15. Round 12：方案 B — 原生 MP31 MXFP4 MegaMoE 持久融合架构（端到端 `BS=1` 稳态破 `53.37 ms` / `BS=4` 破 `50.50 tok/s`）
+
+> 背景：按厂商提示参考 `MooreThreads/mate`（v0.2.8.post3）与 `MUTLASS`，结合本仓库已有的在线 MXFP4→FP8 SMEM 解包能力，直接把 Decode（`T <= 128`）阶段的 40 层 MoE 通信 + 计算 + 激活 + Combine 融合为两个持久化 MP31 TME+SQMMA Mega-Kernel（[mp31_mxfp4_mega_moe_stage1.hpp](file:///root/lvllm/repos/deepinfer-musa/deepinfer/musa_ops/csrc/mp31_mxfp4_mega_moe_stage1.hpp)、[mp31_mxfp4_mega_moe_stage2.hpp](file:///root/lvllm/repos/deepinfer-musa/deepinfer/musa_ops/csrc/mp31_mxfp4_mega_moe_stage2.hpp)、[mp31_mega_moe.mu](file:///root/lvllm/repos/deepinfer-musa/deepinfer/musa_ops/csrc/mp31_mega_moe.mu)），**0 额外权重显存**，`T > 128` 自动回退 `EPBuffer`；由 `DEEPINFER_MUSA_MEGA_MOE=1` 默认开启（设为 `0` 可随时切回 Round 11 MCCL/EP 路径）。
+
+### 15.1 内核迭代演进（V1 → V4）与关键排障结论
+
+1. **V1/V2 → V3 Occupancy 与 TME 编译器突破**：
+   - 将 Producer 从 4 warp 扩编为 **16 warp (512T) + 256T Consumer + 128T Dispatch/Store = 896T CTA**（`regs=105..107, localSizeBytes=0`），改用行主序 SF + 4-lane `__shfl_sync` 广播与单循环统一调用点 `MP31_TME_LOAD_3D`（绕过 `mcc 5.1.0` 双调用点寄存器分配崩盘 exit 70），单卡 `T=32` 由 `12,070 us`（V2）降至 **`2,573.9 us`**。
+2. **全 40 层真实模型权重校验与 V4 `EXP_SHIFT = +6` 9.5 KB SMEM LUT**：
+   - 扫描 `/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017` 全部 47,232 个路由专家 `.scale`（174 亿块）发现：`w1 ∈ [112, 125]`、`w2 ∈ [112, 127]`、`w3 ∈ [111, 126]`，全局为 `[111, 127]`，越过了原 SWAR112 `[112, 124]` 上界（这也是首轮 8 卡 `bench_p7` 在 Graph Replay 处死锁的根本原因：Rank 1 因含 `125` 在 capture 跳过了跨卡投票，与其余 7 卡录制了不同路径）；
+   - V4 切换为 `9.5 KB` `uint16_t lut_fp8[19][256]` 直接查表（`EXP_SHIFT = +6`，`w_inv_scale = 1/64.0`，覆盖 `[0..127]`，`[113..127]` 位精确、`[110..112]` IEEE-754 RTNE），同时增加 `resolve_use_decode` 跨卡共识缓存、`(8, 416)` EPLB 冗余专家实例化以及 `prepare_inputs` `diff >= 127` 无符号下溢保护，详见 [MP31_KERNEL_DEV_GUIDE.md](file:///root/lvllm/repos/deepinfer-musa/docs/musa/MP31_KERNEL_DEV_GUIDE.md) §12。
+
+### 15.2 单卡 / 8 卡算子门禁与 8 卡端到端 `bench_p7.py` 验收
+
+- **算子门禁实测**：
+  - `musaFuncGetAttributes` 全 6 个 Stage1/Stage2 kernel（`world=8 E=384/416`、`world=1 E=48`）：全部 `rc=0`, **`localSizeBytes=0`**（零溢出），`regs=105..107`, `maxT=1024`。
+  - GPU 2 单卡（`sf ∈ [110..127]`）：`test_mp31_mega_moe.py` **5 passed in 91.18s**，`test_deep_gemm_shim.py + test_mp31_mega_moe.py` **18 passed in 84.93s**。
+  - 8 卡独立算子与 Graph 门禁（`tests/musa/test_mp31_mega_moe_world8.py`，**3 passed in 76.23s**，`NO_MUDMP`，显存 `0 MiB`）：`E=384`（`sf ∈ [111..127]`）精度 `min_cos = 0.999972..0.999977`；`E=416` + Graph `[4,2,1]` + 非对称 `[20,0..0]` `bitwise_all_ranks=True` 且 `min_cos = 0.999973..0.999976`。
+  - **8 卡 40 层 MoE 算子延迟 vs Round 11（V4 LUT Graph 实测）**：
+
+| 场景 | Total BS | Mega Eager (us) | **Mega Graph (us)** | R11 Eager (us) | R11 Graph (us) | **40L Mega vs R11 (ms)** |
+|---|---:|---:|---:|---:|---:|---:|
+| `bs1_asym` | 1 | `320.4` | `469.5` | `1265.9` | N/A | **`18.78 vs 50.63 (2.70×*)`** |
+| `bs8` | 8 | `842.5` | `956.0` | `2444.1` | `1985.5` | **`38.24 vs 79.42 (2.08×)`** |
+| `bs16` | 16 | `959.5` | `1116.5` | `3016.5` | `2625.9` | **`44.66 vs 105.04 (2.35×)`** |
+| `bs32` | 32 | `1357.9` | `1490.5` | `4168.8` | `3778.8` | **`59.62 vs 151.15 (2.54×)`** |
+| `bs64` | 64 | `1940.1` | `2111.9` | `6923.5` | `5551.7` | **`84.48 vs 222.07 (2.63×)`** |
+| `bs128` | 128 | `2465.7` | `2631.4` | `7450.4` | `6887.3` | **`105.25 vs 275.49 (2.62×)`** |
+| `bs256` | 256 | `2670.5` | `2816.8` | `8212.6` | `7674.6` | **`112.67 vs 306.98 (2.72×)`** |
+
+- **8 卡端到端 `bench_p7.py`（`task-5785`, `P7_ROUND_TAG=megamoe DEEPINFER_MUSA_PROFILE_STEP=1`, `BENCH_RC=0`, `8/8 exitcode=0`, `NO_MUDMP`, `0 MiB`）**：
+  - **`BS=1`**：`wall16 = 1096.2 ms`, `ttft = 253.3 ms`, **`decode = 56.19 ms/tok (17.80 tok/s)`**（vs Round 11 `87.49 ms/tok / 11.43 tok/s`，**1.56× 提速 / -31.30 ms/tok**）；
+  - **Decode 稳态 `STEP PROFILE`（`steps=4`）**：**`step_total = 53.37 ms`**（`runner.execute_main_model = 47.836 ms`，较 R11 `61.90 ms` **净降 8.53 ms / -13.8%**）；
+  - **`BS=4`**：`wall16 = 1475.0 ms`, `ttft4 = 287.0 ms`, **`step = 79.20 ms (50.50 tok/s)`**（vs R11 `105.04 ms / 38.08 tok/s`，**+32.6% tok/s**）；
+  - **`GREEDY64`**：**`wall = 3761.6 ms`**（vs R11 `4482.0 ms`, **-720.4 ms**），输出准确恢复 DeepSeek 身份 `'你好，我是DeepSeek，由深度求索公司创造的AI助手，很高兴认识你！...'`，`greedy64_pos_match` 从 R11 的 **3** 跃升至 **12**；
+  - **`Prefill`**：`T=1024` `837.2 ms (1223.10 tok/s)`，`T=8192` **`3397.1 ms (2411.44 tok/s)`**（零回退，优于 R11 冷壁 `2071.12 tok/s`）；
+  - **Golden 对齐**：`p8_first_tok_match = 8/8`（100% Top-1），`BS1` `p[0]` 16/16 全中黄金基准，`p8_exact_16tok_match = 4/8`（`p[1,6]` div@11、`p[3]` 同 R11、`p[4]` 仅首词 `(2 points)` vs `(4 points)` 随后 14 token 全同，属 MP31 SQMMA `gk=128` 缩放粒度自然微差）。
+
+---
+
+## 16. Round 12 8 卡全并发聚合扫测（`BS = 1..256` 峰值 `1,422.08 tok/s` Decode + `21.59K tok/s` Prefill）
+
+- **运行配置与健康验收（`task-5797`, `T13_LOG_PREFIX=bs_sweep_megamoe DEEPINFER_MUSA_MEGA_MOE=1`）**：同 §14.2 基准条件（`DP=8, EP=8, CP=1, gpu_util=0.80`, MUSA Graph `[1,2,4,8,16,24,32]`, 冷请求 `input_len=1024`, 稳态 `32` 步 Decode）；全程 `4m26s`、`SWEEP_RC=0`、`8/8 exitcode=0`、`NO_MUDMP`、完成后 8 卡显存归零 `0 MiB`（详见 [bench_bs_sweep.json](file:///h/deepinfer-musa/notes/bench_bs_sweep.json)）。
+
+| 8 卡总并发 `BS` | 每卡分发序列 | Prefill 耗时 (`steps`) | **8 卡聚合 Prefill** | 稳态 32 步 Decode 耗时 | TPOT (单步延迟 / 单用户速度) | **8 卡聚合 Decode（R12 MegaMoE）** | **较 R11 (`EPBuffer`) 聚合 Decode 提升** |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** *(1K)* | 1 *(仅 rank 0)* | 694.36 ms (4) | **1,474.74 tok/s** | 1,766.02 ms | **55.19 ms/tok (`18.12 tok/s`)** | **18.12 tok/s** | `15.89 -> 18.12 tok/s` (**+14.0%**) |
+| **1** *(8K 附加)* | 1 *(仅 rank 0)* | 2,386.99 ms (4) | **3,431.94 tok/s** | — | — | — | 与 R11 (`3,443.03`) 持平 |
+| **8** | 1 / 卡 | 821.74 ms (4) | **9,969.14 tok/s** | 1,875.05 ms | **58.60 ms/tok (`17.07 tok/s`)** | **136.53 tok/s** | `117.67 -> 136.53 tok/s` (**+16.0%**) |
+| **16** | 2 / 卡 | 1,184.31 ms (4) | **13,834.19 tok/s** | 2,116.87 ms | **66.15 ms/tok (`15.12 tok/s`)** | **241.87 tok/s** | `206.25 -> 241.87 tok/s` (**+17.3%**) |
+| **32** | 4 / 卡 | 1,890.83 ms (4) | **17,329.93 tok/s** | 2,397.09 ms | **74.91 ms/tok (`13.35 tok/s`)** | **427.18 tok/s** | `359.10 -> 427.18 tok/s` (**+19.0%**) |
+| **64** | 8 / 卡 | 3,332.94 ms (4) | **19,663.13 tok/s** | 3,287.43 ms | **102.73 ms/tok (`9.73 tok/s`)** | **622.98 tok/s** | `454.69 -> 622.98 tok/s` (**+37.0%**) |
+| **128** | 16 / 卡 | 6,566.73 ms (4) | **19,960.00 tok/s** | 4,368.31 ms | **136.51 ms/tok (`7.33 tok/s`)** | **937.66 tok/s** | `666.97 -> 937.66 tok/s` (**+40.6%**) |
+| **192** | 24 / 卡 | 9,344.11 ms (5) | **21,040.85 tok/s** | 5,056.16 ms | **158.00 ms/tok (`6.33 tok/s`)** | **1,215.15 tok/s** | `816.55 -> 1,215.15 tok/s` (**+48.8%**) |
+| **256** | 32 / 卡 | 12,143.97 ms (5) | **21,586.34 tok/s** | 5,760.58 ms | **180.02 ms/tok (`5.55 tok/s`)** | **1,422.08 tok/s** | `920.79 -> 1,422.08 tok/s` (**+54.4% / TPOT -98.0ms**) |
 
 
 

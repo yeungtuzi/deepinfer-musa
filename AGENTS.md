@@ -37,10 +37,11 @@
   含 `tl.dot` fp8 慢 100–500×、逐 token Python 循环、`.item()` 排空流水线、捕获期不支持分配、
   零分配图捕获 PoC（2.90×）、`num_stages≥3` 条件性 IMA 等。**遇到"厂家算子不对劲"先查它**，新发现补进去。
 - `docs/musa/MP31_KERNEL_DEV_GUIDE.md`（⭐，本项目实测手册）：MTT S5000（`mp_31`）算子架构与性能调优开发手册，
-  汇总 Rounds 7–11 及 8 卡全并发压测实测结论：标量 FP32 `2.3 TFLOP/s` 天花板、冷分支/`__noinline__` 膨胀 3.6× 陷阱、
+  汇总 Rounds 7–12 及 8 卡全并发压测实测结论：标量 FP32 `2.3 TFLOP/s` 天花板、冷分支/`__noinline__` 膨胀 3.6× 陷阱、
   `SWAR112` 无损 MXFP4→FP8（`EXP_SHIFT=+9` 解锁 365 TFLOPS FP8 TC）、MoE BS1(`dirLean`) vs BS4(`SWAR112`) 分派阈值、
-  硬件转换 vs SMEM LUT、内存合并与 grid 形状、寄存器溢出悬崖、Triton-MUSA 坑、`__syncthreads()` 死锁红线，
-  以及 **§10**（Round 11 图外原生算子与 `-lmusart -lmusa` 编译/`.venv pytest`/契约避坑）与 **§11**（`DP=8/EP=8/CP=1` 拓扑与单卡/聚合口径、`CP>1` stub 现状、高 BS `0.80` 显存余量 / Graph 后禁 `empty_cache` / 强杀复位等待 / `RequestOutput.clone` 红线）。
+  硬件转换 vs SMEM LUT、内存合并与 grid 形状、寄存器溢出悬崖、Triton-MUSA 坑、`__syncthreads()` 死锁红线、
+  **§10**（Round 11 图外原生算子与 `-lmusart -lmusa` 编译/`.venv pytest`/契约避坑）、**§11**（`DP=8/EP=8/CP=1` 拓扑与单卡/聚合口径、`CP>1` stub 现状、高 BS 红线），
+  以及 **§12**（Round 12 方案 B 原生 MP31 MXFP4 MegaMoE：16 warp Producer / 单调用点 TME / `EXP_SHIFT=+6` 9.5 KB SMEM LUT 覆盖真实权重 `[111,127]` / `resolve_use_decode` Graph 捕获跨卡共识防死锁 / `musaMalloc` 4096B IPC）。
 - `repos/vllm-xiaotu-moe`：vLLM 的 MUSA 开发线。
 
 ## 2. 移植纪律（在 workspace 纪律之上的项目特有条款）
@@ -127,8 +128,7 @@ notes/             零散记录
 
 ## 4. 状态
 
-- 2026-12-12：**P0–P3 完成，P4 进行中**。已交付：独立容器/venv/护栏、`PlatformMusa`、`_C` 构建链
-  （`mcc -stdlib=libstdc++` 修 ABI）、`torch.cuda` 桥接、全套 MUSA 替身（deep_select/deep_ep/deep_gemm/
-  flash_mla/tile_kernels/tilelang_ops/engram 主机表）、EP8 全量加载（8 卡并行 52.5 s、每卡 45.197 GiB）。
-  **当前门禁**：8 进程引擎构造（profiling 前向）——MoE 已跑通，尾项是 engram 跨 rank 取行与首个 rank 静默死亡定位。
-  详见 `PLAN.md` §5.1/§5.2 与 `docs/musa/T13_FIRST_RUN.md`。
+- 2026-12-15：**Round 12（方案 B 原生 MP31 MXFP4 MegaMoE）完成并默认启用**（`DEEPINFER_MUSA_MEGA_MOE=1`，设 `0` 可切回 `EPBuffer`）：
+  - 构建：`bash scripts/build_musa_kernels.sh mega_moe` 编译 `deepinfer/musa_ops/csrc/_mp31_mega_moe.so`（含 `world=8 E=384/416` 与 `world=1 E=48` 共 6 组 Stage1/Stage2 kernel，全部 `localSizeBytes=0`、`regs=105..107`，内嵌 `third_party/{mutlass,mate,mate_compat}`）；
+  - 关键路径：`deepinfer/platforms/musa.py`（`fused_mega_moe` 默认开）→ `deep_gemm_shim.py`（`SymmBuffer.__new__` / `fp8_fp4_mega_moe` / `resolve_use_decode` 跨卡共识缓存）→ `mp31_mega_moe_musa.py`（`MusaMegaMoESymmBuffer` MTLink P2P IPC + `prepare_inputs` `2^-6` 重缩放）→ Prefill（`T>128`）自动回退 `EPBuffer`；
+  - 门禁与实测：单卡 `tests/musa/test_mp31_mega_moe.py`（`5 passed`）、8 卡 `tests/musa/test_mp31_mega_moe_world8.py`（`3 passed`, `min_cos=0.999972..0.999977`, `E=416` Graph 逐比特一致，40 层算子 2.08×–2.72× 提速）；8 卡端到端 `bench_p7.py` `BS=1` 稳态 `53.37 ms/step` / `wall16 56.19 ms/tok`、`BS=4` `79.20 ms (50.50 tok/s)`、`T=8192` Prefill `2,411.44 tok/s`；8 卡 `bench_bs_sweep.py` `BS=256` 聚合 Decode 达 **`1,422.08 tok/s`**（+54.4% vs R11）、Prefill **`21,586.34 tok/s`**。

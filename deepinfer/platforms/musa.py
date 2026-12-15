@@ -48,7 +48,7 @@ class PlatformMusa(Platform):
     is_gpu = True
     tilelang_ops_backend = "musa"
     fused_mega_mhc = os.environ.get("DEEPINFER_MUSA_MEGA_MHC", "1") != "0"
-    fused_mega_moe = False  # deep_gemm.*_mega_moe has no MUSA kernel; use the grouped-GEMM path
+    fused_mega_moe = os.environ.get("DEEPINFER_MUSA_MEGA_MOE", "1") != "0"
     distributed_backend = "mccl"
 
     def __init__(self) -> None:

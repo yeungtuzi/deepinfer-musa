@@ -528,8 +528,7 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(a: Any, b: Any, d: torch.Tensor, m_indi
 
 
 def transform_weights_for_mega_moe(src_l1: Any, src_l2: Any) -> tuple[Any, Any]:
-    _c = lambda x: (x[0].contiguous(), x[1].contiguous()) if isinstance(x, tuple) else x.contiguous()
-    return _c(src_l1), _c(src_l2)
+    return src_l1, src_l2
 
 
 def fp8_einsum(expr: str, a: Any, b: Any, d: Any, recipe: tuple[int, int, int] = (1, 1, 32), **kwargs: Any) -> None:
@@ -773,8 +772,172 @@ def _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights=
     out.copy_(acc.to(out.dtype))
 
 
+def _run_shared_expert_for_mega_moe(
+    x_in: Any,
+    shared_l1_weights: Any,
+    shared_l2_weights: Any,
+    activation_clamp: float | None,
+    num_tokens: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    if num_tokens <= 0 or shared_l1_weights is None or shared_l2_weights is None:
+        return None
+    from deepinfer.musa_ops.shims import tile_kernels_shim as tk_s
+
+    sl1_w = shared_l1_weights[0] if isinstance(shared_l1_weights, tuple) else shared_l1_weights
+    sl2_w = shared_l2_weights[0] if isinstance(shared_l2_weights, tuple) else shared_l2_weights
+    h_inter = torch.empty((num_tokens, int(sl1_w.shape[0])), dtype=torch.bfloat16, device=device)
+    # Keep c=None so fp8_fp4_gemm_nt dispatches the fast fp8_block_gemv_musa kernel during Decode.
+    if isinstance(shared_l1_weights, tuple):
+        fp8_fp4_gemm_nt(x_in, shared_l1_weights, h_inter, c=None, recipe=(1, 1, 32))
+    else:
+        x_bf16 = _dequant(x_in, 1, 32, torch.bfloat16) if isinstance(x_in, tuple) else x_in
+        bf16_gemm_nt(x_bf16, shared_l1_weights, h_inter, c=None)
+
+    down_in = tk_s.swiglu_forward_and_per_token_cast(
+        h_inter,
+        fmt="e4m3",
+        num_per_channels=32,
+        use_tma_aligned_col_major_sf=True,
+        round_sf=True,
+        use_packed_ue8m0=True,
+        clamp_value=activation_clamp,
+    )
+    shared_out = torch.empty((num_tokens, int(sl2_w.shape[0])), dtype=torch.bfloat16, device=device)
+    if isinstance(shared_l2_weights, tuple):
+        fp8_fp4_gemm_nt(down_in, shared_l2_weights, shared_out, c=None, recipe=(1, 1, 32))
+    else:
+        d_bf16 = _dequant(down_in, 1, 32, torch.bfloat16) if isinstance(down_in, tuple) else down_in
+        bf16_gemm_nt(d_bf16, shared_l2_weights, shared_out, c=None)
+    return shared_out
+
+
 def bf16_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l1_weights=None, shared_l2_weights=None, cumulative_local_expert_recv_stats=None, activation="swiglu", activation_clamp=None, fast_math=True) -> None: _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats, activation, activation_clamp, fast_math, False)
-def fp8_fp4_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l1_weights=None, shared_l2_weights=None, cumulative_local_expert_recv_stats=None, activation="swiglu", activation_clamp=None, fast_math=True) -> None: _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats, activation, activation_clamp, fast_math, True)
+
+
+def fp8_fp4_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l1_weights=None, shared_l2_weights=None, cumulative_local_expert_recv_stats=None, activation="swiglu", activation_clamp=None, fast_math=True) -> None:
+    from deepinfer.musa_ops.kernels import mp31_mega_moe_musa
+
+    is_mega_buf = isinstance(sym_buffer, mp31_mega_moe_musa.MusaMegaMoESymmBuffer)
+    is_multi_rank_fallback = getattr(sym_buffer, "world", 1) > 1 and hasattr(sym_buffer, "get_fallback_ep_buffer")
+    if (
+        (is_mega_buf or is_multi_rank_fallback)
+        and activation == "swiglu"
+        and isinstance(gate_up_weights, tuple)
+        and isinstance(down_weights, tuple)
+    ):
+        T = int(out.shape[0])
+        l1_w, l1_sf = gate_up_weights
+        l2_w, l2_sf = down_weights
+        x_fp8 = sym_buffer.x[:T]
+        x_sf = sym_buffer.x_sf[:T]
+        topk_idx = sym_buffer.topk_idx[:T]
+        topk_weights = sym_buffer.topk_weights[:T]
+
+        if is_mega_buf:
+            capturing = out.device.type == "musa" and hasattr(torch, "musa") and torch.musa.is_current_stream_capturing()
+            use_decode = sym_buffer.resolve_use_decode(
+                T, l1_w, l1_sf, l2_w, l2_sf, x_fp8, x_sf, capturing
+            )
+        else:
+            use_decode = False
+
+        if use_decode:
+            ok = mp31_mega_moe_musa.mxfp4_mega_moe_decode(
+                out,
+                l1_w,
+                l1_sf,
+                l2_w,
+                l2_sf,
+                sym_buffer,
+                x_fp8=x_fp8,
+                x_sf=x_sf,
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                activation_clamp=activation_clamp,
+            )
+            if ok:
+                shared_out = _run_shared_expert_for_mega_moe(
+                    (x_fp8, x_sf),
+                    shared_l1_weights,
+                    shared_l2_weights,
+                    activation_clamp,
+                    T,
+                    out.device,
+                )
+                if shared_out is not None:
+                    out.add_(shared_out)
+                return
+
+        # Prefill (T > 128) or fallback: route through cached EPBuffer matching mlp.py's forward flow.
+        from deepinfer.musa_ops.shims import tile_kernels_shim as tk_s
+
+        ep_buf = sym_buffer.get_fallback_ep_buffer()
+        evt = ep_buf.dispatch(
+            x=(x_fp8, x_sf),
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+            num_experts=sym_buffer.num_experts,
+            num_max_tokens_per_rank=sym_buffer.num_max_tokens_per_rank,
+            expert_alignment=get_mk_alignment_for_contiguous_layout(),
+            do_expand=True,
+            use_tma_aligned_col_major_sf=True,
+            defer_epilogue=True,
+        )
+        moe_in, _d_idx, d_w, handle = evt.current_stream_wait()
+        num_expanded = int(moe_in[0].shape[0] if isinstance(moe_in, tuple) else moe_in.shape[0])
+        gate_up_out = torch.empty((num_expanded, int(l1_w.shape[1])), dtype=torch.bfloat16, device=out.device)
+        m_grouped_fp8_fp4_gemm_nt_contiguous(
+            moe_in,
+            gate_up_weights,
+            gate_up_out,
+            handle.psum_num_recv_tokens_per_expert,
+            recipe_a=(1, 32),
+            recipe_b=(1, 32),
+            use_psum_layout=True,
+        )
+        down_in = tk_s.swiglu_forward_and_per_token_cast(
+            gate_up_out,
+            fmt="e4m3",
+            num_per_channels=32,
+            use_tma_aligned_col_major_sf=True,
+            round_sf=True,
+            use_packed_ue8m0=True,
+            psum_num_tokens_per_expert=handle.psum_num_recv_tokens_per_expert,
+            topk_weights=d_w,
+            clamp_value=activation_clamp,
+        )
+        moe_out = torch.empty((num_expanded, int(l2_w.shape[1])), dtype=torch.bfloat16, device=out.device)
+        m_grouped_fp8_fp4_gemm_nt_contiguous(
+            down_in,
+            down_weights,
+            moe_out,
+            handle.psum_num_recv_tokens_per_expert,
+            recipe_a=(1, 32),
+            recipe_b=(1, 32),
+            use_psum_layout=True,
+        )
+        shared_out = _run_shared_expert_for_mega_moe(
+            (x_fp8, x_sf),
+            shared_l1_weights,
+            shared_l2_weights,
+            activation_clamp,
+            T,
+            out.device,
+        )
+        comb_evt = ep_buf.combine(
+            x=moe_out,
+            handle=handle,
+            bias=shared_out,
+            defer_epilogue=True,
+        )
+        combined, _ = comb_evt.current_stream_wait()
+        if T > 0:
+            out.copy_(combined)
+        return
+
+    _mega_moe(out, gate_up_weights, down_weights, sym_buffer, shared_l1_weights, shared_l2_weights, cumulative_local_expert_recv_stats, activation, activation_clamp, fast_math, True)
 def mega_mhc(
     x, residual, prev_pre_mix, post_mix, comb_res_mix, *, fn, mix_scales, mix_bases,
     hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
@@ -785,12 +948,10 @@ def mega_mhc(
     T, D = int(x.shape[0]), int(x.shape[1])
     if T == 0:
         return
+    eff_sf = y_gemm_sf if y_gemm_sf is not None else y_routed_sf
     if (
         x.device.type == "musa"
         and os.environ.get("DEEPINFER_MUSA_MEGA_MHC", "1") != "0"
-        and y_routed_sf is None
-        and y_shared_sf is None
-        and shared_sf_block_m == 0
     ):
         from deepinfer.musa_ops.kernels import mp31_gemm_musa
 
@@ -800,7 +961,7 @@ def mega_mhc(
             hc_mult, hc_norm_eps, hc_pre_eps, hc_post_scale, sinkhorn_eps, num_sinkhorn_iters,
             rmsnorm_weight, rmsnorm_eps, rmsnorm_scale,
             new_residual, new_prev_mix, new_post_mix, new_comb_res_mix,
-            y_bf16, y_fp8=y_fp8, y_gemm_sf=y_gemm_sf,
+            y_bf16, y_fp8=y_fp8, y_gemm_sf=eff_sf,
         ):
             return
 
@@ -858,9 +1019,10 @@ def mega_mhc(
         li_f = layer_in.float()
         rstd = torch.rsqrt(li_f.pow(2).mean(dim=-1, keepdim=True) + float(rmsnorm_eps))
         norm_b.copy_((li_f * rstd * (rmsnorm_weight.float() * float(rmsnorm_scale))).to(torch.bfloat16))
+    use_col_major = eff_sf is not None and eff_sf.stride(0) == 1 and eff_sf.stride(1) != 1
     q_res = tk_s.per_token_cast(
         norm_b, "e4m3", 32,
-        use_tma_aligned_col_major_sf=(y_routed_sf is not None or (y_gemm_sf is not None and y_gemm_sf.stride(0) == 1)),
+        use_tma_aligned_col_major_sf=use_col_major,
         round_sf=True,
         use_packed_ue8m0=True,
     )
@@ -1494,25 +1656,117 @@ def _mqa_paged(q, kv_cache, weights, sel: np.ndarray, valid: np.ndarray, by_slot
 
 
 class SymmBuffer:
+    def __new__(
+        cls,
+        group: Any = None,
+        num_experts: int = 1,
+        num_max_tokens_per_rank: int = 1,
+        num_topk: int = 1,
+        hidden: int = 1,
+        intermediate_hidden: int = 1,
+        num_shared_experts: int = 0,
+        mma_type: str = "bf16xbf16",
+        activation: str = "swiglu",
+        base: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        world = int(group.size()) if group is not None and hasattr(group, "size") else 1
+        if (
+            os.environ.get("DEEPINFER_MUSA_MEGA_MOE", "1") != "0"
+            and str(mma_type) == "fp8xfp4"
+            and (world, int(num_experts), int(num_topk), int(hidden), int(intermediate_hidden))
+            in ((8, 384, 6, 5120, 2304), (8, 416, 6, 5120, 2304), (1, 48, 6, 5120, 2304))
+        ):
+            from deepinfer.musa_ops.kernels import mp31_mega_moe_musa
+
+            if mp31_mega_moe_musa.is_available():
+                return mp31_mega_moe_musa.MusaMegaMoESymmBuffer(
+                    group=group,
+                    num_experts=num_experts,
+                    num_max_tokens_per_rank=num_max_tokens_per_rank,
+                    num_topk=num_topk,
+                    hidden=hidden,
+                    intermediate_hidden=intermediate_hidden,
+                    num_shared_experts=num_shared_experts,
+                    mma_type=mma_type,
+                    activation=activation,
+                    base=base,
+                )
+        return super().__new__(cls)
+
     def __init__(self, group: Any = None, num_experts: int = 1, num_max_tokens_per_rank: int = 1, num_topk: int = 1,
                  hidden: int = 1, intermediate_hidden: int = 1, num_shared_experts: int = 0, mma_type: str = "bf16xbf16",
                  activation: str = "swiglu", base: Any = None, **kwargs: Any) -> None:
-        self.group, self.num_max_tokens_per_rank = group, int(num_max_tokens_per_rank)
+        self.group = group
+        self.world = int(group.size()) if group is not None and hasattr(group, "size") else 1
+        self.num_experts = int(num_experts)
+        self.num_max_tokens_per_rank = int(num_max_tokens_per_rank)
+        self.num_topk = int(num_topk)
+        self.hidden = int(hidden)
+        self.intermediate_hidden = int(intermediate_hidden)
+        self._fallback_ep = None
         dev = torch.device("musa", torch.musa.current_device()) if hasattr(torch, "musa") and torch.musa.is_available() else torch.device("cpu")
         x_dt = torch.float8_e4m3fn if str(mma_type).startswith("fp8") else torch.bfloat16
-        self.x = torch.empty((self.num_max_tokens_per_rank, int(hidden)), dtype=x_dt, device=dev)
-        self.x_sf = torch.empty((self.num_max_tokens_per_rank, max(1, int(hidden) // 128)), dtype=torch.int32, device=dev)
-        self.topk_idx = torch.empty((self.num_max_tokens_per_rank, int(num_topk)), dtype=torch.int32, device=dev)
-        self.topk_weights = torch.empty((self.num_max_tokens_per_rank, int(num_topk)), dtype=torch.float32, device=dev)
-        self.shared_l1_acts_sf = torch.empty((self.num_max_tokens_per_rank, max(1, int(intermediate_hidden) // 128)), dtype=torch.int32, device=dev)
+        sf_cols = max(1, self.hidden // 128)
+        if (
+            base is not None
+            and getattr(base, "num_max_tokens_per_rank", 0) >= self.num_max_tokens_per_rank
+            and getattr(base, "hidden", self.hidden) == self.hidden
+            and getattr(base, "num_topk", self.num_topk) == self.num_topk
+            and getattr(base, "x", None) is not None
+            and base.x.dtype == x_dt
+        ):
+            self.x = base.x[: self.num_max_tokens_per_rank]
+            self.x_sf = base.x_sf[: self.num_max_tokens_per_rank]
+            self.topk_idx = base.topk_idx[: self.num_max_tokens_per_rank]
+            self.topk_weights = base.topk_weights[: self.num_max_tokens_per_rank]
+            self.shared_l1_acts_sf = base.shared_l1_acts_sf[: self.num_max_tokens_per_rank]
+            self.buffer = SimpleNamespace(nbytes=0)
+            return
+        self.x = torch.empty((self.num_max_tokens_per_rank, self.hidden), dtype=x_dt, device=dev)
+        self.x_sf = torch.empty((self.num_max_tokens_per_rank, sf_cols), dtype=torch.int32, device=dev)
+        self.topk_idx = torch.empty((self.num_max_tokens_per_rank, self.num_topk), dtype=torch.int32, device=dev)
+        self.topk_weights = torch.empty((self.num_max_tokens_per_rank, self.num_topk), dtype=torch.float32, device=dev)
+        shared_rows = ((self.num_max_tokens_per_rank + 127) // 128) * 128
+        self.shared_l1_acts_sf = torch.empty((sf_cols, shared_rows), dtype=torch.int32, device=dev).mT[: self.num_max_tokens_per_rank]
         self.buffer = SimpleNamespace(nbytes=sum(t.numel() * t.element_size() for t in (self.x, self.x_sf, self.topk_idx, self.topk_weights, self.shared_l1_acts_sf)))
-    def destroy(self) -> None: self.buffer.nbytes = 0
+
+    def get_fallback_ep_buffer(self) -> Any:
+        if self._fallback_ep is None:
+            from deepinfer.musa_ops.shims.deep_ep_shim import EPBuffer
+
+            self._fallback_ep = EPBuffer(
+                group=self.group,
+                num_max_tokens_per_rank=self.num_max_tokens_per_rank,
+                hidden=self.hidden,
+                num_topk=self.num_topk,
+                use_fp8_dispatch=True,
+                allow_hybrid_mode=True,
+                explicitly_destroy=True,
+            )
+        return self._fallback_ep
+
+    def destroy(self) -> None:
+        if getattr(self, "_fallback_ep", None) is not None:
+            try:
+                self._fallback_ep.destroy()
+            except Exception:
+                pass
+            self._fallback_ep = None
+        if getattr(self, "buffer", None) is not None:
+            self.buffer.nbytes = 0
+        self.x = None
+        self.x_sf = None
+        self.topk_idx = None
+        self.topk_weights = None
+        self.shared_l1_acts_sf = None
+        self.group = None
 
 
 def get_theoretical_mk_alignment_for_contiguous_layout() -> int: return 128
 def set_mk_alignment_for_contiguous_layout(alignment: int) -> None: global _MK_ALIGNMENT; _MK_ALIGNMENT = int(alignment)
 def get_mk_alignment_for_contiguous_layout() -> int: return _MK_ALIGNMENT
-def get_block_m_for_mega_moe(ep_size: int, num_physical_experts: int, num_max_tokens_per_rank: int, num_tokens: int, num_physical_topk: int, mma_type: str) -> int: return 64
+def get_block_m_for_mega_moe(ep_size: int, num_physical_experts: int, num_max_tokens_per_rank: int, num_tokens: int, num_physical_topk: int, mma_type: str) -> int: return 128
 def get_tma_aligned_size(n: int, itemsize: int) -> int: a = max(1, 16 // max(1, int(itemsize))); return ((int(n) + a - 1) // a) * a
 def get_num_sms() -> int: return _NUM_SMS if _NUM_SMS is not None else (int(torch.musa.get_device_properties(torch.musa.current_device()).multi_processor_count) if hasattr(torch, "musa") and torch.musa.is_available() else 60)
 def set_num_sms(num_sms: int) -> None: global _NUM_SMS; _NUM_SMS = int(num_sms)
