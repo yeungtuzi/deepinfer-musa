@@ -37,9 +37,10 @@
   含 `tl.dot` fp8 慢 100–500×、逐 token Python 循环、`.item()` 排空流水线、捕获期不支持分配、
   零分配图捕获 PoC（2.90×）、`num_stages≥3` 条件性 IMA 等。**遇到"厂家算子不对劲"先查它**，新发现补进去。
 - `docs/musa/MP31_KERNEL_DEV_GUIDE.md`（⭐，本项目实测手册）：MTT S5000（`mp_31`）算子架构与性能调优开发手册，
-  汇总 Rounds 7–10 全量实测结论：标量 FP32 `2.3 TFLOP/s` 天花板、冷分支/`__noinline__` 膨胀 3.6× 陷阱、
+  汇总 Rounds 7–11 及 8 卡全并发压测实测结论：标量 FP32 `2.3 TFLOP/s` 天花板、冷分支/`__noinline__` 膨胀 3.6× 陷阱、
   `SWAR112` 无损 MXFP4→FP8（`EXP_SHIFT=+9` 解锁 365 TFLOPS FP8 TC）、MoE BS1(`dirLean`) vs BS4(`SWAR112`) 分派阈值、
-  硬件转换 vs SMEM LUT、内存合并与 grid 形状、寄存器溢出悬崖、Triton-MUSA 坑及 `__syncthreads()` 死锁红线。
+  硬件转换 vs SMEM LUT、内存合并与 grid 形状、寄存器溢出悬崖、Triton-MUSA 坑、`__syncthreads()` 死锁红线，
+  以及 **§10**（Round 11 图外原生算子与 `-lmusart -lmusa` 编译/`.venv pytest`/契约避坑）与 **§11**（`DP=8/EP=8/CP=1` 拓扑与单卡/聚合口径、`CP>1` stub 现状、高 BS `0.80` 显存余量 / Graph 后禁 `empty_cache` / 强杀复位等待 / `RequestOutput.clone` 红线）。
 - `repos/vllm-xiaotu-moe`：vLLM 的 MUSA 开发线。
 
 ## 2. 移植纪律（在 workspace 纪律之上的项目特有条款）

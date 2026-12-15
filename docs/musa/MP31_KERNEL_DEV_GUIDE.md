@@ -1,6 +1,6 @@
 # MTT S5000 (`mp_31`) Kernel 开发与性能调优手册
 
-> 本文档整理自 `deepinfer-musa` 在 MTT S5000（`mp_31`，60 SMs，8 卡 `EP=8`）上跑通并深度调优 `DeepSeek-V4.1-Flash-1017`（Rounds 7–10）期间的**一线实测数据、硬件规律与踩坑经验**。所有性能数字与结论均经 GPU 2 微基准或 8 卡全量基准实测验证。
+> 本文档整理自 `deepinfer-musa` 在 MTT S5000（`mp_31`，60 SMs，8 卡 `EP=8`）上跑通并深度调优 `DeepSeek-V4.1-Flash-1017`（Rounds 7–11 及 8 卡全并发压测）期间的**一线实测数据、硬件规律与踩坑经验**。所有性能数字与结论均经 GPU 2 微基准或 8 卡全量基准实测验证。
 
 ---
 
@@ -175,4 +175,45 @@ MP31 每个线程的可用物理寄存器极其宝贵，一旦超限编译器会
    - **`map_lookup` 重复 key 语义**：MUSA 契约（[test_spec_ops_musa.py](file:///root/lvllm/repos/deepinfer-musa/tests/musa/test_spec_ops_musa.py#L276)）约定同一行重复 key 时以**最后出现的最大列下标**为准，并行归约须比较 `col > best_col` 而非 `val > best_val`。
    - **CTA 统一早退与 Graph 捕获保护**：含 `__syncthreads()` 的 `.mu` 核仅允许依赖 `blockIdx` 的一致条件在第一个 `__syncthreads()` 之前整体 `return`（如 `fused_sample_greedy_fast_kernel` 检查 `meta_ok` 与 `s_row_ok`）；内部使用 `bad_flag.item()` 主机判定的快路径必须在 Python 包装层检查 `if torch.musa.is_current_stream_capturing(): return False`，保证 Graph 捕获期安全回退。
    - **IEEE-754 位域判别替代 `<cmath>` 宏**：在 `--offload-arch=mp_31 -O3` 下直接用 `__float_as_uint(v)` 位掩码判断 NaN/Inf（`(& 0x7FFFFFFFu) > 0x7F800000u`）及 `__uint_as_float(0xFF800000u)` 构造 `-inf`，规避 fast-math 宏优化隐患。
+
+---
+
+## 11. 8 卡并行拓扑（DP/EP/CP）、聚合口径与高并发（BS=1..256）运行红线
+
+### 11.1 并行架构与基准口径（澄清 `T=8192 ~2,400 tok/s` 是否用满 8 卡）
+
+1. **默认拓扑为 `DP=8, EP=8, CP=1`**：
+   - [config.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/config.py#L161-L162) 在 `data_parallel_size=0, cp=1, ep=8` 时自动按 `DP = EP // CP` 设为 `DP=8`。
+   - `bench_p7.py` 与 `examples/benchmark.py`（`prefill_tokens_per_s_per_gpu`）报告的是**单卡吞吐口径**——实测时 8 卡在 `dist.barrier()` 后各自独立输入 1 条 `T=8192` 请求（总计并行处理 `8 × 8192 = 65,536` tokens），因此单卡 `2,408.61 tok/s`（R9）/ `2,386.81 tok/s`（R10）对应的 **8 卡整机并发 Prefill 聚合吞吐约为 `19.1K–19.3K tok/s`**（进一步拉高并发至 `BS=256` 实测可达 **`21,684.06 tok/s`**）。
+2. **无传统 Attention TP（Tensor Parallelism）**：
+   - DeepInfer 架构原生不设 `tensor_parallel_size`（[config.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/config.py#L150-L174)）；Dense/Attention 权重在 8 卡各自复制（单卡仅 ~`10.7 GiB`），仅 MoE 路由专家走 `EP=8`、Engram 走 `ENP=8`，避免每层 Dense AllReduce 且不缩减 KV Cache 容量。
+3. **Context Parallelism（`CP > 1`）上游能力与 MUSA 现状**：
+   - 上游架构支持 `context_parallel_size > 1`（`DP = EP // CP`，如 `EP=8, CP=4/8`，见 `attn.py:572`、`mlp.py:375`、`input_metadata.py:185`），但 **MUSA 侧尚未移植 CP 专用算子**（[stubs.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/model_executor/layers/tilelang_ops/musa/stubs.py#L21-L22) 中 `prepare_cp_mirror_tl` 与 `yoco_cp_boundary_fused_tl` 仍为 stub 占位）。
+   - **工程取舍**：对 `T=8192` 这类中长序列开 `CP=8` 会令每卡仅分得 `1,024` token，单卡算力饱和度下降且引入 CP 通信，单卡均速反而跌回 `~1,000–1,200 tok/s` 以下（参考单卡 `T=1024` 仅 `1,242 tok/s`）；高吞吐服务应保持 **`CP=1, DP=8, EP=8`**，仅在 `32K/64K/128K` 超长上下文需要压低单条 TTFT 时才应投入打通 `CP > 1`。
+4. **单请求非对称并发（`BS_total=1`）协同与长序列 `EP=8` 加速**：
+   - 仅 rank 0 持有请求时，[llm_engine.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/engine/llm_engine.py#L665-L679) 的 `has_unfinished_requests()` 通过 CPU DP 组 `dist.all_reduce(MAX)` 通知其余 7 卡执行 `is_placeholder=True` 与 rank 0 锁步退出；
+   - 单请求 `T=8192` Prefill 虽仅 rank 0 做 Attention/Dense，但 MoE 路由专家仍经 `EP=8` 分摊到 8 卡计算，实测单条 `8K` 达 **`3,443.03 tok/s`（`2,379.30 ms`）**，快于 8 卡并发各自算 1 条 `8K` 时的单条延迟（`~3.4s`）。
+
+### 11.2 多档 MUSA Graph 捕获对齐与 Scratch 复用（`BS=1..256`）
+
+- `build_graph_batch_sizes(max_size=32, interval=8)`（[cuda_graph_runner.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/worker/cuda_graph_runner.py#L41-L51)，`DEEPINFER_CUDAGRAPH_BATCH_SIZE_INTERVAL=8`）自动生成 `[1, 2, 4, 8, 16, 24, 32]` 7 档单卡图，精确覆盖 8 卡总并发 `BS_total = 1/8, 16, 32, 64, 128, 192, 256`。
+- `_get_capture_safe_1d("w_fp8", ...)`（[mxfp4_grouped_triton_musa.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/musa_ops/kernels/mxfp4_grouped_triton_musa.py#L171-L198)）按 `(pool_name, dev_idx)` 跨 7 档捕获复用同一份 `w_fp8` 显存缓冲，避免 7× 显存重复占用；在 `BS=256`（单卡 `32` 序列、`n_slots <= 1536 <= 4096`）下全程命中 `SWAR112_FP8` TC 与零同步 EP 快路径。
+- **8 卡全聚合基准结论**（`input_len=1024`，冷请求，稳态 `32` 步 Decode，详见 [P7_OPTIMIZATION_LOG.md](file:///root/lvllm/repos/deepinfer-musa/docs/musa/P7_OPTIMIZATION_LOG.md) §14）：
+  - Prefill 聚合峰值 **`21,684.06 tok/s`**（`BS=256`），Decode 聚合峰值 **`920.79 tok/s`**（`BS=256`）；
+  - 延迟友好甜点区在 **`BS=8..32`**（`BS=32` 保持 `89.11 ms/tok` / `11.22 tok/s/req`，聚合 `359.10 tok/s`），`BS=32 -> 64` 间存在明显 TPOT 跳升（`89.11 -> 140.76 ms/tok`）。
+
+### 11.3 高并发压测实测踩坑红线（`BS=1..256`）
+
+1. **`gpu_memory_utilization=0.90` 在 `BS=128` Prefill 触发单卡 OOM 并引发其余 7 卡看门狗超时**：
+   - `max_num_seqs=32` 配 `gpu_memory_utilization=0.90`（KV Cache 预占 `10.84 GiB`）时，`task-4637` 在 `BS_total=128` 走到 [deep_gemm_shim.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/musa_ops/shims/deep_gemm_shim.py#L418)（`_dequant(a)` 临时 BF16 缓冲需申请 `2.53 GiB`，Rank 4 此时仅余 `2.11 GiB` + `4.58 GiB` 保留碎片）触发 `torch.OutOfMemoryError` 退出；其余 7 卡在 MCCL/EP dispatch 死等直到 MUSA 看门狗报 `launch timed out`（`583.6s`）。
+   - **规范**：高并发（`max_num_seqs >= 16..32`）必须将 **`gpu_memory_utilization` 收紧至 `0.80`**（额外腾出约 `8 GiB` 峰值工作显存，仍保留 `~2.85 GiB` / `26,848` KV block，远超 `BS=256 × 1062` 需求）。
+2. **禁止在捕获 MUSA Graph 后组合修改 `max_num_batched_tokens=8192` + `torch.musa.empty_cache()` + 循环内单卡非对称 `torch.musa.synchronize()`**：
+   - `task-4674` 同时将 `max_num_batched_tokens` 从 `16384` 改为 `8192`、并在流程中加入 `torch.musa.empty_cache()` 与单卡非对称同步，导致 `warmup #2`（`8×1024=8192` tokens/卡）触发全 8 卡 `100% GPU + 99% CPU` 永久挂死。
+   - **规范**：保持久经验证的 `max_num_batched_tokens=16384`，不在已捕获 MUSA Graph 的引擎运行期间随意调用 `torch.musa.empty_cache()` 或单卡同步；压测计时统一使用全 8 卡 `dist.barrier()` + CPU `time.perf_counter()`。
+3. **强杀挂死 8 卡任务后的单卡驱动延迟复位与 `guard_gpu.py` 少拾卡（`world=7`）陷阱**：
+   - `kill -9` 强杀异常挂起的 8 卡进程后，个别卡（实测 GPU 1 / GPU 2）驱动上下文复位会滞后 **15–30 秒**（短暂维持 `~69 GiB / 100%`）；若立刻 `source env_musa.sh`，`guard_gpu.py --pick` 会排除该卡并静默拉起 `world=7`（实测 `task-4723` 仅映射 `0,1,3,4,5,6,7`）。
+   - **规范**：重启前必须轮询 `mthreads-gmi` 至 8 张卡全部 `< 512 MiB` 且利用率 `0%`，并在启动脚本显式断言 `[ "$MUSA_VISIBLE_DEVICES" = "0,1,2,3,4,5,6,7" ]`。
+4. **直调 `llm_engine.step()` 须用 `RequestOutput.clone(raw_output)` 解包**：
+   - `llm_engine.step()` 返回 C++ `np.uint64` 句柄；直接读取 `.request_id` 会抛 `AttributeError: 'numpy.uint64' object has no attribute 'request_id'`（导致 rank 0 崩溃、其余 7 卡阻塞）。须遵循 [llm.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/entrypoints/llm.py#L181) 调用 `RequestOutput.clone(raw_output)` 后再访问字段。
+
 

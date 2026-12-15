@@ -652,5 +652,38 @@
 | **Golden 精度** | `8/8` 首词, `5/8` 16-tok | `8/8` 首词, `7/8` 16-tok | **`8/8` 首词, `7/8` 16-tok** (`greedy64=3/64`) | `p8_first=8/8` 全程零退化，`p8_16tok` 稳定 `7/8` |
 | **显存 / 卫生 / 上游入侵** | `0` 上游改动 | `0 MiB` 释放, `SHM_CLEAN_OK` | **8/8 卡 `0 MiB`, `SHM_CLEAN_OK`, `0` 新 `core_*.mudmp`, `0` 上游改动** | 全程洁净收官，共 **50** 个原生 MP31 导出符号 |
 
+---
+
+## 14. 8 卡聚合口径全并发扫测（`BS = 1..256`）与并行拓扑口径说明
+
+### 14.1 并行拓扑与口径说明（关联问题沉淀）
+
+- **默认拓扑 `DP=8, EP=8, CP=1`**：`bench_p7.py` 中 `T=8192` 的 `2,408.61 tok/s`（R9）/ `2,386.81 tok/s`（R10）为**单卡吞吐口径**（8 卡同时各自独立跑 1 条 8K，8 卡并发聚合实测约 **`19.1K–19.3K tok/s`**）。
+- **Attention TP 与 `CP > 1`**：DeepInfer 原生不采用 Attention TP（Dense/Attention 在各卡复制，仅 MoE 路由专家走 `EP=8`、Engram 走 `ENP=8`）；上游虽支持 `CP > 1`（`DP = EP // CP`），但 MUSA 端 `prepare_cp_mirror_tl` 与 `yoco_cp_boundary_fused_tl` 目前仍为 [stubs.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/model_executor/layers/tilelang_ops/musa/stubs.py#L21-L22) 占位，且短/中长序列（8K）下开 `CP` 会拉低单卡算力饱和度，高吞吐服务应维持 **`CP=1, DP=8, EP=8`**。架构与高 BS 运行红线详见 [MP31_KERNEL_DEV_GUIDE.md](file:///root/lvllm/repos/deepinfer-musa/docs/musa/MP31_KERNEL_DEV_GUIDE.md) `§11`。
+
+### 14.2 8 卡全聚合实测数据（`task-4729`，`BS_total = 1..256`）
+
+- **运行配置**：`DP=8, EP=8, CP=1`，`gpu_memory_utilization=0.80`，`max_num_batched_tokens=16384`，`max_num_seqs=32`，MUSA Graph 捕获 `[1, 2, 4, 8, 16, 24, 32]`（共用单份 `w_fp8` scratch），冷请求（每请求独立 token salt，禁用 prefix cache 命中），`input_len=1024`，稳态 `decode_window=32` 步（`token 4 -> 36`），全 8 卡 `dist.barrier()` 同步计时。
+- **健康验收**：`SWEEP_RC=0`、`8/8 exitcode=0`（总运行 `4m57s`）、完成后 8 卡显存全部归零 **`0 MiB`**、`/dev/shm` 清零（`SHM_CHECK_DONE`）、零新增 `core_*.mudmp`（`CORE_MUDMP_DELTA=40->40`）。原始结果归档于本地 [bench_bs_sweep.json](file:///root/lvllm/repos/deepinfer-musa/notes/bench_bs_sweep.json)。
+
+| 8 卡总并发 `BS` | 每卡分发序列 | Prefill 总输入 tokens | Prefill 耗时 (`steps`) | **8 卡聚合 Prefill 吞吐** | 稳态 32 步 Decode 耗时 | TPOT (单步延迟 / 单用户速度) | **8 卡聚合 Decode 吞吐** |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** *(1K)* | 1 *(仅 rank 0)* | 1,024 | 746.89 ms (5) | **1,371.02 tok/s** | 2,013.95 ms | 62.94 ms/tok (`15.89 tok/s`) | **15.89 tok/s** |
+| **1** *(8K 附加)* | 1 *(仅 rank 0)* | 8,192 | 2,379.30 ms (4) | **3,443.03 tok/s** | — | — | — |
+| **8** | 1 / 卡 | 8,192 | 831.02 ms (4) | **9,857.80 tok/s** | 2,175.58 ms | 67.99 ms/tok (`14.71 tok/s`) | **117.67 tok/s** |
+| **16** | 2 / 卡 | 16,384 | 1,200.26 ms (4) | **13,650.37 tok/s** | 2,482.38 ms | 77.57 ms/tok (`12.89 tok/s`) | **206.25 tok/s** |
+| **32** | 4 / 卡 | 32,768 | 1,906.36 ms (4) | **17,188.78 tok/s** | 2,851.55 ms | 89.11 ms/tok (`11.22 tok/s`) | **359.10 tok/s** |
+| **64** | 8 / 卡 | 65,536 | 3,298.28 ms (4) | **19,869.73 tok/s** | 4,504.19 ms | 140.76 ms/tok (`7.10 tok/s`) | **454.69 tok/s** |
+| **128** | 16 / 卡 | 131,072 | 7,946.83 ms (6) | **16,493.62 tok/s** | 6,141.22 ms | 191.91 ms/tok (`5.21 tok/s`) | **666.97 tok/s** |
+| **192** | 24 / 卡 | 196,608 | 9,342.17 ms (5) | **21,045.23 tok/s** | 7,524.37 ms | 235.14 ms/tok (`4.25 tok/s`) | **816.55 tok/s** |
+| **256** | 32 / 卡 | 262,144 | 12,089.25 ms (5) | **21,684.06 tok/s** | 8,896.70 ms | 278.02 ms/tok (`3.60 tok/s`) | **920.79 tok/s** |
+
+### 14.3 关键缩放规律与高 BS 运维建议
+
+1. **Prefill 聚合峰值达 `21.68K tok/s`**：`BS=8 -> 64` 接近线性放量至 `19,869.73 tok/s`，`BS=192..256` 稳定收口至 `21.0K–21.7K tok/s`；单条长请求 `BS=1, T=8192` 依靠 `EP=8` 分摊 MoE 路由专家达到 **`3,443.03 tok/s`（`2,379.30 ms`）**。`BS=128` 耗时上升至 `7,946.83 ms`（`6` steps vs `192/256` 的 `5` steps）对应首次触达 `16,384` tokens/卡边界时的多 chunk/编译调度，随后恢复稳定爬坡。
+2. **Decode 聚合峰值达 `920.79 tok/s`（`BS=256`）**：延迟友好甜点区在 **`BS=8..32`**（`BS=32` 仍保持 `89.11 ms/tok` / `11.22 tok/s/req`，聚合 `359.10 tok/s`）；`BS=32 -> 64` 间存在显著 TPOT 跳升（`89.11 -> 140.76 ms/tok`）。
+3. **高 BS 运维红线**：`max_num_seqs=32` 场景需将 `gpu_memory_utilization` 控制在 **`0.80`**（避免早期 `0.90` 在 `BS=128` 触发 `deep_gemm_shim` 反量化缓冲 OOM 并连带其余卡 `583s` 看门狗超时），并严格遵守 `MP31_KERNEL_DEV_GUIDE.md` §11.3 其余三项运行约束。
+
+
 
 
