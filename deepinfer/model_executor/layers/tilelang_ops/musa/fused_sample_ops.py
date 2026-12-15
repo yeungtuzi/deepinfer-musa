@@ -144,7 +144,6 @@ def fused_sample_tl(vocab_size: int, do_sample: bool, do_reject_sampling: bool) 
         seed_offset: int,
         lse_workspace: torch.Tensor,
     ) -> None:
-        del mtp_info_read_rows
         if logits.shape[0] == 0:
             return
         if (
@@ -167,6 +166,39 @@ def fused_sample_tl(vocab_size: int, do_sample: bool, do_reject_sampling: bool) 
                 bool(do_sample),
             ):
                 return
+        if logits.device.type == "musa" and logits.shape[-1] >= 2 and os.environ.get("DEEPINFER_MUSA_DEBUG_SAMPLE") != "1":
+            from deepinfer.musa_ops.kernels.mp31_gemm_musa import fused_sample_general_musa
+
+            if fused_sample_general_musa(
+                logits,
+                temperatures,
+                top_p,
+                top_k,
+                sample_positions,
+                seq_seeds,
+                is_verify,
+                logprobs,
+                candidate_token_ids,
+                last_nextn_token_logprobs if do_reject_sampling else None,
+                mtp_info_read_rows if do_reject_sampling else None,
+                last_next_n_token_ids if do_reject_sampling else None,
+                accept_result_verify,
+                draft_selected_logprobs,
+                accept_probs,
+                seed_offset,
+                lse_workspace,
+                DRAFT_PROB_PENALTY,
+                bool(do_sample),
+                bool(do_reject_sampling),
+            ):
+                return
+        if (
+            not do_reject_sampling
+            and logits.device.type == "musa"
+            and logits.shape[-1] >= 2
+            and os.environ.get("DEEPINFER_MUSA_DEBUG_SAMPLE") != "1"
+            and os.environ.get("DEEPINFER_MUSA_FAST_SAMPLE", "1") != "0"
+        ):
             temps = temperatures.float()
             max_temp = float(temps.reshape(-1).max(dim=0).values.item())
             if max_temp <= 1e-4:
@@ -250,11 +282,17 @@ def fused_sample_tl(vocab_size: int, do_sample: bool, do_reject_sampling: bool) 
             candidate_token_ids.copy_(token)
             return
         verify = is_verify.bool()
-        draft_ids = last_next_n_token_ids.long()
+        read_idx = (
+            mtp_info_read_rows.to(torch.int64)
+            if mtp_info_read_rows is not None
+            else torch.arange(logits.shape[0], dtype=torch.int64, device=logits.device)
+        )
+        draft_ids = last_next_n_token_ids.index_select(0, read_idx).long()
+        draft_row_lps = last_nextn_token_logprobs.index_select(0, read_idx).float()
         safe = draft_ids.clamp(min=0).unsqueeze(1)
-        draft_lp = last_nextn_token_logprobs.float().gather(1, safe).squeeze(1)
+        draft_lp = draft_row_lps.gather(1, safe).squeeze(1)
         draft_selected_logprobs.copy_(draft_lp.masked_fill(draft_ids < 0, float("-inf")))
-        residual = (probs - torch.exp(draft_lp - DRAFT_PROB_PENALTY).unsqueeze(1)).clamp_min(0)
+        residual = (probs - torch.exp(draft_row_lps - DRAFT_PROB_PENALTY)).clamp_min(0)
         accept_p = (1.0 - residual.sum(-1)).clamp_min(0.0)
         words = [_curand_words(int(a) & (2**64 - 1), int(b) * 3 + 2, 1)[0] for a, b in zip(seeds.cpu().tolist(), pos.cpu().tolist())]
         u = torch.from_numpy((np.array(words, dtype=np.float64) + 1.0) * 2.0**-32).to(logprobs.device)

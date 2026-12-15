@@ -743,6 +743,48 @@
 | **192** | 24 / 卡 | 9,344.11 ms (5) | **21,040.85 tok/s** | 5,056.16 ms | **158.00 ms/tok (`6.33 tok/s`)** | **1,215.15 tok/s** | `816.55 -> 1,215.15 tok/s` (**+48.8%**) |
 | **256** | 32 / 卡 | 12,143.97 ms (5) | **21,586.34 tok/s** | 5,760.58 ms | **180.02 ms/tok (`5.55 tok/s`)** | **1,422.08 tok/s** | `920.79 -> 1,422.08 tok/s` (**+54.4% / TPOT -98.0ms**) |
 
+---
+
+## 17. Round 13：DSpark / DFlash 原生算子、DFlash MXFP4 MegaMoE 与并发扫表
+
+### 17.1 工程改动与单元验证
+
+- **3 个原生 `mp31` 投机采样与验证算子**（`mp31_deepinfer_kernels.mu` + `mp31_gemm_musa.py` + `fused_sample_ops.py` / `spec_ops.py` / `sampler_ops.py`）：
+  - `mp31_fused_sample_general`、`mp31_store_mtp_info`、`mp31_finalize_verification`；GPU-0 单测全部通过（`ALL_UNIT_TESTS_PASSED`，`fused_sample_general_musa ×4`、`store_mtp_info_musa ×4`、`finalize_verification_musa ×1`，零 Python fallback）。
+- **DFlash 原生 MXFP4 MegaMoE（`mp31_mega_moe.mu` / `mp31_mega_moe_musa.py` / `deep_gemm_shim.py`）**：
+  - 新增 `(8, 128, 3, 5120, 2304)` 与 `(8, 160, 3, 5120, 2304)` Stage1/Stage2 kernel（全部 `localSizeBytes=0`、`numRegs=105..106`，布局分别为 `42.09 MiB` / `45.16 MiB`），并为与主模型不同专家数/`num_topk` 的 DFlash 分配独立 P2P IPC slab。
+  - 彻底修复 `nextn=5, BS=4` 死锁（`EPBuffer` 下不同 DP rank 非对称选图导致 MCCL `all_gather_into_tensor` 字节数失配），DFlash Graph 占用从 `4,833.9 MiB` 降到 `2,553.0 MiB`（`n=3`）/ `2,573.0 MiB`（`n=5`），`execute_sample excl` 从 `13.135 ms` 降至 `11.456 ms`。
+- **`<= 128` Graph 上限与跨卡 EP 共识降级（`musa_graph_patch.py`）**：
+  - 锁定主模型 `batch_sizes <= 128`、DFlash `batch_sizes <= 128 // nextn`（避免 `_grouped_gemm_impl` 捕获得不到图外同步支持），`Worker.execute_model_step` 与 `DFlash.decode_forward` 在超限场景由 EP 全卡一致退回 eager。
+- **压测脚本升级（`scripts/bench_bs_sweep.py`）**：
+  - 增加真实 12 域非重复 prompt 生成模式（`SWEEP_PROMPT_MODE=realistic`）、[8, 64] / `max_tokens=72` 稳态窗口，以及精确投机生成 token 口径（`steady_emitted_total`、`avg_toks_per_req`、`tpot_ms`、`step_ms`、`mean_accept_len`）。
+
+### 17.2 8 卡 `bench_p7.py` 验证对比（`MEGA_MOE=1, PROFILE_STEP=1`）
+
+| 组别 | `nextn` | `MTP_VARLEN` | `BS=1` 稳态延迟 / 吞吐 | `BS=4` 稳态延迟 / 吞吐 | `GREEDY64` | Prefill `T=1024` / `T=8192` | Step Profile（decode / placeholder） | `p8_first` / `p8_exact` |
+|---|---:|---:|---|---|---|---|---|---|
+| **Run A** | `3` | `0` | **56.66 ms/tok (`17.65 tok/s`)** | **95.15 ms (`42.04 tok/s`)** | 2,310.3 ms | `1,126.32` / `2,417.03 tok/s` | `81.25 ms` / `54.65 ms` | `8/8` / `5/8` |
+| **Run B** | `5` | `0` | 75.17 ms/tok (`13.30 tok/s`) | 103.30 ms (`38.72 tok/s`) | **2,017.2 ms** | `1,202.24` / `2,417.83 tok/s` | `105.81 ms` / `59.09 ms` | `8/8` / `5/8` |
+| **Run C** | `5` | `1` | 58.85 ms/tok (`16.99 tok/s`, `-21.7%` vs B) | 101.45 ms (`39.43 tok/s`) | 2,021.1 ms | `1,192.59` / `2,385.17 tok/s` | `82.67 ms` / `59.41 ms` | `8/8` / `6/8` |
+
+### 17.3 8 卡 `bench_bs_sweep.py` 全并发真实 Prompt 实测（`INPUT_LEN=1024, GPU_UTIL=0.80, SWEEP_PROMPT_MODE=realistic`）
+
+| 总 BS（每卡） | `nextn=0` (R12 Baseline)<br>Decode 聚合 / 单并发 | `nextn=3, varlen=0`<br>Decode 聚合 / 单并发 | `nextn=5, varlen=0`<br>Decode 聚合 / 单并发 | `nextn=5, varlen=1`<br>Decode 聚合 / 单并发 | `nextn=3, varlen=1`<br>Decode 聚合 / 单并发 | 最优档位（vs `nextn=0`） |
+|---:|---|---|---|---|---|---|
+| **1** (1) | 17.90 tok/s (55.87 ms) | **27.88 tok/s (35.87 ms)** | 24.76 tok/s (40.38 ms) | 21.21 tok/s (47.16 ms) | 21.12 tok/s (47.34 ms) | **`n=3, v=0` (+55.8%)** |
+| **8** (1/卡) | 120.53 tok/s (66.37 ms) | 139.83 tok/s (57.21 ms) | 126.06 tok/s (63.46 ms) | 152.81 tok/s (52.35 ms) | **189.36 tok/s (42.25 ms)** | **`n=3, v=1` (+57.1%)** |
+| **16** (2/卡) | 203.56 tok/s (78.60 ms) | **250.38 tok/s (63.90 ms)** | 195.25 tok/s (81.95 ms) | 208.32 tok/s (76.81 ms) | 220.79 tok/s (72.47 ms) | **`n=3, v=0` (+23.0%)** |
+| **32** (4/卡) | 317.74 tok/s (100.71 ms) | **401.00 tok/s (79.80 ms)** | 383.88 tok/s (83.36 ms) | 391.21 tok/s (81.80 ms) | 393.52 tok/s (81.32 ms) | **`n=3, v=0` (+26.2%)** |
+| **64** (8/卡) | 483.94 tok/s (132.25 ms) | **631.31 tok/s (101.38 ms)** | 605.88 tok/s (105.63 ms) | 594.00 tok/s (107.74 ms) | 597.06 tok/s (107.19 ms) | **`n=3, v=0` (+30.5%)** |
+| **128** (16/卡) | 769.77 tok/s (166.28 ms) | 946.36 tok/s (135.26 ms) | 936.82 tok/s (136.63 ms) | **1,061.61 tok/s (120.57 ms)** | 965.17 tok/s (132.62 ms) | **`n=5, v=1` (+37.9%)** |
+| **192** (24/卡) | 1,033.54 tok/s (185.77 ms) | 1,186.63 tok/s (161.80 ms) | 262.64 tok/s (731.03 ms eager) | **1,283.30 tok/s (149.61 ms)** | 1,201.90 tok/s (159.75 ms) | **`n=5, v=1` (+24.2%, 4.89× vs `n=5` eager)** |
+| **256** (32/卡) | 1,258.78 tok/s (203.37 ms) | 1,340.59 tok/s (190.96 ms) | 842.73 tok/s (303.78 ms eager) | 1,327.51 tok/s (192.84 ms) | **1,388.74 tok/s (184.34 ms)** | **`n=3, v=1` (+10.3%)** |
+
+- **显存与接受率**：`nextn=0` 峰值显存 `54.52 GiB`；启用 DFlash 后 `58.41–58.42 GiB`（仅增 ~3.9 GiB）；真实 prompt 下平均接受率 `n=3` 为 `1.68..2.51`、`n=5` 图内为 `1.83..2.93`。
+- **Prefill 无退化对比**：
+  - `BS=256` 聚合 Prefill：`nextn=0` `21,807.43 tok/s`、`n=3` `21,679.71 tok/s`、`n=3+varlen` `21,713.49 tok/s`；
+  - `BS=1` 8K 单请求 Prefill：`nextn=0` `3,343.59 tok/s (2,450.06 ms)`、`n=3` `3,311.84 tok/s (2,473.55 ms)`、`n=5+varlen` `3,273.48 tok/s (2,502.53 ms)`。
+
 
 
 

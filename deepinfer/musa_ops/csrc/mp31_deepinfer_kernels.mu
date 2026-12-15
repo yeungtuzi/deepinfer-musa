@@ -6556,6 +6556,888 @@ __global__ void get_accept_result_kernel(
     is_final_out[row] = (alive && (!ver || !accept)) ? 1 : 0;
 }
 
+__device__ __forceinline__ uint32_t mp31_philox4x32_first(uint64_t seed, uint64_t seq) {
+    uint32_t x = static_cast<uint32_t>(seq & 0xFFFFFFFFull);
+    uint32_t z = static_cast<uint32_t>(seq >> 32);
+    uint32_t y = 0u;
+    uint32_t w = 0u;
+    uint32_t kx = static_cast<uint32_t>(seed & 0xFFFFFFFFull);
+    uint32_t ky = static_cast<uint32_t>(seed >> 32);
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * static_cast<uint64_t>(x);
+        const uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * static_cast<uint64_t>(z);
+        x = static_cast<uint32_t>((p1 >> 32) ^ y ^ kx);
+        y = static_cast<uint32_t>(p1);
+        z = static_cast<uint32_t>((p0 >> 32) ^ w ^ ky);
+        w = static_cast<uint32_t>(p0);
+        kx += 0x9E3779B9u;
+        ky += 0xBB67AE85u;
+    }
+    return x;
+}
+
+__device__ __forceinline__ double mp31_philox_uniform(uint64_t seed, uint64_t seq) {
+    const uint32_t u = mp31_philox4x32_first(seed, seq);
+    return (static_cast<double>(u) + 0.5) * (1.0 / 4294967296.0);
+}
+
+__device__ __forceinline__ float mp31_read_logit_elem(
+    const void* logits,
+    int64_t base_off,
+    int32_t col,
+    int32_t is_bf16
+) {
+    if (!is_bf16) {
+        return reinterpret_cast<const float*>(logits)[base_off + col];
+    }
+    return mp31_bf16_u16_to_f32(reinterpret_cast<const uint16_t*>(logits)[base_off + col]);
+}
+
+__device__ __forceinline__ uint32_t mp31_f32_to_sortable(float x) {
+    const uint32_t raw = __float_as_uint(x);
+    return (raw > 0x80000000u) ? ~raw : (raw | 0x80000000u);
+}
+
+__device__ __forceinline__ float mp31_sortable_to_f32(uint32_t e) {
+    const uint32_t mask = static_cast<uint32_t>(static_cast<int32_t>(~e) >> 31) | 0x80000000u;
+    return __uint_as_float(e ^ mask);
+}
+
+template <int THREADS>
+__global__ void fused_sample_general_kernel(
+    const void* __restrict__ logits, int64_t logits_s0,
+    const float* __restrict__ temperatures,
+    const float* __restrict__ top_ps,
+    const int32_t* __restrict__ top_ks,
+    const int32_t* __restrict__ sample_positions,
+    const uint64_t* __restrict__ seq_seeds,
+    const uint8_t* __restrict__ is_verify,
+    float* __restrict__ logprobs_out, int64_t logprobs_s0,
+    int32_t* __restrict__ candidate_token_ids,
+    const float* __restrict__ last_nextn_token_logprobs, int64_t draft_lp_s0,
+    const int32_t* __restrict__ mtp_info_read_rows,
+    const int32_t* __restrict__ last_next_n_token_ids,
+    uint8_t* __restrict__ accept_result_verify,
+    float* __restrict__ draft_selected_logprobs,
+    float* __restrict__ accept_probs,
+    float* __restrict__ lse_workspace, int64_t lse_s0,
+    int64_t seed_offset,
+    float draft_prob_penalty,
+    int32_t B,
+    int32_t V,
+    int32_t pool_rows,
+    int32_t is_bf16_logits,
+    int32_t do_sample,
+    int32_t do_reject_sampling
+) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (row >= B || V <= 0) return;
+
+    const int64_t l_base = static_cast<int64_t>(row) * logits_s0;
+    const int64_t lp_base = static_cast<int64_t>(row) * logprobs_s0;
+    const float temp = temperatures[row];
+    const float top_p = top_ps[row];
+    const int32_t top_k = top_ks[row];
+    const bool strict_zero = (temp <= 0.0f) && !mp31_is_nan_f32(temp);
+    const float inv_t = strict_zero ? 1.0f : (1.0f / temp);
+    const bool top_p_active = (!strict_zero) && (top_p < 1.0f);
+    const bool top_k_active = (!strict_zero) && (top_k > 0) && (top_k < V);
+    const float neg_inf = mp31_neg_inf_f32();
+
+    // Pass 1: find max_v & argmax (smallest index breaks ties).
+    float max_local = neg_inf;
+    int32_t argmax_local = 0x7FFFFFFF;
+    uint32_t has_nan = 0u;
+    for (int32_t col = tid; col < V; col += THREADS) {
+        const float v = mp31_read_logit_elem(logits, l_base, col, is_bf16_logits);
+        if (mp31_is_nan_f32(v)) {
+            has_nan = 1u;
+        } else if (v > max_local || (v == max_local && col < argmax_local)) {
+            max_local = v;
+            argmax_local = col;
+        }
+    }
+
+    __shared__ float s_max[THREADS];
+    __shared__ int32_t s_idx[THREADS];
+    __shared__ uint32_t s_nan[THREADS];
+    __shared__ double s_d[THREADS];
+    __shared__ int32_t s_cnt[THREADS];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_khist[256];
+    __shared__ uint32_t s_desired;
+    __shared__ uint32_t s_ps_cur;
+    __shared__ uint32_t s_ks_cur;
+    __shared__ float s_threshold;
+    __shared__ float s_lse0;
+    __shared__ float s_lse1;
+    __shared__ int32_t s_cut;
+    __shared__ int32_t s_argmax;
+    __shared__ int32_t s_accepted;
+    __shared__ int32_t s_draft_tid;
+    __shared__ int32_t s_draft_row;
+    __shared__ int32_t s_win_t;
+    __shared__ double s_rem;
+    __shared__ int32_t s_tie_win_t;
+    __shared__ int32_t s_tie_k;
+
+    s_max[tid] = max_local;
+    s_idx[tid] = argmax_local;
+    s_nan[tid] = has_nan;
+    __syncthreads();
+
+    for (int stride = THREADS >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float mb = s_max[tid + stride];
+            const int32_t ib = s_idx[tid + stride];
+            if (mb > s_max[tid] || (mb == s_max[tid] && ib < s_idx[tid])) {
+                s_max[tid] = mb;
+                s_idx[tid] = ib;
+            }
+            s_nan[tid] |= s_nan[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    const float max_v = s_max[0];
+    const bool row_bad = (s_nan[0] != 0u) || !mp31_is_finite_f32(max_v) || (s_idx[0] < 0) || (s_idx[0] >= V);
+    if (tid == 0) {
+        s_argmax = row_bad ? 0 : s_idx[0];
+    }
+    __syncthreads();
+    const int32_t argmax_idx = s_argmax;
+
+    if (row_bad) {
+        if (tid == 0) {
+            lse_workspace[static_cast<int64_t>(row) * lse_s0 + 0] = 0.0f;
+            lse_workspace[static_cast<int64_t>(row) * lse_s0 + 1] = 0.0f;
+            if (do_sample && candidate_token_ids != nullptr) {
+                candidate_token_ids[row] = 0;
+            }
+            if (do_reject_sampling) {
+                if (draft_selected_logprobs != nullptr) draft_selected_logprobs[row] = neg_inf;
+                if (accept_result_verify != nullptr) {
+                    accept_result_verify[row] = (is_verify != nullptr && is_verify[row] != 0) ? 0 : 1;
+                }
+                if (accept_probs != nullptr) {
+                    accept_probs[row] = (is_verify != nullptr && is_verify[row] != 0) ? 0.0f : 1.0f;
+                }
+            }
+        }
+        for (int32_t col = tid; col < V; col += THREADS) {
+            logprobs_out[lp_base + col] = (col == 0) ? 0.0f : neg_inf;
+        }
+        return;
+    }
+
+    // Pass 1b: full-vocab LSE in double precision.
+    double sum_local = 0.0;
+    if (!strict_zero) {
+        for (int32_t col = tid; col < V; col += THREADS) {
+            const float v = mp31_read_logit_elem(logits, l_base, col, is_bf16_logits);
+            if (mp31_is_finite_f32(v)) {
+                sum_local += exp(static_cast<double>(v - max_v) * static_cast<double>(inv_t));
+            }
+        }
+    }
+    s_d[tid] = sum_local;
+    __syncthreads();
+    for (int stride = THREADS >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_d[tid] += s_d[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        if (strict_zero) {
+            s_lse0 = 0.0f;
+            s_lse1 = 0.0f;
+        } else {
+            const double sum_tot = (s_d[0] > 1e-38) ? s_d[0] : 1.0;
+            s_lse0 = -static_cast<float>(log(sum_tot));
+            s_lse1 = -max_v;
+        }
+        lse_workspace[static_cast<int64_t>(row) * lse_s0 + 0] = s_lse0;
+        lse_workspace[static_cast<int64_t>(row) * lse_s0 + 1] = s_lse1;
+        s_threshold = neg_inf;
+        s_cut = V - 1;
+        s_desired = 0u;
+        const double scale_d = static_cast<double>(1u << 31);
+        const uint32_t ps_init = top_p_active
+            ? static_cast<uint32_t>(floor(static_cast<double>((top_p > 0.0f) ? top_p : 0.0f) * scale_d)) + 1u
+            : (1u << 31);
+        s_ps_cur = ps_init;
+        s_ks_cur = top_k_active ? static_cast<uint32_t>(top_k) : static_cast<uint32_t>(V + 1);
+    }
+    __syncthreads();
+
+    const float lse0_pre = s_lse0;
+    const float lse1 = s_lse1;
+
+    // Pass 2: Radix top-p / top-k filtering (only when temp > 0 and top_p/top_k active).
+    if (top_p_active || top_k_active) {
+        const float scale_f = static_cast<float>(1u << 31);
+        uint32_t dm = 0u;
+        bool aborted_all_keep = false;
+        for (int pass = 0; pass < 4; ++pass) {
+            const int shift = (3 - pass) * 8;
+            const uint32_t desired = s_desired;
+            const uint32_t ps_cur = s_ps_cur;
+            const uint32_t ks_cur = s_ks_cur;
+            s_hist[tid] = 0u;
+            s_khist[tid] = 0u;
+            __syncthreads();
+
+            for (int32_t col = tid; col < V; col += THREADS) {
+                const float v = mp31_read_logit_elem(logits, l_base, col, is_bf16_logits);
+                const uint32_t sbits = mp31_f32_to_sortable(v);
+                if (((sbits ^ desired) & dm) == 0u) {
+                    const uint32_t bucket = (sbits >> shift) & 0xFFu;
+                    if (top_p_active) {
+                        float p_j = 0.0f;
+                        if (mp31_is_finite_f32(v)) {
+                            p_j = expf((v + lse1) * inv_t + lse0_pre);
+                            if (p_j > 1.0f) p_j = 1.0f;
+                        }
+                        const uint32_t fp_w = static_cast<uint32_t>(p_j * scale_f);
+                        if (fp_w > 0u) atomicAdd(&s_hist[bucket], fp_w);
+                    }
+                    if (top_k_active) {
+                        atomicAdd(&s_khist[bucket], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+
+            // Inclusive suffix scan on 256 buckets.
+            for (int stride = 1; stride < 256; stride <<= 1) {
+                const uint32_t vh = (tid + stride < 256) ? s_hist[tid + stride] : 0u;
+                const uint32_t vk = (tid + stride < 256) ? s_khist[tid + stride] : 0u;
+                __syncthreads();
+                s_hist[tid] += vh;
+                s_khist[tid] += vk;
+                __syncthreads();
+            }
+
+            const bool p_pass = top_p_active && (ps_cur > 0u) && (s_hist[0] >= ps_cur);
+            const bool k_pass = top_k_active && (ks_cur > 0u) && (s_khist[0] >= ks_cur);
+            if (!p_pass && !k_pass) {
+                aborted_all_keep = true;
+                break;
+            }
+            const uint32_t prev = (tid < 255) ? s_hist[tid + 1] : 0u;
+            const uint32_t kprev = (tid < 255) ? s_khist[tid + 1] : 0u;
+            const bool p_hit = p_pass && (s_hist[tid] >= ps_cur);
+            const bool k_hit = k_pass && (s_khist[tid] >= ks_cur);
+            const bool p_ok = (!p_pass) || (prev < ps_cur);
+            const bool k_ok = (!k_pass) || (kprev < ks_cur);
+            if ((p_hit || k_hit) && p_ok && k_ok) {
+                s_desired = desired | (static_cast<uint32_t>(tid) << shift);
+                if (p_pass) s_ps_cur = ps_cur - prev;
+                if (k_pass) s_ks_cur = ks_cur - kprev;
+            }
+            dm |= (0xFFu << shift);
+            __syncthreads();
+        }
+
+        if (aborted_all_keep) {
+            if (tid == 0) {
+                s_threshold = neg_inf;
+                s_cut = -1;
+            }
+            __syncthreads();
+        } else {
+            if (tid == 0) {
+                uint32_t enc = s_desired;
+                if (enc < 0x007FFFFFu) enc = 0x007FFFFFu;
+                if (enc > 0xFF800000u) enc = 0xFF800000u;
+                s_threshold = mp31_sortable_to_f32(enc);
+            }
+            __syncthreads();
+
+            const float threshold = s_threshold;
+            const int32_t chunk = (V + THREADS - 1) / THREADS;
+            const int32_t c_start = tid * chunk;
+            int32_t c_end = c_start + chunk;
+            if (c_end > V) c_end = V;
+
+            int32_t above_cnt = 0;
+            int32_t eq_cnt = 0;
+            double above_mass = 0.0;
+            for (int32_t col = c_start; col < c_end; ++col) {
+                const float v = mp31_read_logit_elem(logits, l_base, col, is_bf16_logits);
+                if (v > threshold) {
+                    ++above_cnt;
+                    if (mp31_is_finite_f32(v)) {
+                        above_mass += exp(static_cast<double>(v - max_v) * static_cast<double>(inv_t) + static_cast<double>(lse0_pre));
+                    }
+                } else if (v == threshold && mp31_is_finite_f32(v)) {
+                    ++eq_cnt;
+                }
+            }
+
+            s_cnt[tid] = above_cnt;
+            s_idx[tid] = eq_cnt;
+            s_d[tid] = above_mass;
+            __syncthreads();
+
+            for (int stride = THREADS >> 1; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    s_cnt[tid] += s_cnt[tid + stride];
+                    s_idx[tid] += s_idx[tid + stride];
+                    s_d[tid] += s_d[tid + stride];
+                }
+                __syncthreads();
+            }
+
+            const int32_t total_above = s_cnt[0];
+            const int32_t total_eq = s_idx[0];
+            const double total_mass_above = s_d[0];
+            __syncthreads();
+            s_cnt[tid] = eq_cnt;
+            __syncthreads();
+
+            if (tid == 0) {
+                int32_t need_eq = total_eq;
+                if (top_k_active) {
+                    const int32_t nk = (top_k > total_above) ? (top_k - total_above) : 0;
+                    if (nk < need_eq) need_eq = nk;
+                }
+                if (top_p_active) {
+                    const double p_thr = mp31_is_finite_f32(threshold)
+                        ? exp(static_cast<double>(threshold - max_v) * static_cast<double>(inv_t) + static_cast<double>(lse0_pre))
+                        : 0.0;
+                    const double rem_p = static_cast<double>(top_p) - total_mass_above;
+                    int32_t np = total_eq;
+                    if (rem_p <= 0.0) {
+                        np = 0;
+                    } else if (p_thr > 0.0) {
+                        const double q_ratio = rem_p / p_thr;
+                        np = (q_ratio > 1e-9) ? static_cast<int32_t>(ceil(q_ratio - 1e-9)) : 0;
+                    }
+                    if (np < need_eq) need_eq = np;
+                }
+                if (total_above == 0 && need_eq < 1 && total_eq > 0) need_eq = 1;
+                if (need_eq <= 0) {
+                    s_cut = -1;
+                    s_tie_win_t = -1;
+                    s_tie_k = 0;
+                } else if (need_eq >= total_eq) {
+                    s_cut = V - 1;
+                    s_tie_win_t = -1;
+                    s_tie_k = 0;
+                } else {
+                    int32_t pref = 0;
+                    int32_t target = need_eq - 1;
+                    int32_t wt = -1;
+                    for (int t = 0; t < THREADS; ++t) {
+                        const int32_t tc = s_cnt[t];
+                        if (pref + tc > target) {
+                            wt = t;
+                            s_tie_k = target - pref;
+                            break;
+                        }
+                        pref += tc;
+                    }
+                    s_tie_win_t = wt;
+                }
+            }
+            __syncthreads();
+
+            if (s_tie_win_t == tid) {
+                int32_t seen = 0;
+                int32_t found = -1;
+                for (int32_t col = c_start; col < c_end; ++col) {
+                    const float v = mp31_read_logit_elem(logits, l_base, col, is_bf16_logits);
+                    if (v == threshold) {
+                        if (seen == s_tie_k) {
+                            found = col;
+                            break;
+                        }
+                        ++seen;
+                    }
+                }
+                s_cut = found;
+            }
+            __syncthreads();
+
+            // Recompute LSE directly over retained logits in double precision.
+            const int32_t cut_col = s_cut;
+            double sum_kept_local = 0.0;
+            for (int32_t col = tid; col < V; col += THREADS) {
+                const float v = mp31_read_logit_elem(logits, l_base, col, is_bf16_logits);
+                if ((v > threshold || (v == threshold && col <= cut_col)) && mp31_is_finite_f32(v)) {
+                    sum_kept_local += exp(static_cast<double>(v - max_v) * static_cast<double>(inv_t));
+                }
+            }
+            s_d[tid] = sum_kept_local;
+            __syncthreads();
+            for (int stride = THREADS >> 1; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    s_d[tid] += s_d[tid + stride];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                const double sk = (s_d[0] > 1e-38) ? s_d[0] : 1.0;
+                s_lse0 = -static_cast<float>(log(sk));
+            }
+            __syncthreads();
+        }
+    }
+
+    const float threshold = s_threshold;
+    const int32_t cut_col = s_cut;
+    const float lse0 = s_lse0;
+    const bool filter_active = (top_p_active || top_k_active);
+
+    // Reject verification preamble (thread 0).
+    if (do_reject_sampling && tid == 0) {
+        const int32_t drow = (mtp_info_read_rows != nullptr) ? mtp_info_read_rows[row] : row;
+        s_draft_row = drow;
+        const bool ver = (is_verify != nullptr && is_verify[row] != 0);
+        int32_t d_tid = -1;
+        if (drow >= 0 && drow < pool_rows && last_next_n_token_ids != nullptr) {
+            d_tid = last_next_n_token_ids[drow];
+        }
+        s_draft_tid = d_tid;
+        const float* d_row_ptr = (last_nextn_token_logprobs != nullptr && drow >= 0 && drow < pool_rows)
+            ? (last_nextn_token_logprobs + static_cast<int64_t>(drow) * draft_lp_s0)
+            : nullptr;
+        float d_sel_lp = neg_inf;
+        if (d_row_ptr != nullptr && d_tid >= 0 && d_tid < V) {
+            d_sel_lp = d_row_ptr[d_tid];
+        }
+        if (draft_selected_logprobs != nullptr) {
+            draft_selected_logprobs[row] = d_sel_lp;
+        }
+        if (ver) {
+            int32_t acc_flag = 0;
+            if (d_row_ptr != nullptr && d_tid >= 0 && d_tid < V) {
+                const float v_d = mp31_read_logit_elem(logits, l_base, d_tid, is_bf16_logits);
+                float t_lp = neg_inf;
+                if (strict_zero) {
+                    t_lp = (d_tid == argmax_idx) ? 0.0f : neg_inf;
+                } else if (!filter_active || (v_d > threshold || (v_d == threshold && d_tid <= cut_col))) {
+                    if (mp31_is_finite_f32(v_d)) {
+                        t_lp = (v_d + lse1) * inv_t + lse0;
+                    }
+                }
+                if (mp31_is_finite_f32(t_lp) && mp31_is_finite_f32(d_sel_lp)) {
+                    const float acc_lp = fminf(t_lp - d_sel_lp, 0.0f);
+                    const uint64_t seed = seq_seeds[row] + static_cast<uint64_t>(seed_offset);
+                    const uint64_t v_seq = static_cast<uint64_t>(static_cast<int64_t>(sample_positions[row])) * 3ull + 2ull;
+                    const double u = mp31_philox_uniform(seed, v_seq);
+                    acc_flag = (u < exp(static_cast<double>(acc_lp))) ? 1 : 0;
+                }
+            }
+            s_accepted = acc_flag;
+            if (accept_result_verify != nullptr) {
+                accept_result_verify[row] = acc_flag ? 1 : 0;
+            }
+            if (acc_flag && candidate_token_ids != nullptr) {
+                candidate_token_ids[row] = d_tid;
+            }
+        } else {
+            s_accepted = 1;
+            if (accept_result_verify != nullptr) {
+                accept_result_verify[row] = 1;
+            }
+        }
+    }
+    __syncthreads();
+
+    const bool ver_row = (do_reject_sampling && is_verify != nullptr && is_verify[row] != 0);
+    const int32_t drow = s_draft_row;
+    const float* d_row_ptr = (do_reject_sampling && last_nextn_token_logprobs != nullptr && drow >= 0 && drow < pool_rows)
+        ? (last_nextn_token_logprobs + static_cast<int64_t>(drow) * draft_lp_s0)
+        : nullptr;
+
+    // Pass 3: Write logprobs_out and accumulate sampling / residual mass per contiguous thread stripe.
+    const int32_t chunk = (V + THREADS - 1) / THREADS;
+    const int32_t c_start = tid * chunk;
+    int32_t c_end = c_start + chunk;
+    if (c_end > V) c_end = V;
+
+    double local_mass = 0.0;
+    for (int32_t col = c_start; col < c_end; ++col) {
+        float lp_j = neg_inf;
+        if (strict_zero) {
+            lp_j = (col == argmax_idx) ? 0.0f : neg_inf;
+        } else {
+            const float v = mp31_read_logit_elem(logits, l_base, col, is_bf16_logits);
+            if (!filter_active || (v > threshold || (v == threshold && col <= cut_col))) {
+                if (mp31_is_finite_f32(v)) {
+                    lp_j = (v + lse1) * inv_t + lse0;
+                }
+            }
+        }
+        logprobs_out[lp_base + col] = lp_j;
+
+        if (do_sample && (ver_row || (!strict_zero))) {
+            const double p_j = mp31_is_finite_f32(lp_j) ? exp(static_cast<double>(lp_j)) : ((lp_j == 0.0f) ? 1.0 : 0.0);
+            if (ver_row) {
+                double d_p = 0.0;
+                if (d_row_ptr != nullptr) {
+                    const float d_lp_j = d_row_ptr[col];
+                    if (d_lp_j > -1e30f && !mp31_is_nan_f32(d_lp_j)) {
+                        d_p = exp(static_cast<double>(d_lp_j) - static_cast<double>(draft_prob_penalty));
+                    }
+                }
+                const double w_j = (p_j > d_p) ? (p_j - d_p) : 0.0;
+                local_mass += w_j;
+            } else {
+                local_mass += p_j;
+            }
+        }
+    }
+    s_d[tid] = local_mass;
+    __syncthreads();
+
+    if (!do_sample) return;
+
+    if (tid == 0) {
+        if (do_reject_sampling && !ver_row && accept_probs != nullptr) {
+            accept_probs[row] = 1.0f;
+        }
+        s_win_t = -1;
+        s_rem = 0.0;
+
+        if (ver_row) {
+            double total_res = 0.0;
+            for (int t = 0; t < THREADS; ++t) total_res += s_d[t];
+            if (accept_probs != nullptr) {
+                const float ap = 1.0f - static_cast<float>(total_res);
+                accept_probs[row] = (ap > 0.0f) ? ap : 0.0f;
+            }
+            if (!s_accepted) {
+                if (total_res <= 0.0) {
+                    if (candidate_token_ids != nullptr) candidate_token_ids[row] = argmax_idx;
+                } else {
+                    const uint64_t seed = seq_seeds[row] + static_cast<uint64_t>(seed_offset);
+                    const uint64_t r_seq = static_cast<uint64_t>(static_cast<int64_t>(sample_positions[row])) * 3ull + 1ull;
+                    const double u = mp31_philox_uniform(seed, r_seq);
+                    const double target = u * total_res;
+                    double pref = 0.0;
+                    int32_t wt = -1;
+                    double rem_out = 0.0;
+                    for (int t = 0; t < THREADS; ++t) {
+                        const double w = s_d[t];
+                        if (w > 0.0) {
+                            wt = t;
+                            rem_out = target - pref;
+                            if (pref + w > target) break;
+                        }
+                        pref += w;
+                    }
+                    s_win_t = wt;
+                    s_rem = (rem_out > 0.0) ? rem_out : 0.0;
+                }
+            }
+        } else {
+            if (strict_zero) {
+                if (candidate_token_ids != nullptr) candidate_token_ids[row] = argmax_idx;
+            } else {
+                double total_p = 0.0;
+                for (int t = 0; t < THREADS; ++t) total_p += s_d[t];
+                if (total_p <= 0.0) {
+                    if (candidate_token_ids != nullptr) candidate_token_ids[row] = argmax_idx;
+                } else {
+                    const uint64_t seed = seq_seeds[row] + static_cast<uint64_t>(seed_offset);
+                    const uint64_t f_seq = static_cast<uint64_t>(static_cast<int64_t>(sample_positions[row])) * 3ull;
+                    const double u = mp31_philox_uniform(seed, f_seq);
+                    const double target = u * total_p;
+                    double pref = 0.0;
+                    int32_t wt = -1;
+                    double rem_out = 0.0;
+                    for (int t = 0; t < THREADS; ++t) {
+                        const double w = s_d[t];
+                        if (w > 0.0) {
+                            wt = t;
+                            rem_out = target - pref;
+                            if (pref + w > target) break;
+                        }
+                        pref += w;
+                    }
+                    s_win_t = wt;
+                    s_rem = (rem_out > 0.0) ? rem_out : 0.0;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_win_t == tid && candidate_token_ids != nullptr) {
+        const double rem = s_rem;
+        double acc_m = 0.0;
+        int32_t chosen = argmax_idx;
+        int32_t last_nz = -1;
+        for (int32_t col = c_start; col < c_end; ++col) {
+            const float lp_j = logprobs_out[lp_base + col];
+            const double p_j = mp31_is_finite_f32(lp_j) ? exp(static_cast<double>(lp_j)) : ((lp_j == 0.0f) ? 1.0 : 0.0);
+            double w_j = p_j;
+            if (ver_row && d_row_ptr != nullptr) {
+                const float d_lp_j = d_row_ptr[col];
+                double d_p = 0.0;
+                if (d_lp_j > -1e30f && !mp31_is_nan_f32(d_lp_j)) {
+                    d_p = exp(static_cast<double>(d_lp_j) - static_cast<double>(draft_prob_penalty));
+                }
+                w_j = (p_j > d_p) ? (p_j - d_p) : 0.0;
+            }
+            if (w_j > 0.0) {
+                last_nz = col;
+                acc_m += w_j;
+                if (acc_m > rem) {
+                    chosen = col;
+                    last_nz = -2;
+                    break;
+                }
+            }
+        }
+        if (last_nz >= 0) chosen = last_nz;
+        candidate_token_ids[row] = chosen;
+    }
+}
+
+__global__ void store_mtp_info_kernel(
+    const int32_t* __restrict__ write_slots,
+    const int32_t* __restrict__ token_ids,
+    const float* __restrict__ logprobs,
+    const int32_t* __restrict__ logprobs_index,
+    const float* __restrict__ confidence,
+    int32_t* __restrict__ token_ids_pool,
+    float* __restrict__ logprobs_pool,
+    int32_t* __restrict__ logprobs_index_pool,
+    float* __restrict__ confidence_pool,
+    int32_t req_cnt,
+    int32_t nextn,
+    int32_t vocab_size,
+    int32_t pool_rows,
+    int32_t has_index,
+    int32_t has_confidence
+) {
+    const int32_t r = static_cast<int32_t>(blockIdx.x);
+    const int32_t s = static_cast<int32_t>(blockIdx.y);
+    if (r >= req_cnt || s >= nextn) return;
+    const int32_t slot = write_slots[r];
+    if (slot <= 0) return;  // Preserve reserved padding slot 0
+    const int64_t dst_row = static_cast<int64_t>(slot) * static_cast<int64_t>(nextn) + static_cast<int64_t>(s);
+    if (dst_row < 0 || dst_row >= static_cast<int64_t>(pool_rows)) return;
+    const int64_t src_row = static_cast<int64_t>(r) * static_cast<int64_t>(nextn) + static_cast<int64_t>(s);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    if (tid == 0) {
+        token_ids_pool[dst_row] = token_ids[src_row];
+        if (has_confidence && confidence != nullptr && confidence_pool != nullptr) {
+            confidence_pool[dst_row] = confidence[src_row];
+        }
+    }
+
+    const float* src_lp = logprobs + src_row * static_cast<int64_t>(vocab_size);
+    float* dst_lp = logprobs_pool + dst_row * static_cast<int64_t>(vocab_size);
+    const bool lp_vec4 = ((reinterpret_cast<uintptr_t>(src_lp) & 15u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(dst_lp) & 15u) == 0u) &&
+                         ((vocab_size & 3) == 0);
+    if (lp_vec4) {
+        const int32_t v4 = vocab_size >> 2;
+        const float4* s4 = reinterpret_cast<const float4*>(src_lp);
+        float4* d4 = reinterpret_cast<float4*>(dst_lp);
+        for (int32_t col4 = tid; col4 < v4; col4 += static_cast<int32_t>(blockDim.x)) {
+            d4[col4] = s4[col4];
+        }
+    } else {
+        for (int32_t col = tid; col < vocab_size; col += static_cast<int32_t>(blockDim.x)) {
+            dst_lp[col] = src_lp[col];
+        }
+    }
+
+    if (has_index && logprobs_index != nullptr && logprobs_index_pool != nullptr) {
+        const int32_t* src_idx = logprobs_index + src_row * static_cast<int64_t>(vocab_size);
+        int32_t* dst_idx = logprobs_index_pool + dst_row * static_cast<int64_t>(vocab_size);
+        const bool idx_vec4 = ((reinterpret_cast<uintptr_t>(src_idx) & 15u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(dst_idx) & 15u) == 0u) &&
+                              ((vocab_size & 3) == 0);
+        if (idx_vec4) {
+            const int32_t v4 = vocab_size >> 2;
+            const int4* s4 = reinterpret_cast<const int4*>(src_idx);
+            int4* d4 = reinterpret_cast<int4*>(dst_idx);
+            for (int32_t col4 = tid; col4 < v4; col4 += static_cast<int32_t>(blockDim.x)) {
+                d4[col4] = s4[col4];
+            }
+        } else {
+            for (int32_t col = tid; col < vocab_size; col += static_cast<int32_t>(blockDim.x)) {
+                dst_idx[col] = src_idx[col];
+            }
+        }
+    }
+}
+
+__global__ void finalize_verification_req_kernel(
+    const uint8_t* __restrict__ effective_accept,
+    const uint8_t* __restrict__ is_final,
+    const int32_t* __restrict__ effective_token_ids,
+    const float* __restrict__ token_logprobs,
+    const float* __restrict__ sum_smaller_probs,
+    const float* __restrict__ top_logprobs, int64_t top_lp_s0,
+    const int32_t* __restrict__ top_token_ids, int64_t top_ids_s0,
+    const int32_t* __restrict__ ftp,
+    const int32_t* __restrict__ seqlen_q,
+    const int32_t* __restrict__ stop_token_ids, int64_t stop_ids_s0,
+    int32_t* __restrict__ last_valid_offset,
+    uint8_t* __restrict__ emitted_stop_token,
+    int32_t* __restrict__ sampled_token_ids,
+    float* __restrict__ sampled_token_logprobs,
+    float* __restrict__ sampled_ssp,
+    float* __restrict__ sampled_top_lp, int64_t s_top_lp_s0,
+    int32_t* __restrict__ sampled_top_ids, int64_t s_top_ids_s0,
+    int32_t req_cnt,
+    int32_t total_q,
+    int32_t topk_n,
+    int32_t num_stop_tokens,
+    int32_t has_ssp,
+    int32_t has_confidence
+) {
+    const int32_t req = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (req >= req_cnt) return;
+
+    const int32_t start = ftp[req];
+    const int32_t sq = seqlen_q[req];
+    int32_t end = start + sq;
+    if (end > total_q) end = total_q;
+
+    __shared__ int32_t s_final_row;
+    if (tid == 0) {
+        int32_t frow = (end > start) ? (end - 1) : 0;
+        for (int32_t r = start; r < end; ++r) {
+            if (is_final[r] != 0) {
+                frow = r;
+                break;
+            }
+        }
+        if (frow < 0) frow = 0;
+        if (frow >= total_q) frow = total_q - 1;
+        s_final_row = frow;
+        last_valid_offset[req] = frow - start;
+        sampled_token_ids[req] = effective_token_ids[frow];
+        sampled_token_logprobs[req] = token_logprobs[frow];
+        if (has_ssp && sum_smaller_probs != nullptr && sampled_ssp != nullptr) {
+            sampled_ssp[req] = sum_smaller_probs[frow];
+        }
+        if (has_confidence && emitted_stop_token != nullptr) {
+            uint8_t hit = 0u;
+            if (stop_token_ids != nullptr && num_stop_tokens > 0) {
+                const int32_t* stops = stop_token_ids + static_cast<int64_t>(req) * stop_ids_s0;
+                for (int32_t r = start; r < end && hit == 0u; ++r) {
+                    if (effective_accept[r] != 0 || is_final[r] != 0) {
+                        const int32_t tok = effective_token_ids[r];
+                        for (int32_t k = 0; k < num_stop_tokens; ++k) {
+                            if (tok == stops[k]) {
+                                hit = 1u;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            emitted_stop_token[req] = hit;
+        }
+    }
+    __syncthreads();
+
+    if (topk_n > 0) {
+        const int32_t frow = s_final_row;
+        const float* src_lp = top_logprobs + static_cast<int64_t>(frow) * top_lp_s0;
+        const int32_t* src_id = top_token_ids + static_cast<int64_t>(frow) * top_ids_s0;
+        float* dst_lp = sampled_top_lp + static_cast<int64_t>(req) * s_top_lp_s0;
+        int32_t* dst_id = sampled_top_ids + static_cast<int64_t>(req) * s_top_ids_s0;
+        for (int32_t k = tid; k < topk_n; k += static_cast<int32_t>(blockDim.x)) {
+            dst_lp[k] = src_lp[k];
+            dst_id[k] = src_id[k];
+        }
+    }
+}
+
+__global__ void finalize_verification_row_kernel(
+    const uint8_t* __restrict__ effective_accept,
+    const int32_t* __restrict__ effective_token_ids,
+    const float* __restrict__ token_logprobs,
+    const float* __restrict__ sum_smaller_probs,
+    const int32_t* __restrict__ ftp,
+    const int32_t* __restrict__ row_to_req,
+    const uint8_t* __restrict__ is_verify,
+    const float* __restrict__ accept_probs,
+    const float* __restrict__ confidence_pool,
+    const int32_t* __restrict__ mtp_info_read_rows,
+    int32_t* __restrict__ num_generated_tokens,
+    int32_t* __restrict__ num_verified_tokens,
+    float* __restrict__ batch_confidence_error,
+    int32_t* __restrict__ verified_token_ids,
+    float* __restrict__ verified_token_logprobs,
+    float* __restrict__ verified_ssp,
+    int32_t total_q,
+    int32_t req_cnt,
+    int32_t num_steps,
+    int32_t pool_rows,
+    int32_t has_ssp,
+    int32_t has_confidence
+) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);
+    if (row >= total_q) return;
+
+    const bool acc = (effective_accept[row] != 0);
+    const bool ver = (is_verify[row] != 0);
+    verified_token_ids[row] = acc ? effective_token_ids[row] : -1;
+    verified_token_logprobs[row] = acc ? token_logprobs[row] : 0.0f;
+    if (has_ssp && sum_smaller_probs != nullptr && verified_ssp != nullptr) {
+        verified_ssp[row] = acc ? sum_smaller_probs[row] : 0.0f;
+    }
+
+    if (num_steps > 0) {
+        const int32_t req = row_to_req[row];
+        if (req >= 0 && req < req_cnt) {
+            int32_t step = row - ftp[req];
+            if (step >= num_steps) step = num_steps - 1;
+            if (step >= 0) {
+                if (acc) atomicAdd(&num_generated_tokens[step], 1);
+                if (ver) atomicAdd(&num_verified_tokens[step], 1);
+            }
+        }
+    }
+
+    if (has_confidence && ver && batch_confidence_error != nullptr) {
+        const int32_t drow = mtp_info_read_rows[row];
+        if (drow >= 0 && drow < pool_rows) {
+            const float diff = fabsf(accept_probs[row] - confidence_pool[drow]);
+            atomicAdd(batch_confidence_error, diff);
+        }
+    }
+}
+
+__global__ void finalize_verification_top_kernel(
+    const uint8_t* __restrict__ effective_accept,
+    const float* __restrict__ top_logprobs, int64_t top_lp_s0,
+    const int32_t* __restrict__ top_token_ids, int64_t top_ids_s0,
+    float* __restrict__ verified_top_lp, int64_t v_top_lp_s0,
+    int32_t* __restrict__ verified_top_ids, int64_t v_top_ids_s0,
+    int32_t total_q,
+    int32_t topk_n
+) {
+    const int32_t row = static_cast<int32_t>(blockIdx.y);
+    const int32_t k = static_cast<int32_t>(blockIdx.x) * static_cast<int32_t>(blockDim.x) + static_cast<int32_t>(threadIdx.x);
+    if (row >= total_q || k >= topk_n) return;
+    const bool acc = (effective_accept[row] != 0);
+    verified_top_lp[static_cast<int64_t>(row) * v_top_lp_s0 + k] = acc
+        ? top_logprobs[static_cast<int64_t>(row) * top_lp_s0 + k]
+        : 0.0f;
+    verified_top_ids[static_cast<int64_t>(row) * v_top_ids_s0 + k] = acc
+        ? top_token_ids[static_cast<int64_t>(row) * top_ids_s0 + k]
+        : 0;
+}
+
 }  // namespace
 
 extern "C" {
@@ -8750,6 +9632,213 @@ int mp31_get_accept_result(
         total_q, has_golden
     );
     musaError_t err = musaGetLastError();
+    return (err == musaSuccess) ? 0 : static_cast<int>(err);
+}
+
+int mp31_fused_sample_general(
+    const void* logits, int64_t logits_s0,
+    const void* temperatures,
+    const void* top_ps,
+    const void* top_ks,
+    const void* sample_positions,
+    const void* seq_seeds,
+    const void* is_verify,
+    void* logprobs_out, int64_t logprobs_s0,
+    void* candidate_token_ids,
+    const void* last_nextn_token_logprobs, int64_t draft_lp_s0,
+    const void* mtp_info_read_rows,
+    const void* last_next_n_token_ids,
+    void* accept_result_verify,
+    void* draft_selected_logprobs,
+    void* accept_probs,
+    void* lse_workspace, int64_t lse_s0,
+    int64_t seed_offset,
+    float draft_prob_penalty,
+    int B,
+    int V,
+    int pool_rows,
+    int is_bf16_logits,
+    int do_sample,
+    int do_reject_sampling,
+    void* stream_ptr
+) {
+    if (B <= 0 || V <= 0) return 0;
+    musaStream_t stream = reinterpret_cast<musaStream_t>(stream_ptr);
+    fused_sample_general_kernel<256><<<B, 256, 0, stream>>>(
+        logits, logits_s0,
+        reinterpret_cast<const float*>(temperatures),
+        reinterpret_cast<const float*>(top_ps),
+        reinterpret_cast<const int32_t*>(top_ks),
+        reinterpret_cast<const int32_t*>(sample_positions),
+        reinterpret_cast<const uint64_t*>(seq_seeds),
+        reinterpret_cast<const uint8_t*>(is_verify),
+        reinterpret_cast<float*>(logprobs_out), logprobs_s0,
+        reinterpret_cast<int32_t*>(candidate_token_ids),
+        reinterpret_cast<const float*>(last_nextn_token_logprobs), draft_lp_s0,
+        reinterpret_cast<const int32_t*>(mtp_info_read_rows),
+        reinterpret_cast<const int32_t*>(last_next_n_token_ids),
+        reinterpret_cast<uint8_t*>(accept_result_verify),
+        reinterpret_cast<float*>(draft_selected_logprobs),
+        reinterpret_cast<float*>(accept_probs),
+        reinterpret_cast<float*>(lse_workspace), lse_s0,
+        seed_offset, draft_prob_penalty,
+        B, V, pool_rows, is_bf16_logits, do_sample, do_reject_sampling
+    );
+    musaError_t err = musaGetLastError();
+    return (err == musaSuccess) ? 0 : static_cast<int>(err);
+}
+
+int mp31_store_mtp_info(
+    const void* write_slots,
+    const void* token_ids,
+    const void* logprobs,
+    const void* logprobs_index,
+    const void* confidence,
+    void* token_ids_pool,
+    void* logprobs_pool,
+    void* logprobs_index_pool,
+    void* confidence_pool,
+    int req_cnt,
+    int nextn,
+    int vocab_size,
+    int pool_rows,
+    int has_index,
+    int has_confidence,
+    void* stream_ptr
+) {
+    if (req_cnt <= 0 || nextn <= 0 || vocab_size <= 0) return 0;
+    dim3 grid(req_cnt, nextn);
+    const int threads = (vocab_size <= 64) ? 64 : 256;
+    musaStream_t stream = reinterpret_cast<musaStream_t>(stream_ptr);
+    store_mtp_info_kernel<<<grid, threads, 0, stream>>>(
+        reinterpret_cast<const int32_t*>(write_slots),
+        reinterpret_cast<const int32_t*>(token_ids),
+        reinterpret_cast<const float*>(logprobs),
+        reinterpret_cast<const int32_t*>(logprobs_index),
+        reinterpret_cast<const float*>(confidence),
+        reinterpret_cast<int32_t*>(token_ids_pool),
+        reinterpret_cast<float*>(logprobs_pool),
+        reinterpret_cast<int32_t*>(logprobs_index_pool),
+        reinterpret_cast<float*>(confidence_pool),
+        req_cnt, nextn, vocab_size, pool_rows, has_index, has_confidence
+    );
+    musaError_t err = musaGetLastError();
+    return (err == musaSuccess) ? 0 : static_cast<int>(err);
+}
+
+int mp31_finalize_verification(
+    const void* effective_accept,
+    const void* is_final,
+    const void* effective_token_ids,
+    const void* token_logprobs,
+    const void* sum_smaller_probs,
+    const void* top_logprobs, int64_t top_lp_s0,
+    const void* top_token_ids, int64_t top_ids_s0,
+    const void* ftp,
+    const void* seqlen_q,
+    const void* row_to_req,
+    const void* is_verify,
+    const void* accept_probs,
+    const void* confidence_pool,
+    const void* mtp_info_read_rows,
+    const void* stop_token_ids, int64_t stop_ids_s0,
+    void* last_valid_offset,
+    void* num_generated_tokens,
+    void* num_verified_tokens,
+    void* batch_confidence_error,
+    void* emitted_stop_token,
+    void* sampled_token_ids,
+    void* sampled_token_logprobs,
+    void* sampled_ssp,
+    void* sampled_top_lp, int64_t s_top_lp_s0,
+    void* sampled_top_ids, int64_t s_top_ids_s0,
+    void* verified_token_ids,
+    void* verified_token_logprobs,
+    void* verified_ssp,
+    void* verified_top_lp, int64_t v_top_lp_s0,
+    void* verified_top_ids, int64_t v_top_ids_s0,
+    int req_cnt,
+    int total_q,
+    int num_steps,
+    int topk_n,
+    int num_stop_tokens,
+    int pool_rows,
+    int has_ssp,
+    int has_confidence,
+    void* stream_ptr
+) {
+    if (req_cnt <= 0 || total_q <= 0) return 0;
+    musaStream_t stream = reinterpret_cast<musaStream_t>(stream_ptr);
+    musaError_t err = musaSuccess;
+    if (num_steps > 0) {
+        err = musaMemsetAsync(num_generated_tokens, 0, static_cast<size_t>(num_steps) * sizeof(int32_t), stream);
+        if (err != musaSuccess) return static_cast<int>(err);
+        err = musaMemsetAsync(num_verified_tokens, 0, static_cast<size_t>(num_steps) * sizeof(int32_t), stream);
+        if (err != musaSuccess) return static_cast<int>(err);
+    }
+    err = musaMemsetAsync(batch_confidence_error, 0, sizeof(float), stream);
+    if (err != musaSuccess) return static_cast<int>(err);
+
+    finalize_verification_req_kernel<<<req_cnt, 64, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(effective_accept),
+        reinterpret_cast<const uint8_t*>(is_final),
+        reinterpret_cast<const int32_t*>(effective_token_ids),
+        reinterpret_cast<const float*>(token_logprobs),
+        reinterpret_cast<const float*>(sum_smaller_probs),
+        reinterpret_cast<const float*>(top_logprobs), top_lp_s0,
+        reinterpret_cast<const int32_t*>(top_token_ids), top_ids_s0,
+        reinterpret_cast<const int32_t*>(ftp),
+        reinterpret_cast<const int32_t*>(seqlen_q),
+        reinterpret_cast<const int32_t*>(stop_token_ids), stop_ids_s0,
+        reinterpret_cast<int32_t*>(last_valid_offset),
+        reinterpret_cast<uint8_t*>(emitted_stop_token),
+        reinterpret_cast<int32_t*>(sampled_token_ids),
+        reinterpret_cast<float*>(sampled_token_logprobs),
+        reinterpret_cast<float*>(sampled_ssp),
+        reinterpret_cast<float*>(sampled_top_lp), s_top_lp_s0,
+        reinterpret_cast<int32_t*>(sampled_top_ids), s_top_ids_s0,
+        req_cnt, total_q, topk_n, num_stop_tokens, has_ssp, has_confidence
+    );
+    err = musaGetLastError();
+    if (err != musaSuccess) return static_cast<int>(err);
+
+    const int row_threads = 256;
+    const int row_blocks = (total_q + row_threads - 1) / row_threads;
+    finalize_verification_row_kernel<<<row_blocks, row_threads, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(effective_accept),
+        reinterpret_cast<const int32_t*>(effective_token_ids),
+        reinterpret_cast<const float*>(token_logprobs),
+        reinterpret_cast<const float*>(sum_smaller_probs),
+        reinterpret_cast<const int32_t*>(ftp),
+        reinterpret_cast<const int32_t*>(row_to_req),
+        reinterpret_cast<const uint8_t*>(is_verify),
+        reinterpret_cast<const float*>(accept_probs),
+        reinterpret_cast<const float*>(confidence_pool),
+        reinterpret_cast<const int32_t*>(mtp_info_read_rows),
+        reinterpret_cast<int32_t*>(num_generated_tokens),
+        reinterpret_cast<int32_t*>(num_verified_tokens),
+        reinterpret_cast<float*>(batch_confidence_error),
+        reinterpret_cast<int32_t*>(verified_token_ids),
+        reinterpret_cast<float*>(verified_token_logprobs),
+        reinterpret_cast<float*>(verified_ssp),
+        total_q, req_cnt, num_steps, pool_rows, has_ssp, has_confidence
+    );
+    err = musaGetLastError();
+    if (err != musaSuccess) return static_cast<int>(err);
+
+    if (topk_n > 0) {
+        const int t_threads = (topk_n <= 64) ? 64 : 256;
+        dim3 t_grid((topk_n + t_threads - 1) / t_threads, total_q);
+        finalize_verification_top_kernel<<<t_grid, t_threads, 0, stream>>>(
+            reinterpret_cast<const uint8_t*>(effective_accept),
+            reinterpret_cast<const float*>(top_logprobs), top_lp_s0,
+            reinterpret_cast<const int32_t*>(top_token_ids), top_ids_s0,
+            reinterpret_cast<float*>(verified_top_lp), v_top_lp_s0,
+            reinterpret_cast<int32_t*>(verified_top_ids), v_top_ids_s0,
+            total_q, topk_n
+        );
+        err = musaGetLastError();
+    }
     return (err == musaSuccess) ? 0 : static_cast<int>(err);
 }
 

@@ -252,4 +252,27 @@ MP31 每个线程的可用物理寄存器极其宝贵，一旦超限编译器会
    - **`torch_musa` `index_add_` 损坏行数据**：参考验证改用显式逐行 `.add_`；
    - **`shared_l1_acts_sf` M-major + 共享专家 `c=None` 快路径**：Placeholder 与 `MusaMegaMoESymmBuffer` 的 `shared_l1_acts_sf` 均须按 `hidden // 128`（非 `intermediate_hidden // 128`）分配为 `128` 行对齐 M-major 视图以匹配 Layer 0 `norm.py`；`_run_shared_expert_for_mega_moe` 必须保持 `c=None` 传入 `fp8_fp4_gemm_nt(..., recipe=(1, 1, 32))`（`c` 非空会跳过 `fp8_block_gemv_musa`）再 `.add_(shared_out)`。
 
+---
+
+## 13. Round 13：DSpark / DFlash 投机解码、`<= 128` 图上限与按需并发调度
+
+1. **命名对齐（无架构分歧）**
+   - 官方 `DeepSeek-V4.1-Flash-1017` checkpoint `config.json` 使用 `dspark_*` 字段（`dspark_block_size=5`、`dspark_target_layer_ids=[37,38,39]`、`dspark_markov_rank=256`、`dspark_n_routed_experts=128`、`dspark_num_experts_per_tok=3`），而 DeepInfer 推理引擎运行时模块与 Graph runner 命名为 `DFlash`（`dflash.py`、`dflash_cuda_graph_runner.py`）；`xiaotu-sglang` 对同一投机解码头命名为 `DSPARK`。二者为同一套底层投机算法。
+
+2. **DFlash 原生 `mp31` 采样/验证算子 + DFlash MXFP4 MegaMoE（防 MCCL 非对称选图死锁）**
+   - 采样与验证热路径已补齐 3 个原生 `mp31` kernel（`mp31_deepinfer_kernels.mu`）：`mp31_fused_sample_general`、`mp31_store_mtp_info`、`mp31_finalize_verification`（经 `mp31_gemm_musa.py` 与 `fused_sample_ops.py` / `spec_ops.py` / `sampler_ops.py` 接入，GPU-0 单测全过、零 Python fallback）。
+   - `mp31_mega_moe.mu` / `mp31_mega_moe_musa.py` / `deep_gemm_shim.py` 补全 `DFlash` MoE 实例化 `(8, 128, 3, 5120, 2304)` 与 `(8, 160, 3, 5120, 2304)`，并在 `num_topk=3` / 专家数（128 vs 384+32）与主模型不一致时为 `MusaMegaMoESymmBuffer` 分配独立 P2P IPC slab 与 `[M, num_topk]` 缓冲（`E=128` 布局 42.09 MiB，`E=160` 布局 45.16 MiB，全部 `localSizeBytes=0`、`regs=105..106`）。
+   - **关键教训（为何 `nextn=5` 曾 hang）**：此前 `DFlash` 未进 MegaMoE 白名单会退回 `EPBuffer`（图内固定 `t_max=local_t`），而 `DFlashCudaGraphRunner.replay()` 按各 DP rank 自身请求数选不同图尺寸（如 20 vs 5 tokens），导致 MCCL `all_gather_into_tensor` 字节数跨卡不一致直接死锁。接入 DFlash MegaMoE 后，不仅彻底消除死锁，DFlash Graph 显存还从 `4,833.9 MiB` 降到 `2,553.0 MiB`（`nextn=3`）/ `2,573.0 MiB`（`nextn=5`）。
+
+3. **`<= 128` MUSA Graph 上限与跨卡 EP 一致性保护**
+   - `musa_graph_patch.py` 将捕获图上限统一锁在主模型 `batch_sizes <= 128`、DFlash `batch_sizes <= 128 // nextn`：否则 `max_num_seqs=32, nextn=5` 时验证步长 `32×6=192 > 128` 会触发 `_grouped_gemm_impl` 在 MUSA Graph capture 中执行 `m_indices.tolist()` 同步报错，或运行期滑出 MegaMoE 上限。
+   - `Worker.execute_model_step` 与 `DFlash.decode_forward` 在 `T > 128`（或 `MEGA_MOE=0`）时通过 EP 全局通信一致决定退回 eager 执行，避免单卡独立判定导致 MCCL 不匹配（可用 `DEEPINFER_MUSA_DFLASH_MAX_LOCAL_SEQS` 覆盖阈值进行调优实验）。
+
+4. **按并发档位切换 `DEEPINFER_USE_NEXTN_DECODE` 与 `DEEPINFER_ENABLE_MTP_VARLEN`**
+   - DFlash 每步固定跑 `max_MTP_value` 步草稿前向（`nextn=3` 耗时 ~13.7–14.3 ms，`nextn=5` 耗时 ~18.4–20.4 ms）。在贴近真实分布的非重复 12 域 prompt 压测下（平均接受长度 `1.68..2.93`）：
+     - **低/中并发（总 `BS=1..64`）**：推荐 `DEEPINFER_USE_NEXTN_DECODE=3`（`MTP_VARLEN=0`），`BS=1` 达 `27.88 tok/s`（+55.8% vs No-DSpark），`BS=64` 达 `631.31 tok/s`（+30.5%）。
+     - **中高并发（总 `BS=128..192`）**：推荐 `DEEPINFER_USE_NEXTN_DECODE=5` + `DEEPINFER_ENABLE_MTP_VARLEN=1`；置信度变长策略会把验证 token 数压回 `<=128` 的 MegaMoE MUSA Graph 内，避免 `nextn=5, varlen=0` 在 `BS=192`（每卡 24×6=144>128）退回 eager 崩到 `262.64 tok/s`，从而在 `BS=128` 取得 `1,061.61 tok/s`（+37.9%）、`BS=192` 取得 `1,283.30 tok/s`（+24.2%，相比定长 `n=5` eager 提升 **4.89×**）。
+     - **极限并发（总 `BS=256`，每卡 32）**：推荐 `DEEPINFER_USE_NEXTN_DECODE=3` + `DEEPINFER_ENABLE_MTP_VARLEN=1`，主模型（`32×4=128`）与 DFlash（`32×3=96`）均稳稳落在 MegaMoE 图内，取得全并发最高 decode 吞吐 **`1,388.74 tok/s`**（+10.3% vs No-DSpark）。
+   - **Prefill 无退化**：开启 DSpark/DFlash 后 `BS=256` aggregate prefill 保持 `21,679.71–21,713.49 tok/s`、`BS=1` 8K prefill 保持 `3,273–3,312 tok/s`，与 `nextn=0` 基本持平。
+
 

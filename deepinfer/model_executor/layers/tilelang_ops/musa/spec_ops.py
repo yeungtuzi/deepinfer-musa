@@ -95,7 +95,10 @@ def remap_draft_topk_tl(force_topk: int, vocab_size: int) -> Any:
                        draft_topk_logprobs.index_select(0, rows))
         aligned = dense.gather(1, _int64(target_topk_index))
         match = draft_ids.unsqueeze(1) == target_topk_index
-        local_ids = torch.where(match.any(1), match.to(torch.uint8).argmax(1), -1).to(torch.int32)
+        width = int(target_topk_index.shape[1])
+        cols = torch.arange(width, dtype=torch.int32, device=target_topk_index.device).unsqueeze(0)
+        first_col = torch.where(match, cols, width).min(dim=1).values
+        local_ids = torch.where(first_col < width, first_col, -1).to(torch.int32)
         identity = torch.arange(target_topk_index.shape[0], dtype=torch.int32, device=target_topk_index.device)
         _write(aligned_logprobs, aligned)
         _write(draft_local_ids, local_ids)
@@ -257,14 +260,17 @@ def random_sampling_tl(vocab_size: int, is_nextn_predict: bool) -> Any:
         # ``random_sampling_ref`` inverts a **fp64** CDF and this build's muDNN rejects DOUBLE
         # (``CumulativeImpl ... CumRun``, AGENTS.md §2.15); invert in fp32 instead. Only the last-moment
         # binary search of the column differs (fp32 vs fp64 mass), the uniform is the same 64-bit hash.
-        hash_to_uniform = importlib.import_module(
-            "deepinfer.model_executor.layers.tilelang_ops.random_sampling")._hash_to_uniform
+        rs_mod = importlib.import_module("deepinfer.model_executor.layers.tilelang_ops.random_sampling")
         case = 1 if is_nextn_predict else 0
         seq = (sample_positions.to(torch.int64) * 3 + case) * _I64_GOLDEN
-        combined = seq_seeds.to(torch.int64) + (seq ^ (seq * (1 << 13)))
-        # ``_hash_to_uniform`` returns fp64 (its arithmetic needs it); only the comparison below is fp32.
-        u = hash_to_uniform(combined).cpu().float().to(probs.device)  # [rows] in [0, 1)
-        cdf = probs.cumsum(-1)  # [rows, vocab] fp32, never hands off to muDNN with DOUBLE
+        combined = seq_seeds.view(torch.int64) + (seq ^ (seq * (1 << 13)))
+        # Compute SplitMix64 strictly on-device in int64 + exact 24-bit fp32 mantissa to avoid CPU syncs.
+        z = combined + rs_mod.i64(0x9E3779B97F4A7C15)
+        z = (z ^ rs_mod.urshift(z, 30)) * rs_mod.i64(0xBF58476D1CE4E5B9)
+        z = (z ^ rs_mod.urshift(z, 27)) * rs_mod.i64(0x94D049BB133111EB)
+        z = z ^ rs_mod.urshift(z, 31)
+        u = ((rs_mod.urshift(z, 40) & 0xFFFFFF).to(torch.float32) + 0.5) * (1.0 / 16777216.0)
+        cdf = probs.float().cumsum(-1)  # [rows, vocab] fp32, never hands off to muDNN with DOUBLE
         # Row total from the same accumulated mass so ``u ~ 1`` still lands on the last non-zero column.
         target = (u * cdf.select(-1, -1)).unsqueeze(-1)
         hit = cdf.gt(target)  # [rows, vocab]; argmax on a bool/uint8 reduction is wrong on this build
@@ -303,7 +309,21 @@ def store_mtp_info_tl(nextn: int, vocab_size: int, has_index: bool, has_confiden
     ) -> None:
         # Absent payloads arrive as live buffers (the CUDA kernel declares all four,
         # ``cuda/store_mtp_info.py:20-33``); ``store_mtp_info_ref`` skips them when the flag says so.
+        from deepinfer.musa_ops.kernels.mp31_gemm_musa import store_mtp_info_musa
+
         assert token_ids.shape[1] == nextn
+        if store_mtp_info_musa(
+            write_slots,
+            token_ids,
+            logprobs,
+            logprobs_index if has_index else None,
+            confidence if has_confidence else None,
+            token_ids_pool,
+            logprobs_pool,
+            logprobs_index_pool if has_index else None,
+            confidence_pool if has_confidence else None,
+        ):
+            return
         _ref_call(
             "store_mtp_info", "store_mtp_info_ref", write_slots, token_ids, logprobs,
             logprobs_index if has_index else None, confidence if has_confidence else None, token_ids_pool,
@@ -373,8 +393,28 @@ def compute_seqlens_q_by_confidence_rates_tl(nextn: int) -> Any:
         total_q: int | torch.Tensor,
     ) -> None:
         assert prev_confidence_rates.shape[1] == nextn
-        _ref_call("schedule_mtp_varlen", "compute_seqlens_q_by_confidence_rates_ref", int(total_q), remap,
-                  prev_confidence_rates, seqlens_q)
+        num_seqs = int(remap.shape[0])
+        if num_seqs == 0:
+            return
+        tq = int(total_q) if not isinstance(total_q, torch.Tensor) else int(total_q.item())
+        dev = remap.device
+        mask = remap != -1
+        safe_remap = remap.clamp(min=0).to(torch.int64)
+        # Use int64 index_select on MUSA (int32 tensor subscript mis-indexes on MUSA build).
+        gathered_rates = prev_confidence_rates.index_select(0, safe_remap)
+        gathered_rates = torch.where(mask.unsqueeze(1), gathered_rates, torch.zeros_like(gathered_rates))
+        torch.cumprod(gathered_rates, dim=1, out=cum_rates[:num_seqs])
+        extra_budget = max(0, tq - num_seqs)
+        if extra_budget == 0:
+            seqlens_q[:num_seqs].fill_(1)
+            return
+        flat_rates = cum_rates[:num_seqs].reshape(-1)
+        n_flat = num_seqs * nextn
+        sorted_indices = torch.argsort(flat_rates, descending=True, stable=True)
+        ranks = torch.empty(n_flat, device=dev, dtype=torch.int32)
+        ranks.scatter_(0, sorted_indices, torch.arange(n_flat, device=dev, dtype=torch.int32))
+        wins = (ranks.reshape(num_seqs, nextn) < extra_budget).to(torch.int32).sum(dim=1)
+        _write(seqlens_q[:num_seqs], 1 + wins)
 
     return _run
 

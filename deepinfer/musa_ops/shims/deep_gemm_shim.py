@@ -881,6 +881,7 @@ def fp8_fp4_mega_moe(out, gate_up_weights, down_weights, sym_buffer, *, shared_l
             num_experts=sym_buffer.num_experts,
             num_max_tokens_per_rank=sym_buffer.num_max_tokens_per_rank,
             expert_alignment=get_mk_alignment_for_contiguous_layout(),
+            do_cpu_sync=False,
             do_expand=True,
             use_tma_aligned_col_major_sf=True,
             defer_epilogue=True,
@@ -1675,7 +1676,13 @@ class SymmBuffer:
             os.environ.get("DEEPINFER_MUSA_MEGA_MOE", "1") != "0"
             and str(mma_type) == "fp8xfp4"
             and (world, int(num_experts), int(num_topk), int(hidden), int(intermediate_hidden))
-            in ((8, 384, 6, 5120, 2304), (8, 416, 6, 5120, 2304), (1, 48, 6, 5120, 2304))
+            in (
+                (8, 384, 6, 5120, 2304),
+                (8, 416, 6, 5120, 2304),
+                (8, 128, 3, 5120, 2304),
+                (8, 160, 3, 5120, 2304),
+                (1, 48, 6, 5120, 2304),
+            )
         ):
             from deepinfer.musa_ops.kernels import mp31_mega_moe_musa
 

@@ -303,7 +303,9 @@ class EPBuffer:
 
             dev_idx = -1 if device.index is None else int(device.index)
             total_recv_bytes = world * t_max * row_bytes
-            use_cache = (t_max <= 64 or capturing) and total_recv_bytes <= 32 * 1024 * 1024
+            use_cache = ((t_max <= 64 or capturing) and total_recv_bytes <= 32 * 1024 * 1024) or (
+                capturing and total_recv_bytes <= 128 * 1024 * 1024
+            )
             use_large_cache = (
                 (not use_cache)
                 and (not capturing)
@@ -336,11 +338,15 @@ class EPBuffer:
                     n_tok = world * t_max
                     n_slots = n_tok * topk
                     counts = torch.empty((max(n_local, 1),), dtype=torch.int32, device=device)
-                    if n_slots <= 4096:
+                    if n_slots <= 4096 or (capturing and n_slots <= 16384):
                         tot_buf = self._get_scratch(("ep_tot", dev_idx), (1,), torch.int32, device)
                         ms_buf = self._get_scratch(("ep_ms", n_slots, dev_idx), (n_slots,), torch.int64, device)
                         mt_buf = self._get_scratch(("ep_mt", n_slots, dev_idx), (n_slots,), torch.int64, device)
-                        blk_tmp = None
+                        blk_tmp = (
+                            self._get_scratch(("ep_blk", n_local, dev_idx), (256 * n_local,), torch.int32, device)
+                            if n_slots > 4096
+                            else None
+                        )
                     else:
                         if use_large_cache:
                             tot_buf = self._get_grow_1d(("ep_large_tot", dev_idx), 1, torch.int32, device)
@@ -350,7 +356,7 @@ class EPBuffer:
                             blk_tmp = torch.empty((256 * n_local,), dtype=torch.int32, device=device)
                         ms_buf = torch.empty((n_slots,), dtype=torch.int64, device=device)
                         mt_buf = torch.empty((n_slots,), dtype=torch.int64, device=device)
-                    zero_sync = ((explicit_no_sync and n_slots <= 512) or (capturing and n_slots <= 4096)) and os.environ.get("DEEPINFER_MUSA_EP_ZERO_SYNC", "1") != "0"
+                    zero_sync = ((explicit_no_sync and n_slots <= 512) or (capturing and n_slots <= 16384)) and os.environ.get("DEEPINFER_MUSA_EP_ZERO_SYNC", "1") != "0"
                     if n_slots > 0 and mp31_gemm_musa.ep_route_plan_musa(
                         recv_slab, off_idx, row_bytes,
                         n_tok, topk, rank, n_local, num_experts,

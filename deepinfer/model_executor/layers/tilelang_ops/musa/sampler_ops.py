@@ -224,6 +224,46 @@ def _ref_call(has_sum_smaller_probs: bool, has_confidence: bool, num_steps: int,
     # ``topk_n == 0`` disables top-k work on the CUDA path (``sampler.py:499``); it cannot be inferred from
     # ``shape[-1]`` here because this build mis-reads the width of a zero-width view (``empty(q, 0)`` reports ``q``).
     topk_on = topk_n > 0 and top_logprobs.numel() > 0
+
+    from deepinfer.musa_ops.kernels.mp31_gemm_musa import finalize_verification_musa
+
+    if finalize_verification_musa(
+        has_sum_smaller_probs,
+        has_confidence,
+        num_steps,
+        int(stop_token_ids.shape[1]) if stop_token_ids is not None else 0,
+        effective_accept,
+        is_final,
+        effective_token_ids,
+        token_logprobs,
+        sum_smaller_probs if has_sum_smaller_probs else None,
+        top_logprobs if topk_on else None,
+        top_token_ids if topk_on else None,
+        ftp,
+        seqlen_q,
+        row_to_req,
+        is_verify,
+        accept_probs if has_confidence else None,
+        confidence_pool if has_confidence else None,
+        mtp_info_read_rows if has_confidence else None,
+        stop_token_ids if has_confidence else None,
+        last_valid_offset,
+        num_generated_tokens,
+        num_verified_tokens,
+        batch_confidence_error,
+        emitted_stop_token if has_confidence else None,
+        sampled_token_ids,
+        sampled_token_logprobs,
+        sampled_sum_smaller_probs if has_sum_smaller_probs else None,
+        sampled_top_logprobs if topk_on else None,
+        sampled_top_token_ids if topk_on else None,
+        verified_token_ids,
+        verified_token_logprobs,
+        verified_sum_smaller_probs if has_sum_smaller_probs else None,
+        verified_top_logprobs if topk_on else None,
+        verified_top_token_ids if topk_on else None,
+    ):
+        return
     out: FinalizedVerification = finalize_verification_ref(
         effective_accept,
         is_final,

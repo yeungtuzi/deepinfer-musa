@@ -464,6 +464,51 @@ def _load_lib() -> Optional[ctypes.CDLL]:
     ]
     lib.mp31_fused_sample_greedy_fast.restype = ctypes.c_int
 
+    lib.mp31_fused_sample_general.argtypes = [
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_int64, ctypes.c_float,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.mp31_fused_sample_general.restype = ctypes.c_int
+
+    lib.mp31_store_mtp_info.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+    ]
+    lib.mp31_store_mtp_info.restype = ctypes.c_int
+
+    lib.mp31_finalize_verification.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_void_p, ctypes.c_int64,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    lib.mp31_finalize_verification.restype = ctypes.c_int
+
     lib.mp31_prepare_verification_metadata.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -3617,4 +3662,374 @@ def fp8_einsum_decode_musa(
         return False
     if rc > 0:
         raise RuntimeError(f"mp31_fp8_einsum_decode failed with musaError={rc}")
+    return True
+
+
+def fused_sample_general_musa(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_p: torch.Tensor,
+    top_k: torch.Tensor,
+    sample_positions: Optional[torch.Tensor],
+    seq_seeds: Optional[torch.Tensor],
+    is_verify: Optional[torch.Tensor],
+    logprobs: torch.Tensor,
+    candidate_token_ids: Optional[torch.Tensor],
+    last_nextn_token_logprobs: Optional[torch.Tensor],
+    mtp_info_read_rows: Optional[torch.Tensor],
+    last_next_n_token_ids: Optional[torch.Tensor],
+    accept_result_verify: Optional[torch.Tensor],
+    draft_selected_logprobs: Optional[torch.Tensor],
+    accept_probs: Optional[torch.Tensor],
+    seed_offset: int,
+    lse_workspace: torch.Tensor,
+    draft_prob_penalty: float,
+    do_sample: bool,
+    do_reject_sampling: bool,
+) -> bool:
+    lib = _can_fast_meta(logits)
+    if lib is None or os.environ.get("DEEPINFER_MUSA_FAST_SAMPLE_GENERAL", "1") == "0":
+        return False
+    dev = logits.device
+    if not _all_same_musa_device(
+        dev, logits, temperatures, top_p, top_k, sample_positions, seq_seeds, is_verify,
+        logprobs, candidate_token_ids, last_nextn_token_logprobs if do_reject_sampling else None,
+        mtp_info_read_rows if do_reject_sampling else None,
+        last_next_n_token_ids if do_reject_sampling else None,
+        accept_result_verify, draft_selected_logprobs, accept_probs, lse_workspace,
+    ):
+        return False
+    if (
+        logits.ndim != 2 or logits.dtype not in (torch.float32, torch.bfloat16)
+        or logprobs.ndim != 2 or logprobs.shape != logits.shape or logprobs.dtype != torch.float32
+    ):
+        return False
+    B, V = int(logits.shape[0]), int(logits.shape[1])
+    if B == 0 or V == 0:
+        return True
+    if (V > 1 and logits.stride(1) != 1) or (V > 1 and logprobs.stride(1) != 1):
+        return False
+    if lse_workspace.ndim != 2 or lse_workspace.dtype != torch.float32 or int(lse_workspace.shape[0]) < B or int(lse_workspace.shape[1]) < 2 or lse_workspace.stride(1) != 1:
+        return False
+
+    temps_f = temperatures.contiguous().float() if (temperatures.dtype != torch.float32 or (B > 1 and temperatures.stride(0) != 1)) else temperatures
+    top_p_f = top_p.contiguous().float() if (top_p.dtype != torch.float32 or (B > 1 and top_p.stride(0) != 1)) else top_p
+    top_k_i = top_k.contiguous().int() if (top_k.dtype != torch.int32 or (B > 1 and top_k.stride(0) != 1)) else top_k
+    if int(temps_f.numel()) != B or int(top_p_f.numel()) != B or int(top_k_i.numel()) != B:
+        return False
+
+    pos_ptr = 0
+    seeds_ptr = 0
+    cand_ptr = 0
+    if do_sample:
+        if sample_positions is None or seq_seeds is None or candidate_token_ids is None:
+            return False
+        pos_i = sample_positions.contiguous().int() if (sample_positions.dtype != torch.int32 or (B > 1 and sample_positions.stride(0) != 1)) else sample_positions
+        if int(pos_i.numel()) != B or int(seq_seeds.numel()) != B or seq_seeds.dtype not in (torch.uint64, torch.int64) or (B > 1 and seq_seeds.stride(0) != 1):
+            return False
+        if not _is_1d_contig(candidate_token_ids, torch.int32, B) or int(candidate_token_ids.shape[0]) != B:
+            return False
+        pos_ptr = pos_i.data_ptr()
+        seeds_ptr = seq_seeds.data_ptr()
+        cand_ptr = candidate_token_ids.data_ptr()
+
+    pool_rows = 0
+    draft_lp_ptr = 0
+    draft_lp_s0 = 0
+    read_rows_ptr = 0
+    draft_ids_ptr = 0
+    isv_ptr = 0
+    acc_ptr = 0
+    dsel_ptr = 0
+    ap_ptr = 0
+    if do_reject_sampling:
+        if (
+            last_nextn_token_logprobs is None or last_next_n_token_ids is None
+            or is_verify is None or accept_result_verify is None
+            or draft_selected_logprobs is None or accept_probs is None
+        ):
+            return False
+        if last_nextn_token_logprobs.ndim != 2 or int(last_nextn_token_logprobs.shape[1]) != V or last_nextn_token_logprobs.dtype != torch.float32:
+            return False
+        if V > 1 and last_nextn_token_logprobs.stride(1) != 1:
+            return False
+        pool_rows = int(last_nextn_token_logprobs.shape[0])
+        if last_next_n_token_ids.ndim != 1 or int(last_next_n_token_ids.shape[0]) != pool_rows or last_next_n_token_ids.dtype != torch.int32 or (pool_rows > 1 and last_next_n_token_ids.stride(0) != 1):
+            return False
+        if not _is_1d_contig(is_verify, torch.bool, B) or not _is_1d_contig(accept_result_verify, torch.bool, B):
+            return False
+        if not _is_1d_contig(draft_selected_logprobs, torch.float32, B) or not _is_1d_contig(accept_probs, torch.float32, B):
+            return False
+        if mtp_info_read_rows is not None:
+            if not _is_1d_contig(mtp_info_read_rows, torch.int32, B):
+                return False
+            read_rows_ptr = mtp_info_read_rows.data_ptr()
+        draft_lp_ptr = last_nextn_token_logprobs.data_ptr() if pool_rows > 0 else 0
+        draft_lp_s0 = int(last_nextn_token_logprobs.stride(0))
+        draft_ids_ptr = last_next_n_token_ids.data_ptr() if pool_rows > 0 else 0
+        isv_ptr = is_verify.data_ptr()
+        acc_ptr = accept_result_verify.data_ptr()
+        dsel_ptr = draft_selected_logprobs.data_ptr()
+        ap_ptr = accept_probs.data_ptr()
+
+    with torch.musa.device(dev):
+        rc = lib.mp31_fused_sample_general(
+            logits.data_ptr(), int(logits.stride(0)),
+            temps_f.data_ptr(), top_p_f.data_ptr(), top_k_i.data_ptr(),
+            pos_ptr, seeds_ptr, isv_ptr,
+            logprobs.data_ptr(), int(logprobs.stride(0)),
+            cand_ptr,
+            draft_lp_ptr, draft_lp_s0,
+            read_rows_ptr, draft_ids_ptr,
+            acc_ptr, dsel_ptr, ap_ptr,
+            lse_workspace.data_ptr(), int(lse_workspace.stride(0)),
+            int(seed_offset), float(draft_prob_penalty),
+            B, V, pool_rows,
+            1 if logits.dtype == torch.bfloat16 else 0,
+            1 if do_sample else 0,
+            1 if do_reject_sampling else 0,
+            _stream_ptr(dev),
+        )
+    if rc < 0:
+        return False
+    if rc > 0:
+        raise RuntimeError(f"mp31_fused_sample_general failed with musaError={rc}")
+    return True
+
+
+def store_mtp_info_musa(
+    write_slots: torch.Tensor,
+    token_ids: torch.Tensor,
+    logprobs: torch.Tensor,
+    logprobs_index: Optional[torch.Tensor],
+    confidence: Optional[torch.Tensor],
+    token_ids_pool: torch.Tensor,
+    logprobs_pool: torch.Tensor,
+    logprobs_index_pool: Optional[torch.Tensor],
+    confidence_pool: Optional[torch.Tensor],
+) -> bool:
+    lib = _can_fast_meta(write_slots)
+    if lib is None or os.environ.get("DEEPINFER_MUSA_FAST_STORE_MTP", "1") == "0":
+        return False
+    dev = write_slots.device
+    has_index = logprobs_index is not None and logprobs_index_pool is not None
+    has_confidence = confidence is not None and confidence_pool is not None
+    if not _all_same_musa_device(
+        dev, write_slots, token_ids, logprobs, token_ids_pool, logprobs_pool,
+        logprobs_index if has_index else None,
+        logprobs_index_pool if has_index else None,
+        confidence if has_confidence else None,
+        confidence_pool if has_confidence else None,
+    ):
+        return False
+    req_cnt, nextn = int(token_ids.shape[0]), int(token_ids.shape[1])
+    V = int(logprobs.shape[2])
+    pool_rows = int(token_ids_pool.shape[0])
+    if req_cnt == 0 or nextn == 0 or V == 0:
+        return True
+    if (
+        not _is_1d_contig(write_slots, torch.int32, req_cnt)
+        or token_ids.dtype != torch.int32 or not token_ids.is_contiguous()
+        or logprobs.dtype != torch.float32 or not logprobs.is_contiguous()
+        or not _is_1d_contig(token_ids_pool, torch.int32, pool_rows)
+        or logprobs_pool.dtype != torch.float32 or not logprobs_pool.is_contiguous()
+    ):
+        return False
+    idx_ptr = 0
+    idx_pool_ptr = 0
+    if has_index:
+        if (
+            logprobs_index.dtype != torch.int32 or not logprobs_index.is_contiguous() or logprobs_index.shape != logprobs.shape
+            or logprobs_index_pool.dtype != torch.int32 or not logprobs_index_pool.is_contiguous() or logprobs_index_pool.shape != logprobs_pool.shape
+        ):
+            return False
+        idx_ptr = logprobs_index.data_ptr()
+        idx_pool_ptr = logprobs_index_pool.data_ptr()
+    conf_ptr = 0
+    conf_pool_ptr = 0
+    if has_confidence:
+        conf_c = confidence if confidence.is_contiguous() else confidence.contiguous()
+        if conf_c.dtype != torch.float32 or conf_c.shape != token_ids.shape or not _is_1d_contig(confidence_pool, torch.float32, pool_rows):
+            return False
+        conf_ptr = conf_c.data_ptr()
+        conf_pool_ptr = confidence_pool.data_ptr()
+
+    with torch.musa.device(dev):
+        rc = lib.mp31_store_mtp_info(
+            write_slots.data_ptr(), token_ids.data_ptr(), logprobs.data_ptr(),
+            idx_ptr, conf_ptr,
+            token_ids_pool.data_ptr(), logprobs_pool.data_ptr(),
+            idx_pool_ptr, conf_pool_ptr,
+            req_cnt, nextn, V, pool_rows,
+            1 if has_index else 0, 1 if has_confidence else 0,
+            _stream_ptr(dev),
+        )
+    if rc < 0:
+        return False
+    if rc > 0:
+        raise RuntimeError(f"mp31_store_mtp_info failed with musaError={rc}")
+    return True
+
+
+def finalize_verification_musa(
+    has_sum_smaller_probs: bool,
+    has_confidence: bool,
+    num_steps: int,
+    num_stop_tokens: int,
+    effective_accept: torch.Tensor,
+    is_final: torch.Tensor,
+    effective_token_ids: torch.Tensor,
+    token_logprobs: torch.Tensor,
+    sum_smaller_probs: Optional[torch.Tensor],
+    top_logprobs: Optional[torch.Tensor],
+    top_token_ids: Optional[torch.Tensor],
+    ftp: torch.Tensor,
+    seqlen_q: torch.Tensor,
+    row_to_req: torch.Tensor,
+    is_verify: torch.Tensor,
+    accept_probs: Optional[torch.Tensor],
+    confidence_pool: Optional[torch.Tensor],
+    mtp_info_read_rows: Optional[torch.Tensor],
+    stop_token_ids: Optional[torch.Tensor],
+    last_valid_offset: torch.Tensor,
+    num_generated_tokens: torch.Tensor,
+    num_verified_tokens: torch.Tensor,
+    batch_confidence_error: torch.Tensor,
+    emitted_stop_token: Optional[torch.Tensor],
+    sampled_token_ids: torch.Tensor,
+    sampled_token_logprobs: torch.Tensor,
+    sampled_sum_smaller_probs: Optional[torch.Tensor],
+    sampled_top_logprobs: Optional[torch.Tensor],
+    sampled_top_token_ids: Optional[torch.Tensor],
+    verified_token_ids: torch.Tensor,
+    verified_token_logprobs: torch.Tensor,
+    verified_sum_smaller_probs: Optional[torch.Tensor],
+    verified_top_logprobs: Optional[torch.Tensor],
+    verified_top_token_ids: Optional[torch.Tensor],
+) -> bool:
+    lib = _can_fast_meta(effective_accept)
+    if lib is None or os.environ.get("DEEPINFER_MUSA_FAST_FINALIZE", "1") == "0":
+        return False
+    dev = effective_accept.device
+    total_q = int(effective_accept.shape[0])
+    req_cnt = int(ftp.shape[0])
+    if total_q == 0 or req_cnt == 0:
+        return True
+    topk_n = int(top_logprobs.shape[1]) if (top_logprobs is not None and top_logprobs.ndim == 2 and top_logprobs.numel() > 0) else 0
+    if not _all_same_musa_device(
+        dev, effective_accept, is_final, effective_token_ids, token_logprobs, ftp, seqlen_q, row_to_req, is_verify,
+        last_valid_offset, num_generated_tokens, num_verified_tokens, batch_confidence_error,
+        sampled_token_ids, sampled_token_logprobs, verified_token_ids, verified_token_logprobs,
+        sum_smaller_probs if has_sum_smaller_probs else None,
+        sampled_sum_smaller_probs if has_sum_smaller_probs else None,
+        verified_sum_smaller_probs if has_sum_smaller_probs else None,
+        top_logprobs if topk_n > 0 else None,
+        top_token_ids if topk_n > 0 else None,
+        sampled_top_logprobs if topk_n > 0 else None,
+        sampled_top_token_ids if topk_n > 0 else None,
+        verified_top_logprobs if topk_n > 0 else None,
+        verified_top_token_ids if topk_n > 0 else None,
+        accept_probs if has_confidence else None,
+        confidence_pool if has_confidence else None,
+        mtp_info_read_rows if has_confidence else None,
+        stop_token_ids if has_confidence else None,
+        emitted_stop_token if has_confidence else None,
+    ):
+        return False
+    if (
+        not _is_1d_contig(effective_accept, torch.bool, total_q)
+        or not _is_1d_contig(is_final, torch.bool, total_q)
+        or not _is_1d_contig(effective_token_ids, torch.int32, total_q)
+        or not _is_1d_contig(token_logprobs, torch.float32, total_q)
+        or not _is_1d_contig(ftp, torch.int32, req_cnt)
+        or not _is_1d_contig(seqlen_q, torch.int32, req_cnt)
+        or not _is_1d_contig(row_to_req, torch.int32, total_q)
+        or not _is_1d_contig(is_verify, torch.bool, total_q)
+        or not _is_1d_contig(last_valid_offset, torch.int32, req_cnt)
+        or not _is_1d_contig(num_generated_tokens, torch.int32, num_steps)
+        or not _is_1d_contig(num_verified_tokens, torch.int32, num_steps)
+        or not _is_1d_contig(batch_confidence_error, torch.float32, 1)
+        or not _is_1d_contig(sampled_token_ids, torch.int32, req_cnt)
+        or not _is_1d_contig(sampled_token_logprobs, torch.float32, req_cnt)
+        or not _is_1d_contig(verified_token_ids, torch.int32, total_q)
+        or not _is_1d_contig(verified_token_logprobs, torch.float32, total_q)
+    ):
+        return False
+
+    ssp_ptr = s_ssp_ptr = v_ssp_ptr = 0
+    if has_sum_smaller_probs:
+        if (
+            sum_smaller_probs is None or sampled_sum_smaller_probs is None or verified_sum_smaller_probs is None
+            or not _is_1d_contig(sum_smaller_probs, torch.float32, total_q)
+            or not _is_1d_contig(sampled_sum_smaller_probs, torch.float32, req_cnt)
+            or not _is_1d_contig(verified_sum_smaller_probs, torch.float32, total_q)
+        ):
+            return False
+        ssp_ptr = sum_smaller_probs.data_ptr()
+        s_ssp_ptr = sampled_sum_smaller_probs.data_ptr()
+        v_ssp_ptr = verified_sum_smaller_probs.data_ptr()
+
+    top_lp_ptr = top_ids_ptr = s_top_lp_ptr = s_top_ids_ptr = v_top_lp_ptr = v_top_ids_ptr = 0
+    top_lp_s0 = top_ids_s0 = s_top_lp_s0 = s_top_ids_s0 = v_top_lp_s0 = v_top_ids_s0 = 0
+    if topk_n > 0:
+        for t, dt, r in (
+            (top_logprobs, torch.float32, total_q),
+            (top_token_ids, torch.int32, total_q),
+            (sampled_top_logprobs, torch.float32, req_cnt),
+            (sampled_top_token_ids, torch.int32, req_cnt),
+            (verified_top_logprobs, torch.float32, total_q),
+            (verified_top_token_ids, torch.int32, total_q),
+        ):
+            if t is None or t.ndim != 2 or tuple(t.shape) != (r, topk_n) or t.dtype != dt or (topk_n > 1 and t.stride(1) != 1):
+                return False
+        top_lp_ptr, top_lp_s0 = top_logprobs.data_ptr(), int(top_logprobs.stride(0))
+        top_ids_ptr, top_ids_s0 = top_token_ids.data_ptr(), int(top_token_ids.stride(0))
+        s_top_lp_ptr, s_top_lp_s0 = sampled_top_logprobs.data_ptr(), int(sampled_top_logprobs.stride(0))
+        s_top_ids_ptr, s_top_ids_s0 = sampled_top_token_ids.data_ptr(), int(sampled_top_token_ids.stride(0))
+        v_top_lp_ptr, v_top_lp_s0 = verified_top_logprobs.data_ptr(), int(verified_top_logprobs.stride(0))
+        v_top_ids_ptr, v_top_ids_s0 = verified_top_token_ids.data_ptr(), int(verified_top_token_ids.stride(0))
+
+    ap_ptr = conf_ptr = rrows_ptr = stop_ptr = estop_ptr = 0
+    stop_s0 = pool_rows = 0
+    if has_confidence:
+        if (
+            accept_probs is None or confidence_pool is None or mtp_info_read_rows is None
+            or stop_token_ids is None or emitted_stop_token is None
+            or not _is_1d_contig(accept_probs, torch.float32, total_q)
+            or not _is_1d_contig(confidence_pool, torch.float32, 0)
+            or not _is_1d_contig(mtp_info_read_rows, torch.int32, total_q)
+            or not _is_1d_contig(emitted_stop_token, torch.bool, req_cnt)
+            or stop_token_ids.ndim != 2 or int(stop_token_ids.shape[0]) != req_cnt or stop_token_ids.dtype != torch.int32
+            or (int(stop_token_ids.shape[1]) > 1 and stop_token_ids.stride(1) != 1)
+        ):
+            return False
+        ap_ptr = accept_probs.data_ptr()
+        conf_ptr = confidence_pool.data_ptr()
+        pool_rows = int(confidence_pool.shape[0])
+        rrows_ptr = mtp_info_read_rows.data_ptr()
+        stop_ptr = stop_token_ids.data_ptr()
+        stop_s0 = int(stop_token_ids.stride(0))
+        num_stop_tokens = int(stop_token_ids.shape[1])
+        estop_ptr = emitted_stop_token.data_ptr()
+
+    with torch.musa.device(dev):
+        rc = lib.mp31_finalize_verification(
+            effective_accept.data_ptr(), is_final.data_ptr(), effective_token_ids.data_ptr(), token_logprobs.data_ptr(), ssp_ptr,
+            top_lp_ptr, top_lp_s0, top_ids_ptr, top_ids_s0,
+            ftp.data_ptr(), seqlen_q.data_ptr(), row_to_req.data_ptr(), is_verify.data_ptr(),
+            ap_ptr, conf_ptr, rrows_ptr, stop_ptr, stop_s0,
+            last_valid_offset.data_ptr(), num_generated_tokens.data_ptr(), num_verified_tokens.data_ptr(),
+            batch_confidence_error.data_ptr(), estop_ptr,
+            sampled_token_ids.data_ptr(), sampled_token_logprobs.data_ptr(), s_ssp_ptr,
+            s_top_lp_ptr, s_top_lp_s0, s_top_ids_ptr, s_top_ids_s0,
+            verified_token_ids.data_ptr(), verified_token_logprobs.data_ptr(), v_ssp_ptr,
+            v_top_lp_ptr, v_top_lp_s0, v_top_ids_ptr, v_top_ids_s0,
+            req_cnt, total_q, int(num_steps), topk_n, int(num_stop_tokens), pool_rows,
+            1 if has_sum_smaller_probs else 0, 1 if has_confidence else 0,
+            _stream_ptr(dev),
+        )
+    if rc < 0:
+        return False
+    if rc > 0:
+        raise RuntimeError(f"mp31_finalize_verification failed with musaError={rc}")
     return True

@@ -22,9 +22,65 @@ INPUT_LEN = int(os.environ.get("SWEEP_INPUT_LEN", "1024"))
 DECODE_STEPS = int(os.environ.get("SWEEP_DECODE_STEPS", "32"))
 MAX_BATCHED_TOKENS = int(os.environ.get("SWEEP_MAX_BATCHED_TOKENS", "16384"))
 GPU_MEM_UTIL = float(os.environ.get("SWEEP_GPU_UTIL", "0.80"))
-STEADY_START_TOK = 4
-STEADY_END_TOK = 36
-DECODE_MAX_TOKENS = 38
+PROMPT_MODE = os.environ.get("SWEEP_PROMPT_MODE", "realistic").strip().lower()
+OUT_JSON = os.environ.get("SWEEP_OUT_JSON", "").strip()
+_NEXTN_CFG = int(os.environ.get("DEEPINFER_USE_NEXTN_DECODE", "0"))
+STEADY_START_TOK = int(os.environ.get("SWEEP_STEADY_START", "8" if _NEXTN_CFG > 0 else "4"))
+STEADY_END_TOK = int(os.environ.get("SWEEP_STEADY_END", "64" if _NEXTN_CFG > 0 else "36"))
+DECODE_MAX_TOKENS = int(os.environ.get("SWEEP_DECODE_MAX_TOKENS", "72" if _NEXTN_CFG > 0 else "38"))
+_LAST_STEADY_STATS: dict[str, float | int] = {}
+
+_REALISTIC_TOPICS = (
+    ("distributed consensus", "Compare Raft leader election and Multi-Paxos pipelining under asymmetric network partitions, focusing on tail latency."),
+    ("cache coherence", "Explain how false sharing degrades multi-core scaling and show two structural techniques to isolate hot atomic counters."),
+    ("数值线性代数", "请说明共轭梯度法在病态对称正定矩阵下的收敛速度问题，并比较不完全 Cholesky 预处理与对角缩放的适用条件。"),
+    ("Python concurrency", "Write a concise Python asyncio bounded worker-pool class supporting clean cancellation, backpressure, and per-task timeout tracking."),
+    ("B-tree storage", "Analyze write amplification in B+Trees versus LSM-Trees for mixed point-lookup and range-scan workloads on NVMe SSDs."),
+    ("编译优化", "请结合寄存器压力与指令级并行，分析循环展开和软件流水在 GPU SIMT 内核中的利弊权衡。"),
+    ("probability theory", "Derive the expected number of trials until k consecutive heads appear with coin probability p, and verify for k=2, p=0.5."),
+    ("operating systems", "Describe how Linux io_uring eliminates syscall overhead with shared ring buffers and when SQPOLL helps or hurts CPU efficiency."),
+    ("系统设计", "设计一个支持千万级并发连接的心跳检测与过期清理组件，比较时间轮与最小堆在内存与 CPU 开销上的差异。"),
+    ("graph algorithms", "Explain Tarjan's strongly connected components algorithm, why low-link updates require active-stack checks, and prove its O(V+E) bound."),
+    ("cryptography", "Contrast AES-GCM and ChaCha20-Poly1305 in terms of nonce-reuse failure modes, hardware instruction support, and constant-time safety."),
+    ("体系结构", "分析现代处理器分支预测器（如 TAGE）的历史长度折叠机制，并讨论高误预测率对乱序执行重排序缓冲区的冲击。"),
+)
+_REALISTIC_FACTS = (
+    "Observation {sid}.{idx}: Memory bandwidth utilization on stream #{h1} reached {v1}.{v2}% with {v3} active warps per multiprocessor.",
+    "记录 {sid}.{idx}：在第 {h1} 号分片节点上，事务提交延迟呈长尾分布，第 99 百分位约为 {v1}.{v2} 毫秒，队列深度 {v3}。",
+    "Measurement {sid}.{idx}: TCP congestion window stabilized at {v3} segments while packet pacing jitter remained under {v2} microseconds.",
+    "样本 {sid}.{idx}：编译器对标量归纳变量 {h1} 执行强度削减后，共享内存 Bank 冲突次数由 {v1} 次下降至 {v2} 次。",
+    "Telemetry {sid}.{idx}: NVMe submission queue #{h1} completed {v1}{v2} IOPS at queue depth {v3} using 4 KiB direct unbuffered transfers.",
+    "实验 {sid}.{idx}：采用分块粒度 {v3} 进行矩阵面板分解时，二级缓存命中率稳定在 {v1}.{v2}%，无明显预取抖动。",
+)
+
+
+def _make_realistic_prompt_ids(tok: Any, length: int, salt: int) -> list[int]:
+    bos = getattr(tok, "bos_token_id", None)
+    eos = getattr(tok, "eos_token_id", None)
+    topic, question = _REALISTIC_TOPICS[salt % len(_REALISTIC_TOPICS)]
+    q_ids = [
+        t
+        for t in tok.encode(
+            f"\nTask #{salt} [{topic}]: {question}\nDetailed answer:\n",
+            add_special_tokens=False,
+        )
+        if t != eos and t != bos
+    ]
+    prefix = ([bos] if bos is not None else [])
+    ctx_budget = max(0, length - len(prefix) - len(q_ids))
+    ctx_ids: list[int] = []
+    idx = 0
+    while len(ctx_ids) < ctx_budget:
+        tmpl = _REALISTIC_FACTS[(salt + idx * 5) % len(_REALISTIC_FACTS)]
+        h1 = (salt * 131 + idx * 17 + 7) % 97 + 1
+        v1 = (salt * 29 + idx * 11 + 13) % 89 + 10
+        v2 = (salt * 53 + idx * 23 + 3) % 90 + 10
+        v3 = (salt * 71 + idx * 31 + 19) % 256 + 4
+        line = tmpl.format(sid=salt, idx=idx, h1=h1, v1=v1, v2=v2, v3=v3) + "\n"
+        ctx_ids.extend(t for t in tok.encode(line, add_special_tokens=False) if t != eos and t != bos)
+        idx += 1
+    combined = prefix + ctx_ids[:ctx_budget] + q_ids
+    return combined[:length]
 
 os.environ.setdefault("DEEPINFER_INDEX_ATTN_MEMORY_LIMIT", str(16 * 2**20))
 
@@ -140,11 +196,13 @@ def _run_decode_steady(
                 t_dec0 = time.perf_counter()
                 dec_step0 = steps
                 tok0 = min(req_emitted.values())
+                emitted_total0 = sum(req_emitted.values())
                 started = True
             elif started and not stopped and max(req_emitted.values()) >= STEADY_END_TOK:
                 t_dec1 = time.perf_counter()
                 dec_step1 = steps
                 tok1 = max(req_emitted.values())
+                emitted_total1 = sum(req_emitted.values())
                 stopped = True
         if not unfinished:
             break
@@ -160,7 +218,13 @@ def _run_decode_steady(
 
     steady_steps = (dec_step1 - dec_step0) if (started and stopped) else 0
     steady_ms = ((t_dec1 - t_dec0) * 1000.0) if (started and stopped) else 0.0
-    steady_toks = (tok1 - tok0) if (started and stopped) else 0
+    steady_emitted_total = (emitted_total1 - emitted_total0) if (started and stopped) else 0
+    avg_toks_per_req = (steady_emitted_total / local_n) if (started and stopped and local_n > 0) else 0.0
+    steady_toks = round(avg_toks_per_req, 2) if avg_toks_per_req > 0 else 0
+    _LAST_STEADY_STATS["local_n"] = local_n
+    _LAST_STEADY_STATS["steady_emitted_total"] = steady_emitted_total
+    _LAST_STEADY_STATS["avg_toks_per_req"] = avg_toks_per_req
+    _LAST_STEADY_STATS["span_toks"] = (tok1 - tok0) if (started and stopped) else 0
     return {
         "full_ms": full_ms,
         "full_steps": steps,
@@ -180,6 +244,8 @@ def main(dp_size: int, dp_rank: int) -> None:
     os.environ["CUDA_VISIBLE_DEVICES"] = card
     os.environ.setdefault("DEEPINFER_ENFORCE_EAGER", "0")
     os.environ.setdefault("DEEPINFER_USE_NEXTN_DECODE", "0")
+    if PROMPT_MODE == "realistic":
+        globals()["_make_cold_prompt_ids"] = _make_realistic_prompt_ids
     setup_common_env(model_name=MODEL_DIR, sampler_force_topk=4096, set_override_experts=True, enable_eplb=False)
     os.environ.setdefault("DEEPINFER_PREFILL_ATTEMPT_INTERVAL", "1")
     os.environ.setdefault("DEEPINFER_PREFILL_ANY_ATTEMPT_INTERVAL", "1")
@@ -257,7 +323,11 @@ def main(dp_size: int, dp_rank: int) -> None:
         prefill_agg_tok_s = prefill_tokens / (prefill_ms / 1000.0) if prefill_ms > 0 else 0.0
         steady_steps = dec["steady_steps"]
         steady_ms = dec["steady_ms"]
-        tpot_ms = (steady_ms / steady_steps) if steady_steps > 0 else 0.0
+        avg_toks_per_req = float(_LAST_STEADY_STATS.get("avg_toks_per_req", 0.0)) or float(dec["steady_toks"])
+        steady_emitted_total = int(_LAST_STEADY_STATS.get("steady_emitted_total", 0))
+        tpot_ms = (steady_ms / avg_toks_per_req) if (avg_toks_per_req > 0 and steady_ms > 0) else 0.0
+        step_ms = (steady_ms / steady_steps) if (steady_steps > 0 and steady_ms > 0) else 0.0
+        mean_accept_len = (avg_toks_per_req / steady_steps) if steady_steps > 0 else 0.0
         per_req_tok_s = (1000.0 / tpot_ms) if tpot_ms > 0 else 0.0
         decode_agg_tok_s = (bs_total * 1000.0 / tpot_ms) if tpot_ms > 0 else 0.0
 
@@ -265,8 +335,13 @@ def main(dp_size: int, dp_rank: int) -> None:
             "bs_total": bs_total,
             "dp_local_bs": bs_total if bs_total == 1 else bs_total // world,
             "input_len": INPUT_LEN,
+            "prompt_mode": PROMPT_MODE,
             "decode_window_tokens": dec["steady_toks"],
+            "steady_emitted_total": steady_emitted_total,
+            "avg_toks_per_req": round(avg_toks_per_req, 3),
             "steady_steps": steady_steps,
+            "step_ms": round(step_ms, 2),
+            "mean_accept_len": round(mean_accept_len, 3),
             "prefill_tokens_total": prefill_tokens,
             "prefill_ms": round(prefill_ms, 2),
             "prefill_steps": prefill_steps,
@@ -283,7 +358,8 @@ def main(dp_size: int, dp_rank: int) -> None:
             print(
                 f"[SWEEP] bs_total={bs_total:3d} (local={local_bs:2d}) | "
                 f"Prefill({INPUT_LEN}): {prefill_ms:7.1f}ms ({prefill_steps} steps) -> {prefill_agg_tok_s:9.2f} tok/s | "
-                f"Decode({steady_steps} steps, tok_win={dec['steady_toks']}): {steady_ms:7.1f}ms, TPOT={tpot_ms:6.2f}ms/tok ({per_req_tok_s:5.2f} tok/s/req) -> {decode_agg_tok_s:8.2f} tok/s",
+                f"Decode({steady_steps} steps, step={step_ms:6.2f}ms, avg_tok={avg_toks_per_req:5.2f}, accept={mean_accept_len:4.2f}): "
+                f"{steady_ms:7.1f}ms, TPOT={tpot_ms:6.2f}ms/tok ({per_req_tok_s:5.2f} tok/s/req) -> {decode_agg_tok_s:8.2f} tok/s",
                 flush=True,
             )
 
@@ -305,9 +381,26 @@ def main(dp_size: int, dp_rank: int) -> None:
             f"[SWEEP] EXTRA bs_total=1 input_len=8192: {p8k_ms:.1f}ms ({p8k_steps} steps) -> {p8k_tok_s:.2f} tok/s",
             flush=True,
         )
-        out_path = os.path.join(REPO_ROOT, "notes", "bench_bs_sweep.json")
+        out_path = OUT_JSON if OUT_JSON else os.path.join(REPO_ROOT, "notes", "bench_bs_sweep.json")
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:
-            json.dump({"world": world, "input_len": INPUT_LEN, "max_batched_tokens": MAX_BATCHED_TOKENS, "gpu_util": GPU_MEM_UTIL, "rows": results, "extra_bs1_8k": extra_8k}, f, ensure_ascii=False, indent=2)
+            json.dump(
+                {
+                    "world": world,
+                    "input_len": INPUT_LEN,
+                    "prompt_mode": PROMPT_MODE,
+                    "nextn": int(os.environ.get("DEEPINFER_USE_NEXTN_DECODE", "0")),
+                    "mtp_varlen": int(os.environ.get("DEEPINFER_ENABLE_MTP_VARLEN", "0")),
+                    "dflash_max_local_seqs": int(os.environ.get("DEEPINFER_MUSA_DFLASH_MAX_LOCAL_SEQS", "0")),
+                    "max_batched_tokens": MAX_BATCHED_TOKENS,
+                    "gpu_util": GPU_MEM_UTIL,
+                    "rows": results,
+                    "extra_bs1_8k": extra_8k,
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
         print(f"[SWEEP] SAVED -> {out_path}", flush=True)
 
     llm.close()

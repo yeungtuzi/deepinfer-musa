@@ -166,15 +166,16 @@ class MusaMegaMoESymmBuffer:
 
         dev = torch.device(device)
         dev_idx = dev.index if dev.index is not None else torch.musa.current_device()
-        if base is not None and getattr(base, "_ipc_raw_ptr", 0) != 0:
-            if (
-                base.world != self.world
-                or base.num_experts != self.num_experts
-                or base.num_topk != self.num_topk
-                or base.hidden != self.hidden
-                or base.intermediate_hidden != self.intermediate_hidden
-            ):
-                raise ValueError("Incompatible base SymmBuffer spec for MusaMegaMoESymmBuffer")
+        same_ipc_spec = (
+            base is not None
+            and getattr(base, "_ipc_raw_ptr", 0) != 0
+            and base.world == self.world
+            and base.num_experts == self.num_experts
+            and base.num_topk == self.num_topk
+            and base.hidden == self.hidden
+            and base.intermediate_hidden == self.intermediate_hidden
+        )
+        if same_ipc_spec:
             self._ipc_owner = base._ipc_owner
             self._ipc_raw_ptr = base._ipc_raw_ptr
             self._ipc_device_id = base._ipc_device_id
@@ -241,6 +242,18 @@ class MusaMegaMoESymmBuffer:
             torch.musa.synchronize(dev)
             self._ipc_owner = self
             self._owns_ipc = True
+            if base is not None and self.rank == 0:
+                import logging
+
+                logging.getLogger(__name__).info(
+                    "Created standalone MusaMegaMoESymmBuffer for spec=(world=%d, E=%d, topk=%d, H=%d, inter=%d), ipc_bytes=%.2f MiB",
+                    self.world,
+                    self.num_experts,
+                    self.num_topk,
+                    self.hidden,
+                    self.intermediate_hidden,
+                    self.ipc_num_bytes / (1024.0 * 1024.0),
+                )
 
         # IPC input region base pointers (for T <= _DECODE_MAX_TOKENS)
         base_addr = self._ipc_raw_ptr
@@ -251,7 +264,12 @@ class MusaMegaMoESymmBuffer:
 
         # Engine-facing buffers sized for `num_max_tokens_per_rank` (used by mega_mhc / mlp.py).
         # `x_sf` matches DeepInfer's gk=32 packed UE8M0 contract (dtype=int32, shape=[M, H//128]).
-        if base is not None and getattr(base, "num_max_tokens_per_rank", 0) >= self.num_max_tokens_per_rank:
+        if (
+            base is not None
+            and getattr(base, "num_max_tokens_per_rank", 0) >= self.num_max_tokens_per_rank
+            and getattr(base, "hidden", -1) == self.hidden
+            and getattr(base, "num_topk", -1) == self.num_topk
+        ):
             self.buffer = base.buffer
             self.x = base.x[: self.num_max_tokens_per_rank]
             self.x_sf = base.x_sf[: self.num_max_tokens_per_rank]
@@ -286,6 +304,8 @@ class MusaMegaMoESymmBuffer:
         if (self.world, self.num_experts, self.num_topk, self.hidden, self.intermediate_hidden) not in (
             (8, 384, 6, 5120, 2304),
             (8, 416, 6, 5120, 2304),
+            (8, 128, 3, 5120, 2304),
+            (8, 160, 3, 5120, 2304),
             (1, 48, 6, 5120, 2304),
         ):
             return False

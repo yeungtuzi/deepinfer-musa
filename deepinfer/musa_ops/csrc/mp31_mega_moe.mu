@@ -631,6 +631,52 @@ int mp31_mxfp4_mega_moe_run_decode(int            num_ranks,
           activation_clamp,
           stream);
     }
+    if (num_ranks == 8 && num_experts == 128 && num_topk == 3 && hidden == 5120 && inter == 2304) {
+      return launch_mxfp4_mega_moe_decode_t<8u, 128u, 3u, 5120u, 2304u, 60u>(
+          sym_buffer_ptrs_host,
+          rank_idx,
+          num_tokens,
+          l1_w_mxfp4,
+          l1_w_sf_i32,
+          l1_w_se,
+          l1_w_sn,
+          l1_sf_se,
+          l1_sf_sn,
+          l1_sf_sk,
+          l2_w_mxfp4,
+          l2_w_sf_i32,
+          l2_w_se,
+          l2_w_sn,
+          l2_sf_se,
+          l2_sf_sn,
+          l2_sf_sk,
+          y_bf16,
+          activation_clamp,
+          stream);
+    }
+    if (num_ranks == 8 && num_experts == 160 && num_topk == 3 && hidden == 5120 && inter == 2304) {
+      return launch_mxfp4_mega_moe_decode_t<8u, 160u, 3u, 5120u, 2304u, 60u>(
+          sym_buffer_ptrs_host,
+          rank_idx,
+          num_tokens,
+          l1_w_mxfp4,
+          l1_w_sf_i32,
+          l1_w_se,
+          l1_w_sn,
+          l1_sf_se,
+          l1_sf_sn,
+          l1_sf_sk,
+          l2_w_mxfp4,
+          l2_w_sf_i32,
+          l2_w_se,
+          l2_w_sn,
+          l2_sf_se,
+          l2_sf_sn,
+          l2_sf_sk,
+          y_bf16,
+          activation_clamp,
+          stream);
+    }
     if (num_ranks == 1 && num_experts == 48 && num_topk == 6 && hidden == 5120 && inter == 2304) {
       return launch_mxfp4_mega_moe_decode_t<1u, 48u, 6u, 5120u, 2304u, 60u>(
           sym_buffer_ptrs_host,
