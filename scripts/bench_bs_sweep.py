@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""8-GPU aggregate batch-size sweep benchmark (DP=8, EP=8, CP=1)."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from typing import Any
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _p in (os.path.join(REPO_ROOT, "examples"), os.path.join(REPO_ROOT, "scripts"), REPO_ROOT):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from _config import setup_common_env  # noqa: E402
+from t13_entry_io import run_rank  # noqa: E402
+
+MODEL_DIR = os.environ.get("DEEPINFER_HF_MODEL_DIR", "/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017")
+SEQ_LEN = int(os.environ.get("P7_SEQ_LEN", "16384"))
+INPUT_LEN = int(os.environ.get("SWEEP_INPUT_LEN", "1024"))
+DECODE_STEPS = int(os.environ.get("SWEEP_DECODE_STEPS", "32"))
+MAX_BATCHED_TOKENS = int(os.environ.get("SWEEP_MAX_BATCHED_TOKENS", "16384"))
+GPU_MEM_UTIL = float(os.environ.get("SWEEP_GPU_UTIL", "0.80"))
+STEADY_START_TOK = 4
+STEADY_END_TOK = 36
+DECODE_MAX_TOKENS = 38
+
+os.environ.setdefault("DEEPINFER_INDEX_ATTN_MEMORY_LIMIT", str(16 * 2**20))
+
+
+def _devices() -> list[str]:
+    raw = os.environ.get("MUSA_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES") or ""
+    return [c for c in raw.replace(" ", ",").split(",") if c]
+
+
+def _make_cold_prompt_ids(tok: Any, length: int, salt: int) -> list[int]:
+    bos = getattr(tok, "bos_token_id", None)
+    eos = getattr(tok, "eos_token_id", None)
+    head = tok.encode(
+        f"样本#{salt}#批次性能压测前缀去重校验：请直接阅读下文并继续回答问题，编号{salt * 7919 % 100003}：",
+        add_special_tokens=False,
+    )
+    body_text = (
+        "人工智能与高性能计算正在推动科学发现与工程系统的快速演进。"
+        "在分布式推理架构中，计算与通信的重叠、量化格式的精确反量化、以及显存访问带宽的充分利用，"
+        "共同决定了大语言模型在首字延迟与解码吞吐上的最终表现。"
+    )
+    body = [t for t in tok.encode(body_text, add_special_tokens=False) if t != eos and t != bos]
+    ids = ([bos] if bos is not None else []) + [t for t in head if t != eos]
+    while len(ids) < length:
+        ids.extend(body)
+    return ids[:length]
+
+
+def _run_batch(llm: Any, prompt_token_ids: list[list[int]], max_tokens: int) -> tuple[float, int]:
+    import torch
+    import torch.distributed as dist
+    from deepinfer.sampling_params import SamplingParams
+
+    sp = SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=True)
+    for pids in prompt_token_ids:
+        llm._add_request(None, sp, pids, None)
+
+    if dist.is_initialized():
+        dist.barrier()
+    torch.musa.synchronize()
+    t0 = time.perf_counter()
+
+    steps = 0
+    local_emitted = 0
+    while True:
+        unfinished = llm.llm_engine.has_unfinished_requests()
+        step_outputs = llm.llm_engine.step() if unfinished else llm.llm_engine.flush_inflight_reqs()
+        steps += 1
+        local_emitted += len(step_outputs)
+        if not unfinished:
+            break
+
+    torch.musa.synchronize()
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if dist.is_initialized():
+        dist.barrier()
+
+    expected = len(prompt_token_ids) * max_tokens
+    if local_emitted != expected:
+        raise RuntimeError(f"emitted token mismatch: got {local_emitted}, expected {expected}")
+    return elapsed_ms, steps
+
+
+def _run_decode_steady(
+    llm: Any,
+    prompt_token_ids: list[list[int]],
+    *,
+    is_driver: bool,
+) -> dict[str, Any]:
+    from collections import defaultdict
+    import torch
+    import torch.distributed as dist
+    from deepinfer._C.engine import RequestOutput  # pyright: ignore[reportMissingModuleSource]
+    from deepinfer.sampling_params import SamplingParams
+
+    sp = SamplingParams(temperature=0.0, max_tokens=DECODE_MAX_TOKENS, ignore_eos=True)
+    for pids in prompt_token_ids:
+        llm._add_request(None, sp, pids, None)
+
+    if dist.is_initialized():
+        dist.barrier()
+    torch.musa.synchronize()
+    t0 = time.perf_counter()
+
+    steps = 0
+    local_emitted = 0
+    req_emitted: dict[str, int] = defaultdict(int)
+    started = False
+    stopped = False
+    t_dec0 = 0.0
+    t_dec1 = 0.0
+    dec_step0 = 0
+    dec_step1 = 0
+    tok0 = 0
+    tok1 = 0
+    local_n = len(prompt_token_ids)
+
+    while True:
+        unfinished = llm.llm_engine.has_unfinished_requests()
+        step_outputs = llm.llm_engine.step() if unfinished else llm.llm_engine.flush_inflight_reqs()
+        steps += 1
+        local_emitted += len(step_outputs)
+        if is_driver:
+            for raw_out in step_outputs:
+                out = RequestOutput.clone(raw_out)
+                req_emitted[out.request_id] += 1
+            if (
+                not started
+                and len(req_emitted) == local_n
+                and len(llm.llm_engine.scheduler.waiting) == 0
+                and min(req_emitted.values()) >= STEADY_START_TOK
+            ):
+                t_dec0 = time.perf_counter()
+                dec_step0 = steps
+                tok0 = min(req_emitted.values())
+                started = True
+            elif started and not stopped and max(req_emitted.values()) >= STEADY_END_TOK:
+                t_dec1 = time.perf_counter()
+                dec_step1 = steps
+                tok1 = max(req_emitted.values())
+                stopped = True
+        if not unfinished:
+            break
+
+    torch.musa.synchronize()
+    full_ms = (time.perf_counter() - t0) * 1000.0
+    if dist.is_initialized():
+        dist.barrier()
+
+    expected = local_n * DECODE_MAX_TOKENS
+    if local_emitted != expected:
+        raise RuntimeError(f"decode emitted mismatch: got {local_emitted}, expected {expected}")
+
+    steady_steps = (dec_step1 - dec_step0) if (started and stopped) else 0
+    steady_ms = ((t_dec1 - t_dec0) * 1000.0) if (started and stopped) else 0.0
+    steady_toks = (tok1 - tok0) if (started and stopped) else 0
+    return {
+        "full_ms": full_ms,
+        "full_steps": steps,
+        "steady_steps": steady_steps,
+        "steady_ms": steady_ms,
+        "steady_toks": steady_toks,
+    }
+
+
+def main(dp_size: int, dp_rank: int) -> None:
+    rank, world = dp_rank, dp_size
+    cards = _devices()
+    if len(cards) != world:
+        raise RuntimeError(f"rank {rank}: {len(cards)} visible cards for world={world}")
+    card = cards[rank]
+    os.environ["MUSA_VISIBLE_DEVICES"] = card
+    os.environ["CUDA_VISIBLE_DEVICES"] = card
+    os.environ.setdefault("DEEPINFER_ENFORCE_EAGER", "0")
+    os.environ.setdefault("DEEPINFER_USE_NEXTN_DECODE", "0")
+    setup_common_env(model_name=MODEL_DIR, sampler_force_topk=4096, set_override_experts=True, enable_eplb=False)
+    os.environ.setdefault("DEEPINFER_PREFILL_ATTEMPT_INTERVAL", "1")
+    os.environ.setdefault("DEEPINFER_PREFILL_ANY_ATTEMPT_INTERVAL", "1")
+
+    import torch  # noqa: E402
+    from deepinfer.entrypoints.llm import LLM  # noqa: E402
+
+    t_build = time.perf_counter()
+    llm = LLM(
+        model=MODEL_DIR,
+        trust_remote_code=True,
+        expert_parallel_size=world,
+        context_parallel_size=1,
+        data_parallel_size=0,
+        engine_rank=rank,
+        chunked_prefill=True,
+        decode_sequence=False,
+        disable_log_stats=True,
+        max_num_batched_tokens=MAX_BATCHED_TOKENS,
+        max_model_len=SEQ_LEN,
+        max_num_seqs=32,
+        gpu_memory_utilization=GPU_MEM_UTIL,
+        lookahead_tokens=0,
+    )
+    t_build = time.perf_counter() - t_build
+    tok = llm.llm_engine.tokenizer
+
+    if rank == 0:
+        free, total = torch.musa.mem_get_info()
+        print(
+            f"[SWEEP] READY world={world} llm_init={t_build:.2f}s vram_used={(total - free) / 2**30:.2f} GiB "
+            f"input_len={INPUT_LEN} decode_steps={DECODE_STEPS}",
+            flush=True,
+        )
+
+    # Warmup small (BS_total=8) and multi-expert/TC (BS_total=64) to compile Triton & warm pools
+    if rank == 0:
+        print("[SWEEP_DBG] warmup1 start (bs_total=8, len=128)", flush=True)
+    _run_batch(llm, [_make_cold_prompt_ids(tok, 128, 10000 + rank * 10 + i) for i in range(1)], max_tokens=2)
+    if rank == 0:
+        print("[SWEEP_DBG] warmup2 start (bs_total=64, len=1024)", flush=True)
+    _run_batch(llm, [_make_cold_prompt_ids(tok, INPUT_LEN, 20000 + rank * 100 + i) for i in range(8)], max_tokens=2)
+    if rank == 0:
+        print("[SWEEP_DBG] warmup done", flush=True)
+
+    results: list[dict[str, Any]] = []
+    salt_base = 100000
+    bs_list = [int(x) for x in os.environ.get("SWEEP_BS_LIST", "1,8,16,32,64,128,192,256").split(",") if x.strip()]
+
+    for bs_total in bs_list:
+        if bs_total == 1:
+            local_bs = 1 if rank == 0 else 0
+        else:
+            assert bs_total % world == 0, f"bs_total={bs_total} not divisible by world={world}"
+            local_bs = bs_total // world
+
+        salt_base += 10000
+        pids_p = [
+            _make_cold_prompt_ids(tok, INPUT_LEN, salt_base + rank * 100 + i)
+            for i in range(local_bs)
+        ]
+        pids_d = [
+            _make_cold_prompt_ids(tok, INPUT_LEN, salt_base + 5000 + rank * 100 + i)
+            for i in range(local_bs)
+        ]
+
+        if rank == 0:
+            print(f"[SWEEP_DBG] bs_total={bs_total} before_prefill", flush=True)
+        prefill_ms, prefill_steps = _run_batch(llm, pids_p, max_tokens=1)
+        if rank == 0:
+            print(f"[SWEEP_DBG] bs_total={bs_total} after_prefill ({prefill_ms:.1f}ms) before_decode", flush=True)
+        dec = _run_decode_steady(llm, pids_d, is_driver=(rank == 0))
+
+        prefill_tokens = bs_total * INPUT_LEN
+        prefill_agg_tok_s = prefill_tokens / (prefill_ms / 1000.0) if prefill_ms > 0 else 0.0
+        steady_steps = dec["steady_steps"]
+        steady_ms = dec["steady_ms"]
+        tpot_ms = (steady_ms / steady_steps) if steady_steps > 0 else 0.0
+        per_req_tok_s = (1000.0 / tpot_ms) if tpot_ms > 0 else 0.0
+        decode_agg_tok_s = (bs_total * 1000.0 / tpot_ms) if tpot_ms > 0 else 0.0
+
+        row = {
+            "bs_total": bs_total,
+            "dp_local_bs": bs_total if bs_total == 1 else bs_total // world,
+            "input_len": INPUT_LEN,
+            "decode_window_tokens": dec["steady_toks"],
+            "steady_steps": steady_steps,
+            "prefill_tokens_total": prefill_tokens,
+            "prefill_ms": round(prefill_ms, 2),
+            "prefill_steps": prefill_steps,
+            "prefill_agg_tok_s": round(prefill_agg_tok_s, 2),
+            "full_ms": round(dec["full_ms"], 2),
+            "full_steps": dec["full_steps"],
+            "steady_decode_ms": round(steady_ms, 2),
+            "tpot_ms": round(tpot_ms, 2),
+            "per_req_tok_s": round(per_req_tok_s, 2),
+            "decode_agg_tok_s": round(decode_agg_tok_s, 2),
+        }
+        results.append(row)
+        if rank == 0:
+            print(
+                f"[SWEEP] bs_total={bs_total:3d} (local={local_bs:2d}) | "
+                f"Prefill({INPUT_LEN}): {prefill_ms:7.1f}ms ({prefill_steps} steps) -> {prefill_agg_tok_s:9.2f} tok/s | "
+                f"Decode({steady_steps} steps, tok_win={dec['steady_toks']}): {steady_ms:7.1f}ms, TPOT={tpot_ms:6.2f}ms/tok ({per_req_tok_s:5.2f} tok/s/req) -> {decode_agg_tok_s:8.2f} tok/s",
+                flush=True,
+            )
+
+    # Extra single-request 8192 prefill readout
+    if rank == 0:
+        print("[SWEEP_DBG] before extra_8k", flush=True)
+    pids_8k = [_make_cold_prompt_ids(tok, 8192, 990001)] if rank == 0 else []
+    p8k_ms, p8k_steps = _run_batch(llm, pids_8k, max_tokens=1)
+    p8k_tok_s = 8192.0 / (p8k_ms / 1000.0) if p8k_ms > 0 else 0.0
+    extra_8k = {
+        "bs_total": 1,
+        "input_len": 8192,
+        "prefill_ms": round(p8k_ms, 2),
+        "prefill_steps": p8k_steps,
+        "prefill_agg_tok_s": round(p8k_tok_s, 2),
+    }
+    if rank == 0:
+        print(
+            f"[SWEEP] EXTRA bs_total=1 input_len=8192: {p8k_ms:.1f}ms ({p8k_steps} steps) -> {p8k_tok_s:.2f} tok/s",
+            flush=True,
+        )
+        out_path = os.path.join(REPO_ROOT, "notes", "bench_bs_sweep.json")
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump({"world": world, "input_len": INPUT_LEN, "max_batched_tokens": MAX_BATCHED_TOKENS, "gpu_util": GPU_MEM_UTIL, "rows": results, "extra_bs1_8k": extra_8k}, f, ensure_ascii=False, indent=2)
+        print(f"[SWEEP] SAVED -> {out_path}", flush=True)
+
+    llm.close()
+    print(f"[SWEEP] RANK {rank} CLOSE OK", flush=True)
+
+
+def _entry(dp_size: int, dp_rank: int) -> None:
+    log_dir = os.environ.get("T13_LOG_DIR") or os.path.join(REPO_ROOT, "notes")
+    run_rank(dp_rank, log_dir, lambda: main(dp_size, dp_rank))
+
+
+def _run_dp(world: int) -> int:
+    from multiprocessing import get_context
+
+    os.environ.setdefault("T13_LOG_PREFIX", "bs_sweep")
+    os.environ.setdefault("T13_FAULTHANDLER_SEC", "0")
+    ctx = get_context("spawn")
+    log_dir = os.environ.get("T13_LOG_DIR") or os.path.join(REPO_ROOT, "notes")
+    os.makedirs(log_dir, exist_ok=True)
+    prefix = os.environ["T13_LOG_PREFIX"]
+    for rank in range(world):
+        lp = os.path.join(log_dir, f"{prefix}_rank{rank}.log")
+        if os.path.exists(lp):
+            os.remove(lp)
+    cards = _devices()
+    procs = []
+    for rank in range(world):
+        p = ctx.Process(target=_entry, args=(world, rank))
+        p.start()
+        procs.append(p)
+        print(f"[T13D] RANKMAP rank={rank} pid={p.pid} card={cards[rank] if rank < len(cards) else '?'}", flush=True)
+    for rank, p in enumerate(procs):
+        p.join()
+        print(f"[T13D] RANKEXIT rank={rank} pid={p.pid} exitcode={p.exitcode}", flush=True)
+    return 1 if any(p.exitcode != 0 for p in procs) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_dp(len(_devices())))
