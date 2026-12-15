@@ -92,6 +92,10 @@ Measured on 4 SM100 GPUs for prefill and 64 for decode — each within one scale
 
 ### Moore Threads MTT S5000 (8× GPU, MUSA `mp_31`)
 
+| Prefill (MUSA) | Decode (MUSA) |
+| :---: | :---: |
+| [![Prefill: non-cached input throughput vs. latency (MUSA)](doc/images/musa_prefill_pareto.png)](doc/images/musa_prefill_pareto.png) | [![Decode: output throughput vs. interactivity (MUSA)](doc/images/musa_decode_pareto.png)](doc/images/musa_decode_pareto.png) |
+
 - **Test configuration:** 8× MTT S5000 (`mp_31`, 80 GiB/GPU), `DeepSeek-V4.1-Flash-1017`, `DP=8, EP=8, CP=1` (DeepInfer uses Attention DP + MoE EP without Attention TP; MUSA `CP > 1` ops remain stubbed), **Scheme B Native MP31 MXFP4 MegaMoE** (`DEEPINFER_MUSA_MEGA_MOE=1` default for Decode `T<=128`, `0` to revert to `EPBuffer`), MUSA Graph `[1, 2, 4, 8, 16, 24, 32]`, `max_num_batched_tokens=16384`, `max_num_seqs=32`, `gpu_memory_utilization=0.80`, cold prompts (prefix cache bypassed), `input_len=1024`, steady `32`-step Decode window (`token 4 -> 36`).
 
 #### 8-GPU Aggregate Prefill & Decode Throughput (`BS_total = 1..256`, Round 12 MegaMoE)
