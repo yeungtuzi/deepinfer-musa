@@ -154,6 +154,19 @@ def fused_sample_tl(vocab_size: int, do_sample: bool, do_reject_sampling: bool) 
             and os.environ.get("DEEPINFER_MUSA_DEBUG_SAMPLE") != "1"
             and os.environ.get("DEEPINFER_MUSA_FAST_SAMPLE", "1") != "0"
         ):
+            from deepinfer.musa_ops.kernels.mp31_gemm_musa import fused_sample_greedy_fast_musa
+
+            if fused_sample_greedy_fast_musa(
+                logits,
+                temperatures,
+                top_p,
+                top_k,
+                logprobs,
+                candidate_token_ids,
+                lse_workspace,
+                bool(do_sample),
+            ):
+                return
             temps = temperatures.float()
             max_temp = float(temps.reshape(-1).max(dim=0).values.item())
             if max_temp <= 1e-4:

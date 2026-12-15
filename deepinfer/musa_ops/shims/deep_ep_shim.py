@@ -134,6 +134,7 @@ class EPBuffer:
         self.num_bytes = 0  # the shim allocates no symmetric buffer
         self.num_local_experts = 0
         self._scratch: dict[tuple, torch.Tensor] = {}
+        self._grow_scratch: dict[tuple, torch.Tensor | None] = {}
         self._pinned_scratch: set[tuple] = set()
         self._t_buf: torch.Tensor | None = None
         self._seen_layer_ptrs: set[int] = set()
@@ -155,6 +156,14 @@ class EPBuffer:
             self._pinned_scratch.add(key)
         return buf
 
+    def _get_grow_1d(self, key: tuple, nelems: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        buf = self._grow_scratch.get(key)
+        if buf is None or buf.device != device or buf.dtype != dtype or buf.numel() < nelems:
+            self._grow_scratch[key] = None
+            buf = torch.empty((nelems,), dtype=dtype, device=device)
+            self._grow_scratch[key] = buf
+        return buf[:nelems]
+
     @staticmethod
     def get_buffer_size_hint(**kwargs) -> int:
         return 0
@@ -169,6 +178,7 @@ class EPBuffer:
         self.num_local_experts = 0
         self.group = None
         self._scratch.clear()
+        self._grow_scratch.clear()
         self._pinned_scratch.clear()
         self._t_buf = None
         self._seen_layer_ptrs.clear()
@@ -292,10 +302,20 @@ class EPBuffer:
             row_bytes = cur
 
             dev_idx = -1 if device.index is None else int(device.index)
-            use_cache = (t_max <= 64 or capturing) and world * t_max * row_bytes <= 32 * 1024 * 1024
+            total_recv_bytes = world * t_max * row_bytes
+            use_cache = (t_max <= 64 or capturing) and total_recv_bytes <= 32 * 1024 * 1024
+            use_large_cache = (
+                (not use_cache)
+                and (not capturing)
+                and os.environ.get("DEEPINFER_MUSA_EP_CACHE_LARGE_SLAB", "1") != "0"
+                and total_recv_bytes <= 450 * 1024 * 1024
+            )
             if use_cache:
                 send_slab = self._get_scratch(("send", t_max, row_bytes, dev_idx), (t_max, row_bytes), torch.uint8, device)
                 recv_slab = self._get_scratch(("recv", world, t_max, row_bytes, dev_idx), (world, t_max, row_bytes), torch.uint8, device)
+            elif use_large_cache:
+                send_slab = self._get_grow_1d(("ep_large_send", dev_idx), t_max * row_bytes, torch.uint8, device).view(t_max, row_bytes)
+                recv_slab = self._get_grow_1d(("ep_large_recv", dev_idx), total_recv_bytes, torch.uint8, device).view(world, t_max, row_bytes)
             else:
                 send_slab = torch.empty((t_max, row_bytes), dtype=torch.uint8, device=device)
                 recv_slab = torch.empty((world, t_max, row_bytes), dtype=torch.uint8, device=device)
@@ -322,10 +342,14 @@ class EPBuffer:
                         mt_buf = self._get_scratch(("ep_mt", n_slots, dev_idx), (n_slots,), torch.int64, device)
                         blk_tmp = None
                     else:
-                        tot_buf = torch.empty((1,), dtype=torch.int32, device=device)
+                        if use_large_cache:
+                            tot_buf = self._get_grow_1d(("ep_large_tot", dev_idx), 1, torch.int32, device)
+                            blk_tmp = self._get_grow_1d(("ep_large_blk", dev_idx), 256 * n_local, torch.int32, device)
+                        else:
+                            tot_buf = torch.empty((1,), dtype=torch.int32, device=device)
+                            blk_tmp = torch.empty((256 * n_local,), dtype=torch.int32, device=device)
                         ms_buf = torch.empty((n_slots,), dtype=torch.int64, device=device)
                         mt_buf = torch.empty((n_slots,), dtype=torch.int64, device=device)
-                        blk_tmp = torch.empty((256 * n_local,), dtype=torch.int32, device=device)
                     zero_sync = ((explicit_no_sync and n_slots <= 512) or (capturing and n_slots <= 4096)) and os.environ.get("DEEPINFER_MUSA_EP_ZERO_SYNC", "1") != "0"
                     if n_slots > 0 and mp31_gemm_musa.ep_route_plan_musa(
                         recv_slab, off_idx, row_bytes,
@@ -370,7 +394,7 @@ class EPBuffer:
                                     mine_slots, mine_tok, recv_x, recv_sf, recv_w, total_mine,
                                 ):
                                     raise RuntimeError("mp31_ep_gather_from_slab unexpected fallback")
-                        if not use_cache:
+                        if not use_cache and not use_large_cache:
                             del send_slab, recv_slab
                         out = (recv_x, recv_sf) if is_tuple else recv_x
                         return self._finish(
@@ -504,16 +528,30 @@ class EPBuffer:
                 from deepinfer.musa_ops.kernels import mp31_gemm_musa
 
                 n_tot = handle.world * handle.t_max
-                use_bf16_cache = n_tot * int(x.shape[1]) * 4 <= 256 * 1024 * 1024
-                if use_bf16_cache:
-                    partial_f32 = self._get_scratch(("comb_pf32", n_tot, int(x.shape[1]), dev_idx), (n_tot, *x.shape[1:]), torch.float32, x.device)
-                    partial_bf16 = self._get_scratch(("comb_pbf16", n_tot, int(x.shape[1]), dev_idx), (n_tot, *x.shape[1:]), torch.bfloat16, x.device)
-                else:
-                    partial_f32 = torch.empty((n_tot, *x.shape[1:]), dtype=torch.float32, device=x.device)
-                    partial_bf16 = torch.empty((n_tot, *x.shape[1:]), dtype=torch.bfloat16, device=x.device)
-                if mp31_gemm_musa.ep_combine_scatter_add_bf16_large_musa(x, handle.mine_tok, partial_f32, partial_bf16):
+                h_dim = int(x.shape[1])
+                use_fast_cache = n_tot * h_dim * 2 <= 768 * 1024 * 1024
+                work_elems = n_tot * 9 + 1
+                work_i32 = (
+                    self._get_scratch(("comb_work", n_tot, dev_idx), (work_elems,), torch.int32, x.device)
+                    if work_elems <= 32 * 1024 * 1024
+                    else torch.empty((work_elems,), dtype=torch.int32, device=x.device)
+                )
+                partial_bf16 = (
+                    self._get_scratch(("comb_pbf16", n_tot, h_dim, dev_idx), (n_tot, *x.shape[1:]), torch.bfloat16, x.device)
+                    if use_fast_cache
+                    else torch.empty((n_tot, *x.shape[1:]), dtype=torch.bfloat16, device=x.device)
+                )
+                used_fast_bf16 = mp31_gemm_musa.ep_combine_scatter_add_bf16_fast_musa(x, handle.mine_tok, work_i32, partial_bf16)
+                if not used_fast_bf16:
+                    use_bf16_cache = n_tot * h_dim * 4 <= 256 * 1024 * 1024
+                    if use_bf16_cache:
+                        partial_f32 = self._get_scratch(("comb_pf32", n_tot, h_dim, dev_idx), (n_tot, *x.shape[1:]), torch.float32, x.device)
+                    else:
+                        partial_f32 = torch.empty((n_tot, *x.shape[1:]), dtype=torch.float32, device=x.device)
+                    used_fast_bf16 = mp31_gemm_musa.ep_combine_scatter_add_bf16_large_musa(x, handle.mine_tok, partial_f32, partial_bf16)
                     if not use_bf16_cache:
                         del partial_f32
+                if used_fast_bf16:
                     my_out_bf16 = torch.empty((handle.t_max, *x.shape[1:]), dtype=torch.bfloat16, device=x.device)
                     dist.reduce_scatter_tensor(
                         my_out_bf16,
@@ -521,7 +559,7 @@ class EPBuffer:
                         op=dist.ReduceOp.SUM,
                         group=handle.group,
                     )
-                    if not use_bf16_cache:
+                    if not use_fast_cache:
                         del partial_bf16
                     if n == 0:
                         return x.new_empty((0, *x.shape[1:])), None
@@ -531,8 +569,8 @@ class EPBuffer:
                         return out_fast, None
                     res = (my_slice.float() + bias.float()).to(x.dtype) if bias is not None else my_slice
                     return (res.clone() if res.data_ptr() == my_out_bf16.data_ptr() else res), None
-                if not use_bf16_cache:
-                    del partial_f32, partial_bf16
+                if not use_fast_cache:
+                    del partial_bf16
 
             comb_bytes = handle.world * handle.t_max * math.prod(x.shape[1:]) * 4
             use_cache = handle.t_max <= 64 and comb_bytes <= 32 * 1024 * 1024

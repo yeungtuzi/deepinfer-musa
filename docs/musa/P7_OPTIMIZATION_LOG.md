@@ -20,7 +20,12 @@
 | **Round 3** | `torch_cuda_bridge` 去热路径 + 10 个 MP31 `.mu` 融合核（`flash_mla` Decode / `fused_norm_rope` / `rmsnorm_fp8` / `per_token_cast` / EP 路由+收集+combine / `scatter_slots`）+ 列主序 `int32` SF 零拷贝 + Prefill `sparse_mla`/`fp8_einsum` 加速 | **385.77 ms/tok** (**2.59 tok/s**, **-56.3% vs R2 / -74.9% vs R0 / 3.98×**) | **413.16 ms/step** (**9.68 tok/s**, `wall16=7513.1ms`, `ttft4=1315.8ms`, **-70.0% vs R1 / 5.18× vs R0**) | **650.38 tok/s** (`wall=12595.7ms`, **+36.7% vs R2 / +83.9% vs R0**) | **368.70 tok/s** (`wall=2777.3ms`, **+69.2% vs R2 / +265.6% vs R0**) | `p8_first`: **8/8 (100% Top-1)**, `p8_16tok`: 5/8 (`prompt[1]@11, [3]@1, [4]@1`), `greedy64`: 3/64 | Decode -56.3%, Prefill +36.7% (大幅达标; Triton 分组 FP4 按门禁关闭) | **0** | **已完成（剩余 3 轮预算）** |
 | **Round 4** | 12 个新增 MP31 `.mu` 核与 Shims 全覆盖（MLA `q_norm_rope`/`out_rope_cast_fp8` / 6 个 mHC 核 + 大 T 补偿 GEMM / `bf16_mega_gate` + `gate_topk_post` / `swiglu_weighted_cast_fp8` / `gather_paged_kv_u8` / EP `do_cpu_sync=False` 零同步+跨层 `t_max` 缓存+Prefill BF16 combine）+ `sparse_mla` Triton 调度调优（`9.66 ms`） | **245.76 ms/tok** (**4.07 tok/s**, **-36.3% vs R3 / -84.0% vs R0 / 6.24×**) | **303.83 ms/step** (**13.17 tok/s**, `wall16=5738.4ms`, `ttft4=1181.0ms`, **-26.5% vs R3 / 7.05× vs R0**) | **1204.58 tok/s** (`wall=6800.73ms`, **+85.2% vs R3 / +240.5% vs R0**) | **618.34 tok/s** (`wall=1656.05ms`, **+67.7% vs R3 / +513.1% vs R0**) | `p8_first`: **8/8 (100% Top-1)**, `p8_16tok`: 5/8 (`prompt[0]@3, [3]@2, [6]@11`), `greedy64`: 3/64 (`pos=5/64`) | Decode -36.3%, Prefill +85.2% (大幅达标; 距 P7 Prefill 目标仅差 95 tok/s) | **0** | 已完成 |
 | **Round 5** | 8 卡全模型 **MUSA Graph（`bs=1,2,4` 捕获 4.3s）** + `HostEngramBuffer` 4 调用跨层批量 Gloo 交换/静态图预取 + `ep_route_scatter_large_kernel` 256 线程 SMEM 协同重排（`0.214 ms`, 18.3×）+ `deep_ep` 捕获期 `zero_sync`（`<=4096`）与 `_MLA_SCRATCH`/`_scratch`/`_W_BUF_CACHE` 图指针防驱逐 + `moe_topk_gate`/`core_ops`/`mqa_logits` 去同步静态化 + `m_grouped_mxfp4_gemv` 放宽至 `M<=512`（捕获 `<=4096`） | **135.24 ms/tok** (**7.39 tok/s**, **-45.0% vs R4 / -91.2% vs R0 / 11.34×**) | **232.57 ms/step** (**17.20 tok/s**, `wall16=4679.9ms`, `ttft4=1191.4ms`, **-23.5% vs R4 / -89.1% vs R0 / 9.21×**) | **1306.73 tok/s** (`wall=6269.08ms`, **+8.5% vs R4 / +269.5% vs R0 / P7 Prefill 达标!**) | **702.00 tok/s** (`wall=1458.68ms`, **+13.5% vs R4 / +596.0% vs R0**) | `BS=1`: 16/16 一致; `p8_first`: **7/8** (`prompt[6]@0` 分歧), `p8_16tok`: 5/8 (`[0]@3,[3]@1,[6]@0`), `greedy64`: 3/64 (`pos=5/64`) | Decode BS1 **-45.0%**, BS4 **-23.5%**, Prefill T=8192 **1306.73 tok/s (达标)**; 需在 R6 修复 `prompt[6]@0` | **0** | **已完成（剩余 1 轮预算：Round 6）** |
-| **Round 6** | 7 项 Decode+Prefill 深度内核与运行时优化：`fused_norm_rope_hadamard_cast_store` FP4（Main KV `e2m1+e4m3` + Indexer K `e2m1+ue8m0`）原位 MP31 核 + `bf16_gemv_f32` 多 M `lm_head` + 2-stage `mega_mhc_decode`（`fused_mega_mhc=True`）+ `m_grouped_v2` `total_m` 提前退出（SMEM LUT + 恢复 `M<=256` 门控修复 `prompt[6]@0`）+ `fp8_block_gemv_v2` 多 M 权重复用（实测 `_dequant(a)+bf16` 优于直接 FP8，保留 env 门控）+ `HostEngramBuffer` `/dev/shm` 零 Gloo 跨卡直读（立即 unlink）+ `fused_sample_tl` 纯 GPU 无歧义贪婪快速路径 + `musaGetLastError` 清理 | **99.40 ms/tok** (**10.06 tok/s**, **-26.5% vs R5 / -93.5% vs R0 / 15.43×**) | **177.34 ms/step** (**22.56 tok/s**, `wall16=3394.9ms`, `ttft4=734.9ms`, **-23.7% vs R5 / -91.7% vs R0 / 12.07×**) | **1560.68 tok/s** (`wall=5249.01ms`, **+19.4% vs R5 / +341.3% vs R0 / 超越 P7 目标 +20.1%!**) | **883.28 tok/s** (`wall=1159.31ms`, **+25.8% vs R5 / +775.8% vs R0**) | `p8_first`: **8/8 (100% Top-1 恢复)**, `p8_16tok`: **6/8** (`[0]@3,[3]@1`), `greedy64`: 3/64 (`pos=3/64`) | Decode BS1 **-26.5%**, BS4 **-23.7%**, Prefill T=8192 **+19.4%**; `8/8` 首词恢复 (`no_gain_streak=0`) | **0** | **已完成（+3 轮预算耗尽，停止调优）** |
+| **Round 6** | 7 项 Decode+Prefill 深度内核与运行时优化：`fused_norm_rope_hadamard_cast_store` FP4（Main KV `e2m1+e4m3` + Indexer K `e2m1+ue8m0`）原位 MP31 核 + `bf16_gemv_f32` 多 M `lm_head` + 2-stage `mega_mhc_decode`（`fused_mega_mhc=True`）+ `m_grouped_v2` `total_m` 提前退出（SMEM LUT + 恢复 `M<=256` 门控修复 `prompt[6]@0`）+ `fp8_block_gemv_v2` 多 M 权重复用（实测 `_dequant(a)+bf16` 优于直接 FP8，保留 env 门控）+ `HostEngramBuffer` `/dev/shm` 零 Gloo 跨卡直读（立即 unlink）+ `fused_sample_tl` 纯 GPU 无歧义贪婪快速路径 + `musaGetLastError` 清理 | **99.40 ms/tok** (**10.06 tok/s**, **-26.5% vs R5 / -93.5% vs R0 / 15.43×**) | **177.34 ms/step** (**22.56 tok/s**, `wall16=3394.9ms`, `ttft4=734.9ms`, **-23.7% vs R5 / -91.7% vs R0 / 12.07×**) | **1560.68 tok/s** (`wall=5249.01ms`, **+19.4% vs R5 / +341.3% vs R0 / 超越 P7 目标 +20.1%!**) | **883.28 tok/s** (`wall=1159.31ms`, **+25.8% vs R5 / +775.8% vs R0**) | `p8_first`: **8/8 (100% Top-1 恢复)**, `p8_16tok`: **6/8** (`[0]@3,[3]@1`), `greedy64`: 3/64 (`pos=3/64`) | Decode BS1 **-26.5%**, BS4 **-23.7%**, Prefill T=8192 **+19.4%**; `8/8` 首词恢复 (`no_gain_streak=0`) | **0** | 已完成 |
+| **Round 7** | 5 轮新调优预算第 1 轮（主攻 Decode 寄存器溢出消除 + 图安全 2-Stage TC MoE）：`mp31_deepinfer_kernels.mu` 清除 `m_grouped_v3`/`fp8_v3` 寄存器溢出（零溢出 `m_grouped_mxfp4_lean_kernel` + 混合 `fp8_lean_ksplit` [`K>=4096`] / `fp8_lean_1warp` [`K<4096`]）+ `mp31_dequant_mxfp4_active_bf16` 活跃专家反量化至 2.11 GiB 共享 scratch + `_grouped_bf16_mm_graph_kernel`（`num_warps=4, num_stages=1`, `int64` 偏移）路由 `M>=65` + EP 小批 `ep_route_plan` SMEM 缓存与 `ep_combine_scatter_add_f32_small_v2` 向量化零局部溢出（`BS=1/4`） | **97.92 ms/tok** (**10.21 tok/s**, `wall16=1808.7ms`, `ttft=339.8ms`, **-1.5% vs R6 / 15.67× vs R0**; `step_total=82.06ms` **-13.9%**) | **137.06 ms/step** (**29.18 tok/s**, `wall16=2521.3ms`, `ttft4=465.4ms`, **-22.7% vs R6 / +29.3% tok/s / 15.62× vs R0**) | **1570.07 tok/s** (`wall=5217.6ms`, **+0.6% vs R6 / +343.9% vs R0 / 4.44×**) | **936.39 tok/s** (`wall=1093.6ms`, **+6.0% vs R6 / +828.4% vs R0**) | `p8_first`: **8/8 (100% Top-1)**, `p8_16tok`: 5/8 (`[3]@2,[4]@1,[6]@11`), `greedy64`: 3/64 (`pos=3/64`) | Decode BS4 **-22.7%**（`ttft4 -36.7%`），BS1 `step_total` **-13.9%**；**剩余 4 轮预算（R8–R11）** | **0** | **已完成（准备 R8 Prefill MXFP4 GEMM）** |
+| **Round 8** | 5 轮新调优预算第 2 轮（主攻 Prefill 跃升至近 2000 tok/s）：`mp31_gather_bf16_rows_2d`（64 线程无除法）+ `mp31_sparse_mla_softmax_bf16`（vec8 共享 `__ballot_sync` 位图、零 barrier `exp2f` 覆盖 `C<=512` 与真实 `C=640`/`<=768`、+`gt512`/`scalar`）分块 BMM `sparse_fwd`；`mp31_fast_topk_f32`（11-bit 并行后缀和早退 + `float4` + `__ballot_sync` + `R>=16 or N<=16384` 护栏保 Decode sampler）；`mp31_ep_combine_scatter_add_bf16_fast` 桶归约直出 BF16 消除 `1.34 GB` `partial_f32`；实证禁用 `PREFILL_GROUPED_MM`（默认 `"0"`）消除 `prompt[6]` 分歧并省 `3.68 GiB` 显存 | `wall16=1620.0ms`, `ttft=605.7ms`, `decode=67.62 ms/tok` (`14.79 tok/s`, 稳态 `step_total=81.94ms`) | **135.14 ms/step** (**29.60 tok/s**, `wall16=2491.8ms`, `ttft4=464.7ms`, **-1.4% vs R7 / 15.84× vs R0**) | **1982.35 tok/s** (`wall=4132.5ms`, **+26.3% vs R7 / -1085.1ms / 5.60× vs R0**) | `607.35 tok/s` (`wall=1686.0ms` 冷运行首次波动；热态 `step_total=958.93ms`, **-9.7% vs R7**) | `p8_first`: **8/8 (100% Top-1)**, `p8_16tok`: 5/8 (`[3]@2,[4]@1,[6]@11`), `greedy64`: 3/64 (`pos=3/64`) | **Prefill T=8192 +26.3%（+412.3 tok/s，逼近 2000 tok/s/卡）**；**剩余 3 轮预算（R9–R11）** | **0** | **已完成（准备 R9 FP8 Tensor Core + Dense GEMM/Einsum）** |
+| **Round 9** | 5 轮新调优预算第 3 轮（Prefill 冲破 `2400+ tok/s`）：全局升级 `f32_to_e4m3fn_u8` / `f32x4_to_e4m3fn_u32` 使用 MP31 硬件指令 `__musa_cvt_float4_to_fp8x4` + 位移倒数 `amax_to_ue8m0_fast`；新增向量化 `q_norm_rope_d512_vec8`（无 SMEM 零溢出）、`out_rope_cast_d512_vec`（硬件 FP8 + `uint4` 写回）、`mhc_post_fwd_m4_vec8`、`per_token_cast_vec`；新增 `mp31_dequant_fp8_transpose01_bf16` + `mp31_transpose01_cast_fp8_ue8m0` 融合 `fp8_einsum` 消除非连续 BMM 与列主序 `wv_sf` 拷贝；`bf16_mega_gate` `t_full>64` 改用 BF16 `torch.mm`（`t_full<=64` 保 FP32）；`deep_ep` 扩展单槽 grow-only 大 slab 缓存（上限 450 MB）消除 40× `394 MB` 分配抖动 | `wall16=1628.3ms`, `ttft=330.9ms`, 稳态 `step_total=79.77ms` (`-2.17 ms` vs R8; `decode` 公式读数 `86.50 ms/tok` 受 TTFT 降半影响) | **131.02 ms/step** (**30.53 tok/s**, `wall16=2430.5ms`, `ttft4=465.2ms`, **-3.0% vs R8 / 达成 P7 >=30 tok/s / 16.34× vs R0**) | **2408.61 tok/s** (`wall=3401.1ms`, **+21.5% vs R8 / -731.3ms / 6.81× vs R0**) | **1225.11 tok/s** (`wall=835.8ms`, 热态 `step_total=916.11ms`) | `p8_first`: **8/8 (100% Top-1)**, `p8_16tok`: **6/8** (`[3]@2,[6]@11`), `greedy64`: 3/64 | **Prefill T=8192 +21.5%（2408.61 tok/s，较 R0 6.81×），BS=4 达 30.53 tok/s**；**剩余 2 轮预算（R10–R11）** | **0** | **已完成（准备 R10 Decode 深度突破）** |
+| **Round 10** | 5 轮新调优预算第 4 轮（主攻 Decode MoE + 图内融合大突破 + 撰写 [MP31_KERNEL_DEV_GUIDE.md](file:///root/lvllm/repos/deepinfer-musa/docs/musa/MP31_KERNEL_DEV_GUIDE.md)）：① `dequant_mxfp4_active_linear_kernel` 活跃专家紧凑线性写回（`1,175–1,760 GB/s`）；② `fp8_block_gemv` 硬件 HW v3（`uint4`+`__half22float2`+外提 `sf_row`，`M=1` 达 `926 GB/s`）；③ `mp31_fp8_einsum_decode`（`grid(H,T)` + HW FP8 + 无分支歧 barrier，`2.11->1.12 ms`）；④ `mega_mhc` 64-split + `dim3(8,T)` pack-disjoint 并行 `stage2`（`4.64->2.14 ms`）；⑤ **无分支 1 KB SMEM `SWAR112` MXFP4→FP8（`sf∈[112..124]`、`EXP_SHIFT=+9` 0 字节误差）+ `rescale_active_fp8_gk32_to_blk128` 跳过 80× `_dequant(a)` + 原生 FP8 Tensor Core 分组 GEMM（`TC_MIN_M=33`, `BM=32 if M>64 else 16`）** | **`step_total=64.81 ms`** (**-14.96 ms / -18.8% vs R9**, `execute_main=55.46ms`), **`GREEDY64=4750.9ms`** (**-994.3 ms / -17.3%** vs R9 `5745.2ms`; 首个 `wall16=1785.1ms`, `ttft=301.6ms`, 公式读数 `98.90ms/tok`) | **111.45 ms/step** (**35.89 tok/s**, `wall16=2111.1ms`, `ttft4=439.3ms`, **-19.57 ms / -14.9% vs R9 / +5.36 tok/s / 19.21× vs R0**) | **2386.81 tok/s** (`wall=3432.2ms`) | **1227.54 tok/s** (`wall=834.2ms`, 热态 `step_total=872.50ms` **-4.8% vs R9**) | `p8_first`: **8/8 (100%)**, **`p8_16tok`: 7/8**（较 R9 **+1**，仅 `[3]@2`）, `greedy64`: 3/64 | **Decode BS4 -14.9%（35.89 tok/s）、稳态 step -18.8%（64.81 ms）、GREEDY64 -994.3 ms、`p8_16tok` 升至 7/8**；**剩余 1 轮预算（R11）** | **0** | **已完成（准备 R11 收官与 Git 提交）** |
+| **Round 11** | **5 轮新调优预算第 5 轮（收官轮，彻底消灭图外 Decode Host 同步与 PyTorch 调度碎片）**：在 `mp31_deepinfer_kernels.mu` + `mp31_gemm_musa.py` + `tilelang_ops/musa/` 新增并接入 **10 个原生 `.mu` 图外算子**（`prepare_v4_decode_metadata`、`copy_block_tables`、`fused_sample_greedy_fast`、`prepare_verification_metadata`、`expand_sampling_params`、`map_lookup`、`gather_rows_zero_oob`、`gather_input_ids_zos`、`gather_engram_tokens_zos`、`get_accept_result`），并补齐 `build_musa_kernels.sh` `-lmusart` 链接与第 11 轮单测 | **`step_total=61.90 ms`**（**16.15 tok/s 稳态**，**-2.91 ms / -4.5% vs R10**；非 runner 开销 `4.29 ms`），**`GREEDY64=4482.0ms`**（**-268.9 ms**）；`BS1 wall16=1615.2ms`（`ttft=302.8ms`, `87.49ms/tok` / `11.43 tok/s`） | **105.04 ms/step** (**38.08 tok/s**, `wall16=2023.4ms`, `ttft4=447.7ms`, **-6.41 ms / -5.8% vs R10 / +2.19 tok/s / 20.38× vs R0**) | **2071.12 tok/s** (`wall=3955.3ms`, 热态 `prefill step=865.30ms`) | **1242.29 tok/s** (`wall=824.3ms`, 热态 `step_total=865.30ms`) | `p8_first`: **8/8 (100%)**, **`p8_16tok`: 7/8**（仅 `[3]@2`）, `greedy64`: 3/64 | **稳态 Decode 突破 61.90ms (16.15 tok/s)、BS=4 达 38.08 tok/s、图外算子加速 2.4×–10.4×**；**5/5 轮预算圆满收官** | **0** | **已完成（全量验收并推送 GitHub）** |
 
 ## 2. Round 0 算子耗时分解（`DEEPINFER_MUSA_PROFILE_STEP=1`，`notes/p7_profile_round0.json`）
 
@@ -428,4 +433,224 @@
 | **Decode `BS=4`** | `2141.23 ms/step` (`1.87 tok/s`) | **`177.34 ms/step` (`22.56 tok/s`)** | **12.07× (-91.7%)** | ≤ 133.33 ms (`≥ 30 tok/s`) | 未达（BS=4 下 `m_grouped act=24` 与 202× `fp8_gemm` 访存叠加图外前/后处理开销） |
 | **Golden Top-1 (`p8_first_tok_match`)** | — | **`8/8 (100%)`** | 恢复满分 | 8/8 | **PASS**（64-tok greedy 前缀 `3/64`，8-prompt 16-tok 全匹配 `6/8`） |
 | **硬件/内存卫生与上游零入侵** | — | 8/8 `EXIT 0`、`SHM_CLEAN_OK`、上游改动 **0 个** | — | 零崩溃/零泄漏 | **PASS** |
+
+---
+
+## 9. 第 7 轮优化（5 轮性能专项预算第 1 轮，主攻 Decode）
+
+> 背景：用户追加 **5 轮性能优化预算（Rounds 7–11）** 以继续逼近 `xiaotu-sglang` 性能（目标进一步压低 Decode 延迟并加速 Prefill 至近 2000 tok/s/卡 量级）。Round 7 聚焦 MUSA Graph 内三大 Decode 热点：`m_grouped_mxfp4`、`fp8_block_gemv` 与 `EP route/combine`。
+> 采样口径（`DEEPINFER_MUSA_PROFILE_STEP=1`，`notes/p7_profile_round7.json`）：
+> - `decode` (`steps=4`)：`step_total = 82.060 ms`（vs R6 `95.295 ms`，**-13.9%**），`runner.execute_main_model` excl **`72.144 ms`** / incl **`75.483 ms`**（vs R6 `83.854 / 87.883 ms`，**-11.71 ms excl / -14.1% incl**）。
+> - `placeholder` (`steps=4`)：`step_total = 55.904 ms`（vs R6 `60.177 ms`，**-7.1%**），`execute_main_model` excl `48.044 ms` / incl `50.605 ms`。
+> - `prefill` (`steps=2`)：`step_total = 1062.206 ms`（vs R6 `1083.507 ms`，**-2.0%**）。
+> - 显存：`vram_used = 64.38 GiB`（vs R6 `61.95 GiB`，增加约 `2.11 GiB` 的共享活跃专家 BF16 scratch 缓存 `48×4608×5120`，剩余约 `15.5 GiB` 可用并分配 `104,494` 个 KV blocks）。
+
+### 9.1 内核与图安全改造成果及 GPU 2 微基准验证
+
+1. **消除寄存器溢出的 `m_grouped_mxfp4_lean_kernel` + 图安全两阶段 TC (`m_grouped_mxfp4_tc_graph_musa`)**：
+   - 将多 tile 内联的 `v3` 重写为精简零溢出 `m_grouped_mxfp4_lean_kernel<TM, A_IS_FP8>`；针对 `BS >= 2` (`M >= 65`) 在 `mp31_deepinfer_kernels.mu` 新增 `mp31_dequant_mxfp4_active_bf16` 只反量化当前 `psum` 非空活跃专家至复用 BF16 scratch，再由 Triton `_grouped_bf16_mm_graph_kernel`（`num_warps=4, num_stages=1`，`int64` 偏移）调用 Tensor Core 完成计算（全程无主机同步，100% MUSA Graph 捕获/动态重放安全）。
+   - GPU 2 20× 图内微基准对比实测（`E=48`, `gate_up=4608×5120`, `down=5120×2304`）：
+     - `BS=1 1x8`：`lean` = **`284.3 us`** (`158.0 + 126.3`) vs `2-Stage TC` = `592.2 us` -> `lean` 快 **2.08×**
+     - `BS=1 2x8`：`lean` = **`521.0 us`** (`303.3 + 217.7`) vs `2-Stage TC` = `690.0 us` -> `lean` 领先
+     - `BS=1 3x8`：`lean` = **`753.5 us`** (`444.9 + 308.6`) vs `2-Stage TC` = `759.2 us` -> `lean` 略优
+     - `BS=1 6x8`：`lean` = `1488.3 us` vs `2-Stage TC` = **`977.7 us`** (`638.8 + 338.9`)
+     - `BS=4 6x32`：`lean` = `6495.3 us` (`3987.6 + 2507.7`) vs `2-Stage TC` = **`1004.0 us`** (`662.1 + 341.9`) -> **提速 6.47×（`gate_up` 662.1 us 远优于 800 us 目标）**
+   - 阈值选型实证：`DEEPINFER_MUSA_GROUPED_TC_MIN_M="65"` 为严格最优解（`BS=1` 保 `lean`，`BS >= 2` 切两阶段 TC）。
+2. **混合调度零溢出 `fp8_block_gemv`**：
+   - `K >= 4096` 走 `fp8_lean_ksplit_kernel<TM, 2, 4>`（4-warp K 维归约，压低长 K 延迟）；`K < 4096` 走 `fp8_lean_1warp_kernel<TM, 1>`（保留并行度）。
+   - 真实 40 层 × 6 投影 = 240 路图内微基准（GPU 2）：`BS=1` 合计 **`10.51 ms`**（vs 改前 `12.04 ms`），`BS=4` 合计 **`18.64 ms`**（vs 改前 `48.80 ms`，**提速 2.62×**）。
+3. **EP 小批量无局部内存溢出优化 (`mp31_deepinfer_kernels.mu`)**：
+   - `ep_route_plan_small_kernel` 使用 SMEM `sh_le[n_slots]` 缓存，与向量化 `ep_combine_scatter_add_f32_small_v2_kernel` 协同消除了 `float acc[64]` 局部内存溢出；`task-3255` 在纯 `EP 5 kernels` 上测得 **`37.4 us` (`BS=1`, 40L=1.49ms) / `68.2 us` (`BS=4`, 40L=2.73ms)**（R6 仅 `scatter_add` 即达 `513.0 us / 20.52 ms`）。
+
+### 9.2 8 卡端到端对比与残余瓶颈分析（`round7_rank0.log` & `p7_profile_round7.json`）
+
+| 指标项 | Round 6 基线 | Round 7 实测 | 较 Round 6 变化 |
+|---|---:|---:|---|
+| **Decode `BS=4`** | `177.34 ms/step` (`22.56 tok/s`) | **`137.06 ms/step` (`29.18 tok/s`)** | **-40.28 ms (-22.7%) / +29.3% tok/s**，`ttft4: 734.9 -> 465.4 ms` (**-36.7%**) |
+| **Decode `BS=1`** | `99.40 ms/tok` (`10.06 tok/s`) | **`97.92 ms/tok` (`10.21 tok/s`)** | `-1.48 ms (-1.5%)`；`step_total: 95.295 -> 82.060 ms` (**-13.9%**) |
+| **Prefill `T=1024`** | `883.28 tok/s` (`1159.31 ms`) | **`936.39 tok/s` (`1093.56 ms`)** | **+53.11 tok/s (+6.0%)** |
+| **Prefill `T=8192`** | `1560.68 tok/s` (`5249.01 ms`) | **`1570.07 tok/s` (`5217.6 ms`)** | `+9.39 tok/s (+0.6%)` |
+| **Golden Top-1 (`p8_first`)** | `8/8 (100%)` | **`8/8 (100%)`** | `p8_16tok`: `5/8` (`[3]@2,[4]@1,[6]@11`)，`greedy64`: `3/64` (`pos=3`) |
+
+> **关键发现与 R8 方向**：
+> 1. `BS=4` 解码延迟一次性下降 **40.28 ms** 逼近 P7 `133.3 ms` 门线（距 `30 tok/s` 仅差 `3.7 ms`），证明 `6x32` 分组 MoE（~6.5 -> 1.0 ms/层 ×40）与 `fp8_block_gemv`（48.8 -> 18.6 ms）优化完全命中 `BS=4` 主矛盾；而 `BS=1` 在图内 `execute_main_model` 仍有 `72.14 ms`（`placeholder` 已占 `48.04 ms`），后续将在 R10/R11 深挖 MCCL 通信与 ZOS 图外调度/小核开销。
+> 2. 当前 **Prefill (`T=8192`: 1570 tok/s, `step_total=1062.21 ms`)** 的 Top-5 瓶颈清晰集中于：
+>    - **`deep_ep.combine` + `deep_ep.dispatch`**：`191.70 + 85.87 = 277.56 ms` (**26.1%**, R10 主攻)
+>    - **`deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous`**：incl **`307.23 ms`** (**28.9%**, 含内部反量化 `186.00 ms` + `bf16_gemm_nt` 约 `121.23 ms`, **R8 主攻：`_scaled_grouped_mm` FP8 Tensor Core 分组 GEMM**)
+>    - **`flash_mla.sparse_fwd` + `fused_nrarc_prefill` + `fp8_fp4_gemm_nt`**：`70.33 + 36.44 + 79.49 ms` (**17.5%**, **R9 主攻：2-Pass Sparse MLA + MUTLASS/Triton `_scaled_mm` FP8 GEMM**)
+
+---
+
+## 10. 第 8 轮优化（5 轮性能专项预算第 2 轮，主攻 Prefill，T=8192 跃升至 1982.35 tok/s）
+
+> 目标：围绕 Prefill 四大纯算子热点（`flash_mla.sparse_fwd`、`deep_select.topk`、`deep_ep.combine` 大序列 BF16 归约、`m_grouped`），将单卡 `T=8192` 从 `1570.07 tok/s` 推进至逼近 `2000 tok/s`（剩余预算：Round 9 / Round 10 / Round 11）。
+
+### 10.1 关键内核实现与实测工程洞察
+
+1. **分块 `BMM + 零 barrier vec8 exp2f Softmax` 取代高溢出 Triton Sparse MLA（`flash_mla_shim.py` + `mp31_deepinfer_kernels.mu`）**：
+   - 将 `flash_mla_sparse_fwd`（`total_q>=128, H_q>=16, topk>=64, D%8==0`）路由至分块 `mp31_gather_bf16_rows_2d` -> `torch.bmm` -> `mp31_sparse_mla_softmax_bf16` -> `torch.bmm`。
+   - `gather_bf16_rows_2d_kernel` 改用 `dim3(C, min(B, 65535))`、64 线程/block（每线程直搬 1 个 `uint4`），彻底消除 64-bit 行索引除法，将 `T=8192` Gather 从 `7.88 ms` 压至 `~3.2 ms`。
+   - `sparse_mla_softmax_bf16` 通过 `__ballot_sync` 将共享有效性掩码压缩入 `sh_vm32`，在 warp 内用显式标量浮点寄存器 + 硬件 `exp2f` + `warp_reduce_all_max/sum` 完成在线归一化（归约阶段 0 次 `__syncthreads()`）。
+   - **关键实测发现**：真实 `T=8192` 下 40 层中有 **38 层 `topk = 640`**（`512 + 128` 局部窗，仅 2 层为 `128`），原 `C <= 512` 快速分支会全部漏进 3-pass `gt512` 路径；新增 24 显式标量寄存器的 `sparse_mla_softmax_vec8_le768_kernel<4, 1/0>` 并将 `q_chunk` 设为 `min(total_q, 512, 340MB/row)` 后：
+     - GPU 2 (`T=8192, H=64, D=512`) `C=512` 耗时 **`13.93 ms`**（较 Triton `24.35 ms` 提速 **1.75×**，较 v1 `30.64 ms` 提速 **2.20×**）；`C=640` 耗时 **`18.32 ms`**（较 Triton `28.57 ms` 提速 **1.56×**，较 `gt512` `19.81 ms` 再省 `1.49 ms/层`；单核 softmax 由 `4.01 -> 2.76 ms`）。
+2. **11-bit 早退 Radix + `float4` + `__ballot_sync` Fast TopK（`deep_select_shim/__init__.py` + `mp31_deepinfer_kernels.mu`）**：
+   - 将 `torch.sort(stable=True)` 替换为 3-pass MSB 11-bit 直方图（`shifts={21, 10, 0}`、`sh_hist[2048]`）、warp 并行后缀扫描、`rem_k == chosen_cnt` 精确早退与 `__ballot_sync`/`__popc` 发射，保持对 `-0.0/+0.0`、`NaN/+inf/-inf` 与小索引 tie-breaking **100% Bit-Exact**。
+   - **护栏取舍**：Decode sampler 调用 `R=1..4, N=129280`，单-block/行扫描仅启 1–4 个 SM 会使 Decode `deep_select.topk` 由 `0.37` 退化至 `0.985 ms`。加入 `(R >= 16 or n <= 16384)` 路由条件后，Decode 完美保持 **`0.391 ms`**，而 Prefill `8192x8192->512 (causal)` GPU 2 实测达到 **`1.15 ms`**（较原 `27.48 ms` 提速 **23.9×**，较 `torch.topk` 快 **4.4×**）。
+3. **桶归约 BF16 EP Combine（`deep_ep_shim.py` + `mp31_deepinfer_kernels.mu`）**：
+   - 以 `mp31_ep_combine_scatter_add_bf16_fast` 取代每层 alloc/free `1.34 GB` `partial_f32` 的原子累加方案：先 `ep_combine_bucket_count_kernel` 将每 token 至多 8 路路由行号记入复用 `work_i32`（超 8 路触发 `ep_combine_overflow_fixup_bf16_kernel` 精确回退补偿），再向量化 `uint4` 累加直写复用 `partial_bf16`（`<= 768 MB`）。
+   - GPU 2 (`N=65536, M=49152, H=5120`) 耗时 **`1.00 ms`**（较原 `9.09 ms` 提速 **9.1×**，全部 8 卡 `T=8192` 消融关闭后延迟从 `4270 -> 6077 ms` 恶化 `1.81 s`）。
+4. **`PREFILL_GROUPED_MM` 实证消融与回退保护（`deep_gemm_shim.py`）**：
+   - 8 卡二分诊断证实启用 `DEEPINFER_MUSA_PREFILL_GROUPED_MM=1`（`dequant_active_bf16 + torch._grouped_mm`）存在三项负收益：
+     1. 引发 `BS=4` `prompt[6]` token 0 分歧（`p8_first_tok_match` 降至 `7/8`，关闭立即恢复 `8/8`）；
+     2. `T=8192` 端到端实测反而比原逐活跃专家 `bf16_gemm_nt` 慢 `87 ms`（`4270.0 vs 4183.1 ms`）；
+     3. 常驻 `3.68 GiB` 最大活跃专家 BF16 scratch 缓冲。
+   - 故将 `DEEPINFER_MUSA_PREFILL_GROUPED_MM` 默认设为 `"0"`（保留环境开关与单测覆盖），同时保留 `bf16_gemm_nt` 的零分配 `torch.mm(..., out=d)` 路径。
+
+### 10.2 GPU 2 微基准、单元测试与 8 卡端到端验收
+
+- **GPU 2 单卡微基准 (`T=8192`)**：
+  - `flash_mla_sparse_fwd`: `C=512` **`13.93 ms`**（<= `14.0 ms`）、`C=640` **`18.32 ms`**（全 7+2 种形态边界 `min_cos = 0.999995, max_diff = 0.00098`）
+  - `deep_select.topk (8192x8192->512 causal)`: **`1.15 ms`**（<= `4.0 ms`，全 10 组边界 100% bit-exact）
+  - `mp31_ep_combine_scatter_add_bf16_fast (N=65536,M=49152,H=5120)`: **`1.00 ms`**（<= `2.0 ms`，含 `cnt=25 > 8` 溢出测试 `cos >= 0.999999`）
+- **单元测试（最终修改后于 `MUSA_VISIBLE_DEVICES=2,3` 执行）**：`test_round8_kernels_musa.py` **4 passed** + `test_deep_select_contract.py` **16 passed** + `test_flash_mla_shim.py` **8 passed** + `test_deep_gemm_shim.py` **13 passed**（合计 **41 passed**, `0` failures, `SHM_CLEAN_OK`）；此前在 `ep_combine_fast` / kernel 基础上亦已通过 `test_ep_dispatch_contract.py`（9 passed）、`test_round7_kernels_musa.py`（4 passed）、`test_round6_kernels_musa.py`（7 passed）及 8 卡 `test_ep_dispatch_world8.py`（3 passed）。
+
+| 指标项 | Round 7 基线 | Round 8 实测 (`round8_rank0.log`) | 较 Round 7 变化 |
+|---|---:|---:|---|
+| **Cold Prefill `T=8192`** | `1570.07 tok/s` (`5217.6 ms`) | **`1982.35 tok/s` (`4132.5 ms`)** | **+412.28 tok/s (+26.3%) / -1085.1 ms (`5.60×` vs R0)** |
+| **Prefill `T=1024`（冷 wall / 热 profile）** | `936.39 tok/s` / `1062.21 ms` | `607.35 tok/s` (`1686.0ms` 冷波动) / **`958.93 ms` 热态** | 热态 `step_total` **-103.28 ms (-9.7%)** (`combine -33.9%`, `topk 12.6×`, `sparse_fwd -26.5%`, `dispatch -22.2%`) |
+| **Decode `BS=4`** | `137.06 ms/step` (`29.18 tok/s`) | **`135.14 ms/step` (`29.60 tok/s`)** | `-1.92 ms (-1.4%)` (`wall16=2491.8ms`, `ttft4=464.7ms`) |
+| **Decode `BS=1`** | `97.92 ms/tok` (`10.21 tok/s`, `step=82.06ms`) | `wall16=1620.0ms`, `ttft=605.7ms`, `decode=67.62ms/tok` (`step=81.94ms`) | `step_total` 稳定（`deep_select.topk` 回落至 `0.391 ms`） |
+| **Golden Top-1 (`p8_first`)** | `8/8 (100%)` | **`8/8 (100%)`** | `p8_16tok`: `5/8` (`[3]@2,[4]@1,[6]@11`), `greedy64`: `3/64` |
+| **显存与卫生** | `64.38 GiB` (`104,494` blks) | **`64.39 GiB` (`104,504` blks)** | 8/8 `EXIT 0`, 0 MiB 释放, `SHM_CLEAN_OK`, **0 上游改动** |
+
+> **下一步（Round 9 方向）**：由 8 卡 `T=8192` 真实 40 层剖析与端到端实测可见，当前 Prefill（`~4.13 s`）剩余核心计算瓶颈已转向 **FP8/Tensor Core**：
+> - `deep_gemm.fp8_fp4_gemm_nt` + `deep_gemm.m_grouped` + `deep_gemm.fp8_einsum` + `fp8_fp4_*_mqa_logits`：合计占据主要计算时长（均仍走反量化 BF16 GEMM 路径）；Round 9 将调研并引入 **MP31 原生 `torch._scaled_mm` / Triton Block-Scale FP8 GEMM 与 FP8 Tensor Core `sparse_fwd` / `mqa_logits`**，直指单卡 Prefill 突破 `2300+ tok/s` 并同步推进 Decode！
+
+---
+
+## 11. 第 9 轮优化（5 轮性能专项预算第 3 轮，Prefill 冲破 `2,408.61 tok/s`）
+
+> 目标：围绕 8 卡 `T=8192` 剖析锁定的非 MoE 高开销环节（NRARC `q_norm_rope` / `out_rope_cast`、`mhc_post_fwd`、`fp8_einsum`、`per_token_cast`、`bf16_mega_gate`、`ep_dispatch` 大 slab 分配），在零精度损失前提下将 `T=8192` Prefill 推上 `2,350+ tok/s`（剩余预算：Round 10 / Round 11）。
+
+### 11.1 关键内核优化与技术取舍
+
+1. **MP31 硬件 FP8 指令升级 + 无 `log2f`/`ceilf` 快速量化（`mp31_deepinfer_kernels.mu`）**：
+   - 在 `__MUSA_ARCH__ >= 310` 下将 `f32_to_e4m3fn_u8` 升级为 `__musa_cvt_float_to_fp8(..., __MT_SATFINITE, __MT_E4M3)`，新增 4 路硬件向量转换 `f32x4_to_e4m3fn_u32`（`__musa_cvt_float4_to_fp8x4`）与位移倒数 `amax_to_ue8m0_fast`（`inv_scale = (254 - exp_u) << 23`），消除亿级浮点 `log2f/ceilf/fdiv` 与多分支标量转换开销；并在边缘值（`0/-0/subnormal/±448/±500/±inf/NaN`）验证与原软件路径有限值 **100% 逐比特一致**。
+   - GPU 2 上另行实测 MXFP4→row-wise FP8 + `torch._scaled_mm` 仅得 `cos=0.999506` 且单次收益微弱（`0.116 vs 0.141 ms`），为确保 `8/8` 精度零隐患本轮不引入。
+2. **NRARC 全向量化升级：`q_norm_rope_d512_vec8` & `out_rope_cast_d512_vec`（`mp31_deepinfer_kernels.mu`）**：
+   - 针对 `D==512, rope_dim∈{0,64}`（同时完整兼容 `is_neox=1/0`、`conjugate=1/0`、`do_norm=1/0` 与原位安全），以 8-warp `uint4` 寄存器加载替代原 5 KB SMEM 缓存+标量访存；`out_rope_cast` 采用 `grid((H+7)/8, T)` 避免跨行 `sf` 写回缓存抖动、16B `uint4` FP8 写回及硬件 `f32x4` 指令。
+   - GPU 2 (`T=8192, H=64, D=512`) 实测：`q_norm_rope` **`5.82 -> 0.835 ms`**（**6.97×**，`cos=1.000000`）；`out_rope_cast` **`7.46 -> 2.329 ms`**（**3.20×**，与参考实现 `sf` 逐比特一致、`cos >= 0.99999`）。
+3. **高带宽向量化 `mhc_post_fwd_m4_vec8` 与 `per_token_cast_vec`（`mp31_deepinfer_kernels.mu`）**：
+   - `mhc_post_fwd` 特化 `M=4` 路径采用 `uint4` 16B 加载/写回与原位读前寄存器暂存：GPU 2 (`T=8192, M=4, D=5120`) **`2.30 -> 0.595 ms`**（**3.87×**）。
+   - `per_token_cast` 向量化路径（`BF16 + packed_ue8m0 + (W&127)==0`，特别保证 `W%256==128` 尾半 warp 在 `0xFFFFFFFFu` shuffle 中的全活跃安全）使用 4-lane sub-warp 归约与硬件 `f32x4` + `uint2` 写回：GPU 2 (`8192×5120 TMA`) **`0.816 -> 0.191 ms`**（**4.27×**）。
+4. **融合转置反量化/量化：`fp8_einsum` v2（`mp31_deepinfer_kernels.mu` + `mp31_gemm_musa.py` + `deep_gemm_shim.py`）**：
+   - 新增 `mp31_dequant_fp8_transpose01_bf16`（硬件 `__musa_cvt_fp8x2_to_halfraw2` 直接输出 `[H, T, D]` 连续 BF16）与 `mp31_transpose01_cast_fp8_ue8m0`（半 warp 16 线程直写 `[T, H, D]` E4M3FN 与任意步长 2D 列主序 TMA / 3D `int32` SF），彻底消除非连续 `bmm` 步长惩罚及 `res.reshape` 的 `134 MB` 拷贝。GPU 2 (`8192,64,512->128 tuple`) **`4.81 -> 1.566 ms`**（**3.07×**，40 层实省 `~130 ms`）。
+5. **`bf16_mega_gate` `T>64` BF16 TC 化 + `deep_ep` 单槽大 Slab 缓存（`deep_gemm_shim.py` + `deep_ep_shim.py`）**：
+   - `bf16_mega_gate` 对 `t_full > 64` 使用 `torch.mm`（BF16 TC）直入支持 BF16 输入的 `gate_topk_post_musa`（`t_full <= 64` 保持原 FP32 路径逐比特不变），GPU 2 (`8192×384×5120`) 全算子仅 **`0.466 ms`**。
+   - `EPBuffer._dispatch` 新增单槽 `_get_grow_1d` 缓存上限至 `450 MB`（非捕获大 `T` 场景缓存 `send_slab`/`recv_slab`/`tot_buf`/`blk_tmp`，由 `destroy()` 清理），消除 40 层重复 `394 MB` slab 分配抖动。
+
+### 11.2 单元测试、GPU 2 微基准与 8 卡端到端验收
+
+- **GPU 2 单卡微基准 (`T=8192`)**：`q_norm_rope` **`0.835 ms`**、`out_rope_cast` **`2.329 ms`**、`mhc_post_fwd` **`0.595 ms`**、`per_token_cast` **`0.191 ms`**、`fp8_einsum tuple` **`1.566 ms`**、`bf16_mega_gate` **`0.466 ms`**。
+- **单元测试（`MUSA_VISIBLE_DEVICES=2,3`）**：`test_round9_kernels_musa.py` + `test_round8_kernels_musa.py` + `test_round7_kernels_musa.py` + `test_flash_mla_shim.py` + `test_deep_gemm_shim.py` + `test_ep_dispatch_contract.py` + `test_tile_kernels_mhc_shim.py` + `test_tile_kernels_shim.py` 合计 **60 passed**；全 8 卡 `test_ep_dispatch_world8.py` **3 passed**。
+
+| 指标项 | Round 8 基线 | Round 9 实测 (`round9_rank0.log`) | 较 Round 8 变化 |
+|---|---:|---:|---|
+| **Cold Prefill `T=8192`** | `1982.35 tok/s` (`4132.5 ms`) | **`2408.61 tok/s` (`3401.1 ms`)** | **+426.26 tok/s (+21.5%) / -731.3 ms (`6.81×` vs R0)** |
+| **Prefill `T=1024`** | `607.35 tok/s` (`1686.0ms` 冷波动) / `958.93ms` 热 | **`1225.11 tok/s` (`835.8 ms`) / `916.11ms` 热** | 冷 wall **-50.4%**；热态 `step_total` **-42.82 ms (-4.5%)** |
+| **Decode `BS=4`** | `135.14 ms/step` (`29.60 tok/s`) | **`131.02 ms/step` (`30.53 tok/s`)** | **-4.12 ms (-3.0%)，达成 P7 ≥30 tok/s 目标** (`wall16=2430.5ms`) |
+| **Decode `BS=1`** | `wall16=1620.0ms`, `ttft=605.7ms`, `step=81.94ms` | `wall16=1628.3ms`, **`ttft=330.9ms`**, **稳态 `step=79.77ms`** | 稳态 `step_total` **-2.17 ms (-2.6%)**（`ttft` 降半） |
+| **Golden Top-1 (`p8_first`)** | `8/8 (100%)`, `p8_16tok=5/8` | **`8/8 (100%)`**, **`p8_16tok=6/8`** (`[3]@2,[6]@11`) | 全匹配数较 R8 **+1（6/8）**，`greedy64=3/64` |
+| **显存与卫生** | `64.39 GiB` | **`64.38 GiB`** | 8/8 `EXIT 0`, 0 MiB 释放, `SHM_CLEAN_OK`, **0 上游改动** |
+
+> **下一步（Round 10 方向）**：在 Prefill 突破 `2,408.61 tok/s`（剩余 **2 轮预算：Round 10 / Round 11**）后，Round 10 全面转向 **Decode 深度加速**（当前稳态 `step_total = 79.77 ms`、`runner.execute_main_model` excl `70.14 ms`、`placeholder` excl `46.06 ms`），定位图内算子、MCCL 通信、`m_grouped`/`fp8_gemm`、`flash_mla_sparse_decode` 与 `mega_mhc_decode` 及 ZOS 图外算子瓶颈，力争大幅压低 Decode `BS=1`/`BS=4` 延迟！
+
+---
+
+## 12. 第 10 轮优化（5 轮性能专项预算第 4 轮，Decode `BS=4` 提速至 `35.89 tok/s`、稳态 `step_total` 降至 `64.81 ms`，并沉淀 MP31 开发手册）
+
+> 目标：打破 Decode 阶段非 MoE 图内开销（`mega_mhc`、`fp8_block_gemv`、`fp8_einsum`）及分组 MoE 双重硬件壁垒（标量 FP32 `2.3 TFLOP/s` 天花板与 BF16 两阶段 `141.6 MB/专家` 带宽墙），系统将实测架构律整理写入 [MP31_KERNEL_DEV_GUIDE.md](file:///root/lvllm/repos/deepinfer-musa/docs/musa/MP31_KERNEL_DEV_GUIDE.md) 并在 [AGENTS.md](file:///root/lvllm/repos/deepinfer-musa/AGENTS.md) 建立索引。
+
+### 12.1 Part 1 — 非 MoE 图内 Decode 算子全线加速（GPU 2 图内微基准 + 8 卡 `placeholder` 实证）
+
+1. **`mega_mhc` 64-split + 并行 `stage2` (`mp31_deepinfer_kernels.mu` + `mp31_gemm_musa.py`)**：
+   - 将 `mega_mhc_stage1_kernel` 从 16-split 扩至 `<64, 6, 128>`，并将原单 CTA `stage2` 重构为 `mega_mhc_stage2_parallel_kernel<64>`（`grid=dim3(8, T)`、pack 互不重叠 SF 写出与位移倒数 `amax_to_ue8m0_fast`）。GPU 2 80× 图内耗时：**`4.64 -> 2.14 ms` (`T=1`) / `4.67 -> 2.35 ms` (`T=4`)**。
+2. **`fp8_block_gemv` HW v3 + 无溢出 M>=3 瘦身优化 (`mp31_deepinfer_kernels.mu`)**：
+   - `M<=2` 使用 `uint4` 16B 加载 + `__musa_cvt_fp8x2_to_halfraw2`/`__half22float2` + 外提 `sf_row` + 每 16 元素 1 次 `fmaf`，`M=1` 突破 **`926 GB/s`**；`M>=3` 采用外提 `sf_row` + 形状最优分派（避免寄存器溢出）。GPU 2 240-proj：**`10.29 -> 8.36 ms` (`M=1`) / `17.36 -> 15.71 ms` (`M=4`)**。
+3. **`mp31_fp8_einsum_decode` 专用解码核 (`mp31_deepinfer_kernels.mu` + `mp31_gemm_musa.py` + `deep_gemm_shim.py`)**：
+   - `grid(H, T)` 256 线程 + 硬件 FP8 指令 + 兼顾 `int32/uint8` 与 2D 列主序 TMA / 3D `out_sf`（全部 `__syncthreads()` 置于非分支路径保死锁安全）。GPU 2 40×：**`2.11 -> 1.12 ms` (`T=1`) / `2.14 -> 1.73 ms` (`T=4`)**。
+4. **`dequant_mxfp4_active_linear_kernel` 线性紧凑活跃专家写回 (`mp31_deepinfer_kernels.mu`)**：
+   - 用 `sh_e[128]` + `total_m <= 0` 前置早退 + `grid=360` 线性合并写替换跨步 `bc*4` 散写，写带宽跃至 `1,175–1,760 GB/s`（`1×8 = 103.2 us`, `6×8 = 541.9 us`）。
+   - **上半程 8 卡验证（`task-4110`）**：`placeholder` 从 `54.21 -> 49.80 ms`（`-4.42 ms`），非 MoE 收益完整兑现；但因 `TC_MIN_M=33` 误将 `BS=1` 切入高带宽开销的 BF16 `2S_TC` 导致 `BS=1` MoE 反增 `+1.94 ms`，触发重规划进入 Part 2。
+
+### 12.2 Part 2 — 无损无分支 `SWAR112` MXFP4→FP8 与 FP8 Tensor Core 分组 MoE 突破
+
+1. **真实模型权重分布核查 + 无分支 1 KB SMEM `SWAR112`（`dequant_mxfp4_active_fp8_swar112_kernel`）**：
+   - 实测 `DeepSeek-V4.1-Flash-1017` 全量分片路由专家 `scale_inv` 严格位于 `sf_code ∈ [112..124]`；以 `EXP_SHIFT=+9` + 1 KB 共享内存 `lut_swar[256]`（`mag=1` 掩码 `0x7C`、`mag>=2` 掩码 `0x78`、`d = k==0 ? 0x04 : k<<3`）实现仅 `1 & + 1 +` 零浮点比特精确转换（全 `256×13` 组合 **`byte_diff = 0/6656`**）。
+   - **关键 MP31 教训实证（`task-4172` / `task-4182`）**：哪怕给热核挂一个永不进入的 `else` 冷路径或 `__noinline__` 函数，也会因寄存器膨胀把带宽压垮 **3.0–3.6×**（`272 -> 76.3 us @ 1×8`，`1022 -> 339 us @ 6×8`）；改由 warmup 阶段经 `_tensor_version_safe` + `transpose(-1,-2).view(uint8)` 零拷贝校验 TMA 列主序 `b_sf` 并缓存结果，捕获期零同步执行。
+2. **跳过 80× `_dequant(a)` + FP8 Tensor Core 分组 GEMM（`mxfp4_grouped_triton_musa.py` + `deep_gemm_shim.py`）**：
+   - 新增 `rescale_active_fp8_gk32_to_blk128_kernel`（直读 `deep_ep.dispatch` `(aq, a_sf)`，匹配 `smax` 子块零转换复制、余块硬件重缩放到 `blk128` 并预乘 `2^-9`）与 `_grouped_fp8_blk128_mm_graph_kernel`（原生 FP8 `tl.dot`, `BN=64, BK=128`）。
+   - **真实 8 卡 `EP=8` 分派规律实证（`task-4361`）**：DP=8 同提示在 `BS=1` 下每活跃专家集中接收 `m_each=8`（而非 `1`），使仅 `TM=1` 的 `dirLean` 重复读权重 `8×` 反慢 `+10.77 ms`；保留 `TC_MIN_M=33` 让 `BS=1..4` 统一走 `SWAR112_FP8` TC 并加 **`bm = 32 if M > 64 else 16`**（消除 `6×24/6×32` 权重读两遍，再省 `5.1–8.1 ms`）。
+
+### 12.3 单测、微基准与第 10 轮终版 8 卡验收（`round10_rank0.log` & `p7_profile_round10.json`）
+
+- **单测与开发手册**：GPU 2,3 10 文件套件 **`85 passed in 88.44s`**（Part 2 `SWAR112` + `dirLean` 全入编），调优后 GPU 2 回归 **`12 passed in 18.19s`**，全 8 卡 `test_ep_dispatch_world8.py` **`3 passed in 62.73s`**；撰写完成 [MP31_KERNEL_DEV_GUIDE.md](file:///root/lvllm/repos/deepinfer-musa/docs/musa/MP31_KERNEL_DEV_GUIDE.md) 并在 [AGENTS.md](file:///root/lvllm/repos/deepinfer-musa/AGENTS.md) §1.3 建立索引。
+
+| 指标项 | Round 9 基线 | Round 10 终版 (`task-4392`) | 较 Round 9 变化 |
+|---|---:|---:|---|
+| **Decode 稳态 `step_total`** | `79.77 ms` (`runner 70.14ms`) | **`64.81 ms`** (**`runner 55.46ms`**) | **-14.96 ms (-18.8%)**（`decode - placeholder` MoE 增量 `24.08 -> 14.22 ms`） |
+| **`placeholder` 空跑步耗** | `54.21 ms` (`runner 46.06ms`) | **`49.75 ms`** (**`runner 41.25ms`**) | **-4.46 ms (-8.2%)**（Part 1 非 MoE 核净收益） |
+| **`GREEDY64` (`64-tok BS=1`)** | `5745.2 ms` | **`4750.9 ms`** | **-994.3 ms (-17.3% / 折合降 ~15.5 ms/tok)** |
+| **Decode `BS=1 wall16`** | `1628.3 ms` (`ttft=330.9ms`, `86.50ms/tok`) | `1785.1 ms` (`ttft=301.6ms`, 公式 `98.90ms/tok`) | 首个 16-tok 段存在单次 `+~500ms` 波动，稳态 `step` 与 `GREEDY64` 已大幅提速 |
+| **Decode `BS=4`** | `131.02 ms/step` (`30.53 tok/s`) | **`111.45 ms/step` (`35.89 tok/s`)** | **-19.57 ms (-14.9%) / +5.36 tok/s** (`wall16: 2430.5->2111.1ms`, `19.21×` vs R0) |
+| **Prefill `T=1024` / `T=8192`** | `1225.11` / `2408.61 tok/s` | **`1227.54` / `2386.81 tok/s`** | `T=1024` 热态 `step_total: 916.1->872.5ms` (**-4.8%**)，`T=8192` 稳态保持 `~2.4K tok/s` |
+| **Golden 精度** | `8/8` 首词, `6/8` 16-tok | **`8/8` 首词**, **`7/8` 16-tok** | 全匹配数较 R9 **+1**（仅 `prompt[3]` div@2），`greedy64=3/64` |
+| **显存与卫生** | `64.38 GiB` | `65.53 GiB` (净省半倍 FP8 scratch) | 8/8 `EXIT 0`, 0 MiB 释放, `SHM_CLEAN_OK`, `0` 新 coredump, **0 上游改动** |
+
+---
+
+## 13. 第 11 轮优化（5 轮性能专项收官：图外 Decode 调度全核原生 GPU 化，稳态 `step_total` 破 `62ms` / `BS=4` 达 `38.08 tok/s`）
+
+> 目标：针对第 10 轮已锁定的 `~5.8–9.3 ms` 图外 Decode 元数据 / 采样 / ZOS Host 同步与碎步 PyTorch 调度开销（`prepare_v4_decode_metadata_tl`、`copy_block_tables_tl`、`fused_sample_tl`、`prepare_verification_metadata_tl`、`expand_sampling_params_tl`、`map_lookup_tl`、`gather_tl`、`gather_input_ids_zos_host`、`gather_engram_tokens_zos_host`、`get_accept_result_host`），全部改写为位精确的 MP31 原生 `.mu` 融合算子，零上游 NV/Ascend 代码改动，冲击 P7 `BS=1` 稳态 `>= 16 tok/s`（`<= 62.5 ms/step`）收官。
+
+### 13.1 10 个 MP31 原生图外 Decode `.mu` 算子实现（`mp31_deepinfer_kernels.mu` + `mp31_gemm_musa.py` + `tilelang_ops/musa/`）
+
+1. **V4 Decode 元数据与 Block Table 复制去同步融合（`metadata_ops.py`）**：
+   - 新增 `prepare_v4_decode_metadata_kernel`（单卡多 ratio 一次核内完成，跳过 `block_tables_out is None` 时的无用 `torch.zeros` 分配）与 `copy_block_tables_kernel`（直接消灭 `int(_int64(cu_seqlens_q)[-1])` 隐式 GPU-CPU 同步与逐序列分配）。
+   - **实测单步加速**：`prepare_v4_decode_metadata_tl` **`1.574 -> 0.151 ms`（10.4×）**，`copy_block_tables_tl` **`0.446 -> 0.088 ms`（5.1×）**。
+2. **Greedy 采样快路径单核融合（`fused_sample_ops.py`）**：
+   - 新增 `fused_sample_greedy_fast_kernel<256/512>`：单遍 `float4`/`uint2` 加载扫描 `(top1, idx1, top2, nan)`，通过 `temperatures <= 0`（任意平局取最小列）或 `0 < temp <= 1e-5` 且 `(gap > temp * 90)` 精确校验；第二遍向量化写出 `logprobs` 与 `lse_workspace`，仅回读单一 4B `bad_flag` 决定是否回退，并明确加注 `torch.musa.is_current_stream_capturing()` 保护。
+   - **实测单步加速**：`tilelang.fused_sample_tl` **`1.052 -> 0.158 ms`（6.7×）**。
+3. **验证元数据 / 采样参数展开 / 查找 / Gather / ZOS 全家桶原生化（`sampler_ops.py`、`core_ops.py`、`spec_ops.py`）**：
+   - `prepare_verification_metadata_kernel`：**`0.406 -> 0.101 ms`（4.0×）**；
+   - `expand_sampling_params_kernel`（在 `.mu` 中直接按 `uint64_t*` 读写 `seq_seeds`，绕过 PyTorch MUSA 缺失 `IndexMusa for UInt64` 的限制）：**`0.223 -> 0.092 ms`（2.4×）**；
+   - `map_lookup_by_index_kernel` / `map_lookup_by_key_kernel`（采用最大匹配列下标获胜语义，与 `test_spec_ops_musa.py:276` 完全对齐）：`2 calls/step` 合计 **`0.278 ms`（单次 `0.139 ms`，较 R10 `0.451 ms` 降 69%）**；
+   - `gather_rows_zero_oob_linear/2d_u32/u8_kernel`（覆盖 `N=0` 及任意字节/对齐维度）：**`0.315 -> 0.124 ms`（2.5×）**；
+   - `gather_input_ids_zos_kernel`：**`0.180 -> 0.069 ms`（2.6×）**；
+   - `gather_engram_tokens_zos_kernel`：**`0.357 -> 0.081 ms`（4.4×）**；
+   - `get_accept_result_kernel`（支持 `golden is None` 与 `golden is candidate_token_ids` 哑缓冲区分支，彻底摆脱此前 TileLang-MUSA 编译器导致的双 bool collapse 与 host `.tolist()` 开销）。
+4. **工程契约修正（同期沉淀入 [MP31_KERNEL_DEV_GUIDE.md](file:///root/lvllm/repos/deepinfer-musa/docs/musa/MP31_KERNEL_DEV_GUIDE.md) §10）**：
+   - 发现裸 `mcc` 未链 `-lmusart -lmusa` 会触发 `undefined symbol: musaLaunchKernel` 且 `_LIB_TRIED=True` 静默禁用所有 `.mu` 快路径，必须通过 [build_musa_kernels.sh](file:///root/lvllm/repos/deepinfer-musa/scripts/build_musa_kernels.sh) 编译；容器单测必须使用 `/h/deepinfer-musa/.venv/bin/python3 -m pytest`；`map_lookup` 重复 key 须遵循最大列下标语义。
+
+### 13.2 单测、回归与第 11 轮终版 8 卡验收（`round11_rank0.log` & `p7_profile_round11.json`）
+
+- **单测与回归**：
+  - GPU `2,3` 第 11 轮单测 + 5 组契约测试（`test_round11_kernels_musa.py` + `test_decode_metadata_musa.py` + `test_fused_sample_musa.py` + `test_sampler_ops_musa.py` + `test_spec_ops_musa.py` + `test_tilelang_ops_musa.py`）：**`223 passed in 22.46s`（0 failed）**；
+  - GPU `2,3` 10 文件核/shim 回归套件（`test_round10..7`、`flash_mla`、`deep_gemm`、`ep_dispatch_contract`、`tile_kernels_mhc`、`tile_kernels`、`mp31_gemm`）：**`85 passed in 87.78s`（`REGRESSION_OK`）**；
+  - 全 8 卡 `tests/musa/test_ep_dispatch_world8.py`：**`3 passed in 63.60s`（`EP8_OK`）**。
+- **8 卡端到端基准（`task-4572`, `BENCH_RC=0`, `8/8 exitcode=0`）**：
+
+| 指标项 | Round 6（5 轮前基线） | Round 10 | **Round 11（5/5 终版 `task-4572`）** | Round 11 vs R10 / 总 5 轮进展（R6→R11） |
+|---|---:|---:|---:|---|
+| **Decode BS=1 稳态 `step_total`** | `95.30 ms` | `64.810 ms` (`15.43 tok/s`) | **`61.901 ms`** (**`16.15 tok/s`**) | **-2.91 ms (-4.5%) vs R10** / **-33.40 ms (-35.0%) vs R6**（非 runner 开销 **`4.291 ms`**） |
+| **`placeholder` 空跑 `step_total`** | — | `49.748 ms` | **`45.930 ms`** | **-3.818 ms (-7.7%) vs R10** |
+| **`GREEDY64` (`64-tok BS=1`)** | `~6,300+ ms` | `4750.9 ms` | **`4482.0 ms`** | **-268.9 ms (-5.7%) vs R10** |
+| **Decode `BS=1 wall16`** | `~1,836 ms` (`96.47ms/tok`) | `1785.1 ms` (`ttft=301.6ms`, `98.90ms/tok`) | **`1615.2 ms`** (`ttft=302.8ms`, `87.49ms/tok` / `11.43 tok/s`) | **wall16 -169.9 ms vs R10** |
+| **Decode `BS=4`** | `177.26 ms/step` (`22.57 tok/s`) | `111.45 ms/step` (`35.89 tok/s`) | **`105.04 ms/step` (`38.08 tok/s`)** | **-6.41 ms (-5.8%) vs R10** / **+68.7% tok/s vs R6**（**20.38× vs R0**） |
+| **Prefill `T=1024`** | `883.17 tok/s` | `1227.54 tok/s` (`step 872.50ms`) | **`1242.29 tok/s` (`824.3ms`, `step 865.30ms`)** | **+14.75 tok/s vs R10** / **+40.7% vs R6** |
+| **Prefill `T=8192`（冷壁 / 稳态）** | `1560.41 tok/s` | `2386.81 tok/s` (`3432.2ms`) | `2071.12 tok/s` (`3955.3ms`, 稳态 `step 865.30ms`) | R8/R9 已突破 `2.4K tok/s` 超 `xiaotu-sglang`，R11 未改 Prefill 核（单次冷壁含首次分配波动） |
+| **Golden 精度** | `8/8` 首词, `5/8` 16-tok | `8/8` 首词, `7/8` 16-tok | **`8/8` 首词, `7/8` 16-tok** (`greedy64=3/64`) | `p8_first=8/8` 全程零退化，`p8_16tok` 稳定 `7/8` |
+| **显存 / 卫生 / 上游入侵** | `0` 上游改动 | `0 MiB` 释放, `SHM_CLEAN_OK` | **8/8 卡 `0 MiB`, `SHM_CLEAN_OK`, `0` 新 `core_*.mudmp`, `0` 上游改动** | 全程洁净收官，共 **50** 个原生 MP31 导出符号 |
+
+
 

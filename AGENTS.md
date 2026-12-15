@@ -36,6 +36,10 @@
 - `repos/xiaotu-sglang/dev-docs/MUSA_PERF_PITFALLS.md`（506 行，⭐）：MUSA/torch_musa/Triton-MUSA 的坑清单，
   含 `tl.dot` fp8 慢 100–500×、逐 token Python 循环、`.item()` 排空流水线、捕获期不支持分配、
   零分配图捕获 PoC（2.90×）、`num_stages≥3` 条件性 IMA 等。**遇到"厂家算子不对劲"先查它**，新发现补进去。
+- `docs/musa/MP31_KERNEL_DEV_GUIDE.md`（⭐，本项目实测手册）：MTT S5000（`mp_31`）算子架构与性能调优开发手册，
+  汇总 Rounds 7–10 全量实测结论：标量 FP32 `2.3 TFLOP/s` 天花板、冷分支/`__noinline__` 膨胀 3.6× 陷阱、
+  `SWAR112` 无损 MXFP4→FP8（`EXP_SHIFT=+9` 解锁 365 TFLOPS FP8 TC）、MoE BS1(`dirLean`) vs BS4(`SWAR112`) 分派阈值、
+  硬件转换 vs SMEM LUT、内存合并与 grid 形状、寄存器溢出悬崖、Triton-MUSA 坑及 `__syncthreads()` 死锁红线。
 - `repos/vllm-xiaotu-moe`：vLLM 的 MUSA 开发线。
 
 ## 2. 移植纪律（在 workspace 纪律之上的项目特有条款）

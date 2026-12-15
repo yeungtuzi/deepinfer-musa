@@ -95,6 +95,50 @@ def prepare_v4_decode_metadata_tl(
         slot_mapping_store_ca: torch.Tensor,
         block_tables_out: torch.Tensor | None = None,  # CUDA export has no table arg; optional here, like the ref
     ) -> None:
+        from deepinfer.musa_ops.kernels.mp31_gemm_musa import copy_block_tables_musa, prepare_v4_decode_metadata_musa
+
+        if prepare_v4_decode_metadata_musa(
+            seqlens_q,
+            seqlens_k,
+            cu_seqlens_q,
+            block_tables_in,
+            block_tables_offsets,
+            state_block_idx_in,
+            is_placeholder,
+            positions,
+            valid_token_mask,
+            gate_force_random,
+            fix_routing_mask,
+            context_lens,
+            klen,
+            kv_ca_index_offset_len,
+            kv_swa_index_offset_len,
+            slot_mapping_store_swa,
+            query_indices,
+            state_block_idx_out,
+            positions_c,
+            slot_mapping_store_ca,
+            max_seqlen_q=max_seqlen_q,
+            max_num_blocks=max_num_blocks,
+            window_size=window_size,
+            swa_block_size=swa_block_size,
+            block_size=block_size,
+            ca_ratios=ca_ratios,
+            dense_ratios=dense_ratios,
+            sparse_ratios=sparse_ratios,
+            force_load_balance=force_load_balance,
+        ):
+            if block_tables_out is None or copy_block_tables_musa(
+                seqlens_q,
+                cu_seqlens_q,
+                block_tables_in,
+                block_tables_offsets,
+                block_tables_out,
+                max_seqlen_q,
+                max_num_blocks,
+            ):
+                return
+
         # Arg order of the CUDA ``_prepare_v4_decode_metadata`` prim_func (:88-113): outputs start at
         # ``positions``; ``block_tables_out`` is not a kernel argument (see copy_block_tables_tl), so the
         # optional 21st argument is only forwarded when the caller already runs the ref path (tests).
@@ -158,6 +202,20 @@ def copy_block_tables_tl(max_seqlen_q: int, max_num_blocks: int, BLOCK_SIZE: int
         block_tables_out: torch.Tensor,
     ) -> None:
         n_seq = seqlens_q.shape[0]
+        if n_seq == 0 or block_tables_out.shape[0] == 0:
+            return
+        from deepinfer.musa_ops.kernels.mp31_gemm_musa import copy_block_tables_musa
+
+        if copy_block_tables_musa(
+            seqlens_q,
+            cu_seqlens_q,
+            block_tables_in,
+            block_tables_offsets,
+            block_tables_out,
+            max_seqlen_q,
+            max_num_blocks,
+        ):
+            return
         total_q = int(_int64(cu_seqlens_q)[-1]) if n_seq else 0  # token count, not the sequence count
         if n_seq == 0 or total_q == 0:
             return

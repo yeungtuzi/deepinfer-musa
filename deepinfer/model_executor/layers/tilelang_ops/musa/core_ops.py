@@ -18,6 +18,10 @@ def gather_tl(
     def _gather(x: torch.Tensor, index: torch.Tensor, y: torch.Tensor) -> None:
         if index.numel() == 0:
             return
+        from deepinfer.musa_ops.kernels.mp31_gemm_musa import gather_rows_zero_oob_musa
+
+        if gather_rows_zero_oob_musa(x, index, y):
+            return
         n = x.shape[0]
         if n == 0:
             y.zero_()

@@ -1,0 +1,178 @@
+# MTT S5000 (`mp_31`) Kernel 开发与性能调优手册
+
+> 本文档整理自 `deepinfer-musa` 在 MTT S5000（`mp_31`，60 SMs，8 卡 `EP=8`）上跑通并深度调优 `DeepSeek-V4.1-Flash-1017`（Rounds 7–10）期间的**一线实测数据、硬件规律与踩坑经验**。所有性能数字与结论均经 GPU 2 微基准或 8 卡全量基准实测验证。
+
+---
+
+## 1. MP31 硬件 Roofline 基线与工具链现状
+
+| 维度 | 实测基线 / 约束 | 工程含义 |
+|---|---|---|
+| SM 数量 | **60 SMs** | `grid <= 60` 在大工作集时刚好吃满；过小会欠饱和，过大且含空 CTA 会拉高发射税 |
+| 标量 FP32 ALU 天花板 | **~2.1–2.3 TFLOP/s** | 任何标量逐元素/GEMV 循环只要落回 FP32 `fmaf` 密集计算，无论怎么调 unroll 都卡死在 ~2.3 TFLOP/s |
+| 合并 HBM 带宽（写） | **~956–1,760 GB/s** | 线性连续 `uint4`（16B）读写可稳定跑出 950–1,760 GB/s；跨步/散写一旦超出 L2 立即坍塌 4–5× |
+| BF16 Tensor Core（`tl.dot`） | **~173 TFLOPS** | 中等批量（`BS >= 4`）下可突破标量 FP32 天花板 |
+| FP8 Tensor Core（`tl.dot` E4M3FN） | **~365 TFLOPS**（实测分组 GEMM 较 BF16 快 **2.1–2.8×**） | 带宽减半 + 双倍算力，是突破 MoE / GEMM Decode & Prefill 墙的核心引擎 |
+| `tilelang` 0.1.15 状态 | **无 MUSA 后端**（`docs/musa/PROBE_TILELANG_MUSA.md`） | 不可用于 `mp_31` 编译融合算子；自定义融合算子必须使用 **原生 `.mu` (`mcc`) + Triton-MUSA** |
+
+---
+
+## 2. 硬件铁律 1：标量 FP32 天花板（`2.3 TFLOP/s`）与 HBM 破局
+
+1. **Grouped MXFP4 GEMV (`m_grouped_mxfp4_lean`) 天花板**：
+   - 实测在 `1×8 / 2×8 / 3×8 / 6×8 / 6×32` 上，`lean` 全部死死锁在 **`~2.32 TFLOP/s`**，因为每权重元素都要走 FP4 ALU 点积。
+2. **Dense FP8 GEMV (`M=1`) 破局（`uint4` + hoist `sf_row` + 1 次 `fmaf/16 elems`）**：
+   - 将内循环从逐元素/多 `fmaf` 改为 `uint4` 16B 加载 + `__musa_cvt_fp8x2_to_halfraw2` + `__half22float2` + row 维度 `sf_row` 指针外提（每 16 元素只做一次 `fmaf(d, sc)`），实测 `M=1` 突破至 **`926 GB/s`**（`wo` 从 `69.2 us` 降至 `45.3 us`；240 次投影合计 `10.29 -> 8.36 ms`）。
+   - **不要盲目给 `M >= 4` 上大向量寄存器展开**（见 §6 寄存器溢出悬崖）：`M=1..2` 用 `uint4` 双路/k-split，`M >= 3` 保持瘦身 `uint2` + 单 `wf[8]`。
+
+---
+
+## 3. 硬件铁律 2：冷分支与 `__noinline__` 寄存器膨胀悬崖（3.6× 慢！）
+
+**实测事故（`task-4172` / `task-4182`，`dequant_mxfp4_active_fp8` 48 专家 `gu+dn` 微基准）**：
+
+| 核函数写法 | `n_act=1` | `n_act=2` | `n_act=6` | 有效带宽 | 说明 |
+|---|---:|---:|---:|---:|---|
+| `V0_inl`（`if sf in [113..124] SWAR else inline pack_fp8x4_hw`） | `271.6 us` | `430.8 us` | `1022.5 us` | `199–317 GB/s` | **运行时 `else` 一次都没进**，仍慢 3.6×！ |
+| `V2_noinl`（冷路径抽成 `__noinline__` 函数） | `272.9 us` | `430.1 us` | `1015.1 us` | `198–319 GB/s` | ABI 栈帧保存/寄存器保留导致几乎同幅度慢！ |
+| `V3_f2hw`（`float2 lut + pack_fp8x4_hw`） | `358.2 us` | `640.7 us` | `1710.4 us` | `151–189 GB/s` | 大量逐字节浮点打包受硬件指令吞吐瓶颈限制 |
+| `V5_pureint_else`（纯整数 `else`，无浮点/无 `hw cvt`） | — | — | `+113 us` 额外开销 | — | 比无分支版本在 `6×8` 多花 `113 us` |
+| **`V1_noelse`（纯净无分支 1 KB SMEM SWAR）** | **`76.3 us`** | **`132.8 us`** | **`339.0 us`** | **`708–956 GB/s`** | **极速且比写 2× 字节的 BF16 (`545.4 us`) 快 1.6×** |
+
+### 工程准则
+- `mcc` 对核函数内**最坏控制流路径**全局分配寄存器并禁用部分指令调度优化。在带宽敏感的热核里，**绝不能保留重型 `else` 回退分支或 `__noinline__` 调用**（哪怕通过 `__builtin_expect` 标记永不命中也不行）。
+- **正确范式**：在 **eager / Graph warmup 阶段（`capturing == False`）** 对静态权重张量做一次范围校验并借助 `weakref + data_ptr + _version` 缓存；运行时热点 `.mu` 核函数保持**100% 无分支快速路径**，越界情况在 Python 调度层直接回退到通用 BF16 2S-TC 核。
+
+---
+
+## 4. 无损 MXFP4 → FP8 E4M3FN SWAR 位移与双倍 Tensor Core 突破
+
+### 4.1 数学原理（100% 比特精确，零误差）
+- 检查 `DeepSeek-V4.1-Flash-1017` 全量 48 个 safetensors 分片确认：全部路由专家权重 `scale_inv` (`UE8M0`) 严格落在 **`sf_code ∈ [112..124]`**（即 `2^-15 .. 2^-3`）。
+- 统一左移 **`EXP_SHIFT = +9`（即权重放大 `2^9` 倍）**，并在激活 `blk128` 块缩放因子中预乘 `w_inv_scale = 2^-9` 抵消：
+  - `FP4 (E2M1)` 尾数集为 `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`；
+  - 乘以 `2^(sf_code - 127 + 9)` 后，所有非零值指数恰好落在 E4M3FN 合法区间 `[2^-6 .. 2^8]`：
+    - 当 `k = sf_code - 112 >= 1`（`sf ∈ [113..124]`）：连同 `mag=1 (0.5)` 在内的全部数值都是 E4M3FN **正规数**，高 4 位指数只差 `k << 3`；
+    - 当 `k == 0`（`sf == 112`）：仅 `mag=1`（`0.5 * 2^-6 = 2^-7`）落入 E4M3FN **最大亚正规数 `0x04`**，其余 `mag >= 2` 仍为正规数。
+- 因此用 **1 KB 共享内存 `uint32_t lut_swar[256]`**（低 16 位存两个半字节的 `base112` 字节，高 16 位存掩码 `mag==0 -> 0x00`, `mag==1 -> 0x7C`, `mag>=2 -> 0x78`），令 `d = (k == 0) ? 0x04u : (k << 3)`、`d2 = d | (d << 8)`：
+  ```cpp
+  fp8x2 = (e & 0xFFFFu) + (d2 & (e >> 16));
+  ```
+  仅 **1 次 `&` + 1 次 `+`** 即同时转换 2 个权重元素，经全字节覆盖实测（`256 × 13` 组合）：**`byte_diff = 0 / 6656`（100% 比特无损）**，且显存写出流量与 Tensor Core 权重带宽相比 BF16 **直接减半（70.8 → 35.4 MB/专家）**。
+
+### 4.2 跳过 80× `_dequant(a)`：直通 FP8 `gk32 → blk128` 重缩放
+- `deep_ep.dispatch` 已直接产出 `(aq, asf_i32)`（`gk=32` 的 packed `UE8M0`）。
+- 旧路径先调 `_dequant(a)` 还原 BF16 再送计算，每步白白多出 80 次独立核启动与中间 BF16 读写。
+- `rescale_active_fp8_gk32_to_blk128_kernel` 每 warp 处理一个 `128` 元素块（1 次 `int32` 读取全部 4 个 `ue8m0` 子块缩放），找 `smax = max(sc4[0..3])`：
+  - 与 `smax` 相等的子块**零计算直接原样拷贝**；
+  - 其余子块用 `__musa_cvt_fp8x2_to_halfraw2` + `__half22float2` 乘 `2^(sc - smax)` 再通过硬件 `f32x4_to_e4m3fn_u32` 重打包；
+  - 单步耗时仅 **~20 us**，且端到端 `SWAR112_FP8` 精度达 **`cos = 0.999998`**。
+
+### 4.3 MoE 双路径硬件分派律（`BS=1` vs `BS=4` vs `Prefill`，含真实 `EP=8` 负载陷阱）
+在 GPU 2 与 8 卡真实 `EP=8 / DP=8` Decode 负载下测得以下关键分化（`gu+dn` 合计）：
+
+1. **真实 `BS=1 (DP=8)` 并非 `m_each=1`，而是 `m_each=8`（同一提示跨 8 卡命中同一群专家）！**
+   - `dirLean` (`m_grouped_mxfp4_lean_kernel<1, 1>`) 仅支持 `TM=1`；当每个活跃专家 `m_each=1..2` 时只需 `90–145 us`，但遇到真实 `DP=8` 导致 `m_each=8` 时，权重被迫重复读取 **8 遍**，8 卡 `decode - placeholder` 反升 **`+10.77 ms`**（`24.08 -> 34.85 ms`，拖慢 `BS=1` 至 `100.52 ms`）！
+   - 相比之下，`SWAR112_FP8` 每专家权重只读 1 遍并在 Tensor Core 上共享复用：`1×8 / 2×8 / 3×8` 仅 **`201 / 278 / 357 us`**（40 层 **`8.0 / 11.1 / 14.3 ms`**），远胜 `2S_BF16`（`324 / 464 / 597 us`）和 `dirLean`！
+2. **`BS=4` 热点专家 `m_each=24..32` 时，必须切换 `BM=32` 避免权重读两遍**：
+   - `BS=1`（`M <= 64`）保持 **`BM=16`** 最快（`1×8 = 201 vs 215 us`）；
+   - `BS=4`（`M > 64`, `M_max=192`）切换 **`BM=32`** 后，`6×24 / 6×32` 从 `735 / 814 us` 降至 **`609 / 613 us`**（40 层再省 **`5.1–8.1 ms`**），同时仅需半倍权重 scratch（`1.05 GiB` vs `2.11 GiB`）。
+3. **TMA 列主序 `b_sf` 额外代价极微**：在 `n_act = 1/2/6/12` 上，真实 TMA 列主序 `b_sf`（`stride(1)=1, stride(2)=4608`）相对行主序仅差 `-0.4 / +2.1 / +12.9 / +32.0 us`。
+
+| 场景（真实 8 卡 `EP=8` 负载） | `2S_BF16` | `SWAR112_FP8 (BM=16)` | `SWAR112_FP8 (BM=32)` | 默认决策 (`TC_MIN_M=33`) |
+|---|---:|---:|---:|---|
+| **`BS=1` (`1×8 ~ 3×8`, `aq_rows=48`)** | `324–597 us` | **`201–357 us`** | `215–367 us` | **`SWAR112_FP8 (BM=16)`**（`dirLean` 默认关，仅按需开） |
+| **`BS=4` 均衡 (`6×8 ~ 6×16`, `aq_rows=192`)** | `945–949 us` | `553–558 us` | `592–597 us` | **`SWAR112_FP8 (BM=32)`**（全场景无劣于 `2S_BF16`） |
+| **`BS=4` 热点 (`6×24 ~ 6×32`, `aq_rows=192`)** | `973–979 us` | `735–814 us` | **`609–613 us`** | **`SWAR112_FP8 (BM=32)`**（较 `BM=16` 再省 `5.1–8.1 ms`） |
+| **大 Prefill (`aq_rows > 256`, eager)** | — | — | — | 走现有 `muBLAS` / `bf16_gemm_nt`（`T=8192` ~`2,400 tok/s`） |
+
+---
+
+## 5. 转换原语选型对照（硬件指令 vs SMEM LUT vs 分支 ALU）
+
+| 操作 | 最优实现 | 反面教材（已实测淘汰） | 原因 |
+|---|---|---|---|
+| FP8 → FP32 解码 | **硬件 `__musa_cvt_fp8x2_to_halfraw2` + `__half22float2`** | 256 项 SMEM `lut_e4m3[256]` | SMEM 随机查表存在 bank conflict，不如硬件双字直转 |
+| 小批量 FP32 → FP8 打包 | **硬件 `__musa_cvt_float4_to_fp8x4(..., __MT_SATFINITE, __MT_E4M3)`** | 软件 `f32_to_e4m3fn_u8` 分支转换 | 与软件 E4M3FN 比特一致，且单指令 4 路打包快 4× |
+| 权重级海量 FP4 → FP8 | **1 KB SMEM SWAR `lut_swar[256]`** | ① `float2 lut + pack_fp8x4_hw`（仅 `151–189 GB/s`）；② `8 KB lut16[16][256]`（SMEM 占满降占用率 + `70 us` 初始化税） | 权重级解量化是纯粹整数字节重映射，SWAR 避开浮点/HW 打包管线拥堵 |
+| FP4 → FP32 LUT（`lean` GEMV / BF16 解量化） | **2 KB SMEM `float2 lut[256]`** | 标量分支 ALU `fp4_val_init(nib)`（含 `?:`） | SMEM LUT 比分支 ALU **快 5×** |
+
+---
+
+## 6. 内存合并、Grid 几何与零负载早退（60 SMs 准则）
+
+1. **连续线性 block 写 vs Warp 按行跨步散写**：
+   - `dequant_mxfp4_active_linear_kernel` 采用活跃专家压缩 `sh_e[128]` + 1D 线性块遍历 `gblk = bid*256 + tid`（`grid=360, block=256`），保证线程间 `uint4` 写相邻地址合并写入，实测 **`1,175–1,760 GB/s`**；
+   - 按 warp 分配行的跨步 `bc*4` 写模式在工作集超过 L2 后性能**坍塌 4.6×**（`1×8 = 143 us -> 6×8 = 2,544 us`）。
+2. **禁止发射海量空 CTA**：
+   - `grid((N+3)/4, E=48)` 发射 ~55k 个 CTA 扫 48 专家，仅空 CTA 调度退场开销就达 **`683 us`**；
+   - `grid(60, 48)`（每专家固定 60 CTA）在 1 个活跃专家时仅用上部分 SM；先用 `tid==0` 压缩活跃专家列表进 `sh_e[]`，再用 `grid=360` 线性切分所有活跃块，将 `1×8` 从 `393 us` 降至 **`76–103 us`**。
+3. **`total_m <= 0` 早退必须在 SMEM LUT 初始化之前**：
+   - `dequant_mxfp4_active` 若先初始化 `256`/`2048` 字节 LUT 再判 `n_act == 0`，每次空专家组调用都会白花 `~70 us`；先读 `__ldg(psum_i32 + E - 1)` 判 `<= 0` 直接 `return`，`0×0` 仅 **`~5 us`**。
+4. **小 T（`T=1..4`）并行度不足要加大 `stage1/stage2` split**：
+   - `mega_mhc` 原 `16` split + `1`-CTA `stage2` 在 80 层耗时 `4.64 ms`；扩到 **`64`-split + `dim3(8, T)` pack 互不重叠并行 `stage2`** 后降至 **`2.14 ms`**（**-2.50 ms**）。
+5. **Triton 持久化固定 CTA Grid 慎用**：
+   - `grid=240` 持久循环面对 432 个 tile 会产生 **2 wave 尾波量化**（`561 us`），不如让 Triton 按 `(cdiv(N, 64), E)` 动态发射并靠 `if end <= start: return` 秒退（`439 us` / FP8 下 `76–207 us`）。
+
+---
+
+## 7. 寄存器压力与本地内存溢出悬崖（4×–15× 崩盘）
+
+MP31 每个线程的可用物理寄存器极其宝贵，一旦超限编译器会悄无声息地把数组溢出到 Local Memory（HBM/L2）：
+- 已实测踩坑案例：
+  - `M=4` FP8 GEMV 同时在寄存器缓存 `x0[4], x1[4]` + `wf0[8], wf1[8]` + `acc[4][2]`；
+  - `lean8`（`TM=8` 标量 MXFP4 GEMV，手持 `acc[8]` + 权重）；
+  - `fast4`（`RN=2, TM=4`）；
+  以上全部触发 **4× 至 15×** 断崖式减速！
+- **法则**：`M >= 3` GEMV 内循环坚持“瘦寄存器”设计（单组 `uint2` + 单组 `wf[8]` + 外提 `sf_row`，绝不堆叠 `float d[4]`），把寄存器压力让位于 M>=3 的 Tensor Core 路径。
+
+---
+
+## 8. Triton-MUSA 专属陷阱清单
+
+1. **Triton 内手写软解量化（FP4 / FP8）+ `tl.dot` 慢 2–2.5×**：不要在 Triton `for bk` 循环里对每个元素手写 bit unpack + float rescale 再喂 `tl.dot`；正确架构是 **`.mu` 线性前置解量化（1,000+ GB/s）+ 原生 BF16/FP8 `tl.dot`**。
+2. **`BK=128` 配 `tl.reshape(..., 2) -> tl.split` 在 Triton-MUSA 会触发布局损坏（输出精度错乱）**，已实测仅在 `BK=64`（若使用 `tl.split`）稳妥，或优先走原生 `.mu` + `FP8 tl.dot`（`BK=128` 无需 `tl.split`）。
+3. **`int32` 右移符号扩展 `NaN` 陷阱**：打包的 `UE8M0` scale 用 `int32` 加载时，一旦某字节 `>= 128`，Triton 默认算术右移 `>> 24` 会产生 `0xFF...`，解释成浮点数变成 `inf/NaN`！**右移前必须先 `.to(tl.uint32)`**。
+4. **`num_stages >= 3` 条件性 IMA**：保持 `num_stages` 为 `1` 或 `2`（已验证 `num_stages=2` 在 `_grouped_fp8_blk128_mm_graph_kernel` 下稳定且高精度）。
+
+---
+
+## 9. MUSA 内核安全、图捕获与构建纪律（红线清单）
+
+1. **⛔ 严禁将 `__syncthreads()` 放入分支条件内**（如 `if (tid < 128) { ... __syncthreads(); }`）：
+   - MP31 上会造成永久 GPU 死锁/挂起（直到 520s 看门狗超时吐 coredump），且容器内挂起进程必须**先核对容器内真实 PID 再按 PID `kill -9`**（宿主机 PID 命名空间不同！严禁 `pkill -f`）。
+2. **明确核对 `.so` 输出与加载路径**：
+   - `_load_lib()` 加载 `/h/deepinfer-musa/deepinfer/musa_ops/csrc/_mp31_deepinfer_kernels.so`；编译 `-o` 路径绝对不能写错成 `kernels/_mp31_deepinfer_kernels.so`，编译后立刻用 `nm -D` 复核导出符号，用 `python3` 加载跑单测。
+3. **MUSA Graph 捕获期铁律**：
+   - 捕获期间（`torch.musa.is_current_stream_capturing()`）**严禁调用 `.item()` / Host 同步 / `new` 动态池分配**：
+   - Scratch 池必须按 `(pool_name, dev_idx)` vs `(pool_name, dev_idx, stream_ptr)` 双轨隔离且提前在 `# warmup` 阶段分配好；
+   - 元数据校验（如 `b_sf ∈ [112..124]`）必须在 warmup 阶段完成并按 `(weakref, data_ptr, numel, _version)` 缓存，捕获期缓存未命中宁可安全返回 `False` 回退，绝不调用 `.item()`。
+   - **⚠️ `@torch.inference_mode()` 张量无 `_version`**：在 `warm_up_model` / 推理热路径下对 inference tensor 访问 `t._version`（或 `getattr(t, "_version", 0)`）会直接抛出 `RuntimeError: Inference tensors do not track version counter.`！必须先检查 `t.is_inference()`（返回哨兵 `-1`）并包 `try/except RuntimeError`。
+4. **`int32` vs `uint8` scale 步长单位与 TMA 列主序视图**：
+   - `int32` scale 指针下标按 `int32` 元素计数（4 块打包在一起，`bc >> 2`）；`uint8` 按字节计数；
+   - 真实模型权重 `b_sf` 与激活 `a_sf` 在 MUSA 上为 **TMA 列主序 `int32`**（如 `(48, 4608, 40)` 配 `stride(1)==1, stride(2)==4608`）：PyTorch 禁止对 `stride(-1) != 1` 的 `int32` 直接调用 `.view(torch.uint8)`！Python 校验必须用 **`b_sf.transpose(-1, -2).view(torch.uint8)`**（零拷贝）或显式判断 `stride(-1) == 1`，C++/Triton 核必须显式传递 `stride(0), stride(1), stride(2)`。
+5. **Warp Shuffle 活跃掩码**：所有参加 `__shfl_*_sync(0xFFFFFFFFu, ...)` 的 32 条 lane 必须全部可达，绝不能在提前 `return` 的半 warp 上做全掩码规约。
+6. **MoE 编码分派规范**：
+   - `M < 33`（极小测试形状）→ `TM=4` `lean` (`m_grouped_mxfp4_gemv_musa`，仅当显式设 `DEEPINFER_MUSA_DIRECT_FP8_GROUPED_GEMV=1` 且 `m_each <= 2` 时启用 `dirLean`)；
+   - `BS=1..4` Decode（`aq_rows >= 33`, `b_sf ∈ [112..124]`）→ `rescale_active_fp8_gk32_to_blk128` + `SWAR112` + `_grouped_fp8_blk128_mm_graph_kernel`（`BM=32 if M > 64 else 16`）；
+   - `b_sf` 超范围兜底 → `_dequant(a)` + `dequant_mxfp4_active_bf16` + `_grouped_bf16_mm_graph_kernel`。
+
+---
+
+## 10. 图外 Decode 元数据 / 采样 / ZOS 算子 GPU 融合（Round 11 实测经验）
+
+1. **必须用 `scripts/build_musa_kernels.sh` 带 `-lmusart -lmusa` 链接 `.so`**：
+   - 原生 `.mu` 中一旦新增 kernel launch、`musaMemsetAsync` 等 runtime API 调用，裸跑 `mcc -shared ...` 会产出缺少 `DT_NEEDED` 的 `.so`，在 Python 首次 `ctypes.CDLL` 时报 `OSError: undefined symbol: musaLaunchKernel`。更隐蔽的是若加载器提前置了 `_LIB_TRIED = True`（[mp31_gemm_musa.py](file:///root/lvllm/repos/deepinfer-musa/deepinfer/musa_ops/kernels/mp31_gemm_musa.py#L21-L28)），后续调用会全部静默退回 Python fallback 而不报错。
+   - **规范**：始终运行 `bash /h/deepinfer-musa/scripts/build_musa_kernels.sh`（显式 `-L"${MUSA_HOME}/lib" -Wl,-rpath,"${MUSA_HOME}/lib" -Wl,--no-as-needed -lmusart -lmusa`），并在编译后立刻用 `python3 -c 'import ctypes; ctypes.CDLL(...)'` 实测装载。
+2. **容器内 `pytest` 入口必须指向 `.venv`**：
+   - `/usr/local/bin/pytest` 挂载在全局 Python 上，不包含 `.venv` 里的 `tile_kernels` 等扩展包；即使已 `source env_musa.sh`，直接敲 `pytest` 仍会在收集阶段报 `ModuleNotFoundError: No module named 'tile_kernels.torch'`。必须始终执行 **`python3 -m pytest`**（对应 `/h/deepinfer-musa/.venv/bin/python3`）。
+3. **图外微算子融合的真收益来自消灭隐藏的 GPU-CPU 同步与 Python 调度碎片**：
+   - `copy_block_tables_tl` 中看似无害的一句 `total_q = int(_int64(cu_seqlens_q)[-1])`、`get_accept_result_host` 的 `_host_list(...)`、以及 `fused_sample_ops` 的 `temps.max().item()` + 全词表 `.float()` / `scatter_` 会在每个 Decode 步制造数毫秒阻断与大量小 launch。
+   - Round 11 将 `prepare_v4_decode_metadata`、`copy_block_tables`、`fused_sample_greedy_fast`、`prepare_verification_metadata`、`expand_sampling_params`、`map_lookup`、`gather_rows_zero_oob`、`gather_input_ids_zos`、`gather_engram_tokens_zos`、`get_accept_result` 共 10 个图外算子下沉到原生 `.mu`，**单卡 Decode `BS=1` 非图核心步骤总计加速 2.4×–10.4×**，将稳态 `step_total` 从 `64.81 ms` 压至 **`61.901 ms` (`16.15 tok/s`)**、`BS=4` 从 `111.45 ms` 压至 **`105.04 ms/step` (`38.08 tok/s`)**、`GREEDY64` 从 `4750.9 ms` 压至 **`4482.0 ms`**。
+4. **MUSA 类型与语义细节避坑（实测验证）**：
+   - **`torch.uint64` 无 PyTorch `IndexMusa` 分发**：PyTorch MUSA 对 `uint64` 张量调用 `.index_select` 会直接失败；在 `.mu` 核中直接将指针强转为 `const uint64_t*` / `uint64_t*`（如 `mp31_expand_sampling_params` 的 `seq_seeds`）即可零转义拷贝完成原生 GPU gather。
+   - **MUSA `.max(dim=-1)` 的 `-inf` 归约 quirk**：在部分 `torch_musa` 规约算子上 `float("-inf")` 会被夹成 `-FLT_MAX` (`-3.4028235e+38`)，导致含 `-inf` 期望值的 `torch.equal(..., ref)` 误判；验证精确 IEEE `-inf` 语义时参考函数应在 CPU 计算后比较 `out.cpu()`。
+   - **`map_lookup` 重复 key 语义**：MUSA 契约（[test_spec_ops_musa.py](file:///root/lvllm/repos/deepinfer-musa/tests/musa/test_spec_ops_musa.py#L276)）约定同一行重复 key 时以**最后出现的最大列下标**为准，并行归约须比较 `col > best_col` 而非 `val > best_val`。
+   - **CTA 统一早退与 Graph 捕获保护**：含 `__syncthreads()` 的 `.mu` 核仅允许依赖 `blockIdx` 的一致条件在第一个 `__syncthreads()` 之前整体 `return`（如 `fused_sample_greedy_fast_kernel` 检查 `meta_ok` 与 `s_row_ok`）；内部使用 `bad_flag.item()` 主机判定的快路径必须在 Python 包装层检查 `if torch.musa.is_current_stream_capturing(): return False`，保证 Graph 捕获期安全回退。
+   - **IEEE-754 位域判别替代 `<cmath>` 宏**：在 `--offload-arch=mp_31 -O3` 下直接用 `__float_as_uint(v)` 位掩码判断 NaN/Inf（`(& 0x7FFFFFFFu) > 0x7F800000u`）及 `__uint_as_float(0xFF800000u)` 构造 `-inf`，规避 fast-math 宏优化隐患。
+

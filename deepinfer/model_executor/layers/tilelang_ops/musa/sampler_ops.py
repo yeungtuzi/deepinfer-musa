@@ -63,6 +63,24 @@ def expand_sampling_params_tl() -> Any:
         sample_positions_q: torch.Tensor,
         seq_seeds_q: torch.Tensor,
     ) -> None:
+        from deepinfer.musa_ops.kernels.mp31_gemm_musa import expand_sampling_params_musa
+
+        if expand_sampling_params_musa(
+            temperatures,
+            top_ps,
+            top_ks,
+            sample_positions,
+            seq_seeds,
+            row_to_req,
+            local_step,
+            temperatures_q,
+            top_ps_q,
+            top_ks_q,
+            sample_positions_q,
+            seq_seeds_q,
+            DRAFT_POS_HASH_MUL,
+        ):
+            return
         # CUDA kernel (:59-71): one gather per field, seeded by ``row_to_req``; the sample position
         # additionally folds in ``local_step * DRAFT_POS_HASH_MUL`` (``common.py``).
         req = row_to_req.long()
@@ -89,6 +107,10 @@ def prepare_verification_metadata_tl(num_steps: int) -> Any:
         local_step: torch.Tensor,
         is_verify: torch.Tensor,
     ) -> None:
+        from deepinfer.musa_ops.kernels.mp31_gemm_musa import prepare_verification_metadata_musa
+
+        if prepare_verification_metadata_musa(ftp, seqlen_q, row_to_req, local_step, is_verify):
+            return
         row_to_req_ref, local_step_ref, is_verify_ref = prepare_verification_metadata_ref(
             _int32(ftp),
             _int32(seqlen_q),

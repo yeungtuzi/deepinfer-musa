@@ -21,6 +21,8 @@ tie *sets* against the ``(-value, -index)`` reference used here, which matches
 
 from __future__ import annotations
 
+import math
+import os
 import torch
 
 INF = float("inf")
@@ -55,14 +57,65 @@ def topk(
         raise RuntimeError("sorted and sorted_index cannot both be True")
     scores = input.float() if input.dtype in (torch.float16, torch.bfloat16) else input
     rows, n = scores.shape[:-1], scores.shape[-1]
-    if end is not None and end.numel():
+    k = int(k)
+    has_end = end is not None and end.numel()
+    oob = (n if idx_oob_fill_value is None else int(idx_oob_fill_value)) if has_end else n
+    R = math.prod(rows) if rows else 1
+    if (
+        os.environ.get("DEEPINFER_MUSA_FAST_TOPK", "1") != "0"
+        and scores.device.type == "musa"
+        and k > 0
+        and n > 0
+        and (R >= 16 or n <= 16384)
+        and scores.numel() > 0
+        and scores.dtype == torch.float32
+        and (not sorted or float(value_oob_fill_value) == float("-inf"))
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.is_available():
+            scores_2d = scores.reshape(R, n).contiguous()
+            end_1d = end.reshape(R).to(device=scores.device, dtype=torch.int32).contiguous() if has_end else None
+            off_1d = (
+                None
+                if output_idx_offset is None
+                else output_idx_offset.reshape(R).to(device=scores.device, dtype=torch.int32).contiguous()
+            )
+            direct_out = (
+                not sorted
+                and output_idx is not None
+                and output_idx.device == scores.device
+                and output_idx.dtype == torch.int32
+                and output_idx.is_contiguous()
+                and tuple(output_idx.shape) == (*rows, k)
+            )
+            idx_2d = output_idx.reshape(R, k) if direct_out else torch.empty((R, k), dtype=torch.int32, device=scores.device)
+            need_vals = bool(return_value or sorted)
+            val_2d = torch.empty((R, k), dtype=torch.float32, device=scores.device) if need_vals else None
+            if mp31_gemm_musa.fast_topk_f32_musa(
+                scores_2d, k, idx_2d, val_2d, end_1d, off_1d, int(oob), float(value_oob_fill_value)
+            ):
+                if sorted:
+                    norm_v = torch.where(val_2d == 0, torch.zeros_like(val_2d), val_2d)
+                    order = torch.sort(norm_v, dim=-1, descending=True, stable=True).indices
+                    idx_2d = idx_2d.gather(-1, order)
+                    if return_value:
+                        val_2d = val_2d.gather(-1, order)
+                idx = idx_2d.reshape(*rows, k)
+                if idx.dtype != indices_type:
+                    idx = idx.to(indices_type)
+                if output_idx is not None and idx.data_ptr() != output_idx.data_ptr():
+                    output_idx.copy_(idx)
+                    idx = output_idx
+                vals = val_2d.reshape(*rows, k) if return_value else None
+                return vals, idx
+    if has_end:
         end_col = end.reshape(*rows, 1).to(scores.device)
         live = torch.arange(n, device=scores.device) < end_col
         scores = torch.where(live, scores, torch.full_like(scores, value_oob_fill_value))
         oob = n if idx_oob_fill_value is None else idx_oob_fill_value  # masked lanes are out of range
     else:
         end_col, oob = None, n
-    k = int(k)
     idx = _ranked(scores)[..., : min(max(k, 0), n)]
     if sorted_index and idx.shape[-1] > 1:
         idx = idx.sort(-1).values

@@ -137,6 +137,23 @@ def get_accept_result_host(
     per packed row on the decode path; ``accept_out`` / ``is_final_out`` are bool buffers, and the values
     written are Python ints (exact).  Registered in ``docs/musa/SLOW_OPS_BACKLOG.md`` (T14C, entry 3).
     """
+    from deepinfer.musa_ops.kernels.mp31_gemm_musa import get_accept_result_musa
+
+    if get_accept_result_musa(
+        raw_accept,
+        golden,
+        draft_token_ids_pool,
+        read_rows,
+        candidate_token_ids,
+        is_verify,
+        ftp,
+        row_to_req,
+        token_ids_out,
+        accept_out,
+        is_final_out,
+        has_golden=bool(has_golden),
+    ):
+        return
     n = int(row_to_req.numel())
     raw_l = _host_list(raw_accept, n)
     isv_l = _host_list(is_verify, n)
@@ -198,6 +215,10 @@ def map_lookup_tl(force_topk: int, mode: str = "by_key", value_dtype: torch.dtyp
     del force_topk, value_dtype
 
     def _run(key: torch.Tensor | None, value: torch.Tensor, query: torch.Tensor, out: torch.Tensor) -> None:
+        from deepinfer.musa_ops.kernels.mp31_gemm_musa import map_lookup_musa
+
+        if map_lookup_musa(key, value, query, out, mode=mode):
+            return
         q = _int64(query)
         if mode == "by_index":
             inb = (q >= 0) & (q < value.shape[1])
@@ -413,6 +434,18 @@ def gather_input_ids_zos_host(
     (no GPU round trip for the arithmetic: the values are index data); registered in
     ``docs/musa/SLOW_OPS_BACKLOG.md``.
     """
+    from deepinfer.musa_ops.kernels.mp31_gemm_musa import gather_input_ids_zos_musa
+
+    if gather_input_ids_zos_musa(
+        fresh_tokens,
+        prev_sampled_token_ids,
+        prev_predict_token_ids,
+        remap,
+        seqlens_q,
+        cu_seqlens_q,
+        out_input_ids,
+    ):
+        return
     n_seq_ = int(seqlens_q.numel())
     idx_sq = [int(seqlens_q[k_]) for k_ in range(n_seq_)]
     idx_cu = [int(cu_seqlens_q[k_]) for k_ in range(n_seq_)]
@@ -495,6 +528,25 @@ def gather_engram_tokens_zos_host(
             f"gather_engram_tokens_zos_host: win_compressed.shape[1]={int(win_compressed.shape[1])} but "
             f"max_seqlen_q={int(max_seqlen_q)}, max_ngram_size={int(max_ngram_size)} imply window_size="
             f"{window_size_} (cuda/gather_engram_tokens_zos.py:22-24)")
+    from deepinfer.musa_ops.kernels.mp31_gemm_musa import gather_engram_tokens_zos_musa
+
+    if gather_engram_tokens_zos_musa(
+        win_compressed,
+        curr_fresh,
+        prev_sampled_token_ids,
+        prev_predict_token_ids,
+        prev_num_accepted_tokens,
+        remap,
+        lookup_table,
+        seqlens_q,
+        cu_seqlens_q,
+        out_ngram_token_ids,
+        max_seqlen_q=max_seqlen_q,
+        max_ngram_size=max_ngram_size,
+        engram_compressed_pad_token=engram_compressed_pad_token,
+        image_sentinel=image_sentinel,
+    ):
+        return
     total_q_ = int(out_ngram_token_ids.shape[0])
     ref_ = gather_engram_tokens_zos_ref(
         win_compressed,

@@ -201,6 +201,56 @@ def flash_mla_sparse_fwd(
     idx = indices.squeeze(1) if indices.ndim == 3 else indices
     topk = idx.shape[-1]
     if (
+        os.environ.get("DEEPINFER_MUSA_BMM_SPARSE_MLA", "1") != "0"
+        and query.device.type == "musa"
+        and query.dtype == torch.bfloat16
+        and int(kv.shape[1]) == 1
+        and total_q >= 128
+        and H_q >= 16
+        and topk >= 64
+        and (head_dim & 7) == 0
+        and dv <= head_dim
+    ):
+        from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+        if mp31_gemm_musa.is_available():
+            if kv.dtype == torch.uint8:
+                kv_2d = _dequant_v41_kv(kv, head_dim, torch.bfloat16).squeeze(1).contiguous()
+            else:
+                kv_s = kv.squeeze(1)
+                kv_2d = (kv_s if kv_s.dtype == torch.bfloat16 else kv_s.to(torch.bfloat16)).contiguous()
+            q_c = query.contiguous()
+            idx_i32 = idx.to(torch.int32).contiguous()
+            lens_i32 = None if topk_length is None else topk_length.to(torch.int32).contiguous()
+            sink_f32 = None if attn_sink is None else attn_sink.to(device=query.device, dtype=torch.float32).contiguous()
+            out = torch.empty((total_q, H_q, dv), dtype=torch.bfloat16, device=query.device)
+            max_logits = torch.empty((total_q, H_q), dtype=torch.float32, device=query.device)
+            lse = torch.empty((total_q, H_q), dtype=torch.float32, device=query.device)
+            q_chunk = max(16, min(total_q, 512, (340 * 1024 * 1024) // max(1, topk * head_dim * 2)))
+            kv_g = torch.empty((q_chunk, topk, head_dim), dtype=torch.bfloat16, device=query.device)
+            scores_bf16 = torch.empty((q_chunk, H_q, topk), dtype=torch.bfloat16, device=query.device)
+            bmm_ok = True
+            total_k = int(kv_2d.shape[0])
+            for s in range(0, total_q, q_chunk):
+                e = min(s + q_chunk, total_q)
+                ct = e - s
+                kv_c = kv_g[:ct]
+                sc_c = scores_bf16[:ct]
+                lc = None if lens_i32 is None else lens_i32[s:e]
+                if not mp31_gemm_musa.gather_bf16_rows_2d_musa(kv_2d, idx_i32[s:e], kv_c, lc):
+                    bmm_ok = False
+                    break
+                torch.bmm(q_c[s:e], kv_c.transpose(1, 2), out=sc_c)
+                if not mp31_gemm_musa.sparse_mla_softmax_bf16_musa(
+                    sc_c, idx_i32[s:e], total_k, scale, max_logits[s:e], lse[s:e], lc, sink_f32
+                ):
+                    bmm_ok = False
+                    break
+                v_c = kv_c if dv == head_dim else kv_c[:, :, :dv].contiguous()
+                torch.bmm(sc_c, v_c, out=out[s:e])
+            if bmm_ok:
+                return out, max_logits, lse
+    if (
         os.environ.get("DEEPINFER_MUSA_DISABLE_FAST_SPARSE_MLA") != "1"
         and query.device.type == "musa"
         and int(kv.shape[1]) == 1
