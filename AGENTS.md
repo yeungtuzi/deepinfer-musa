@@ -111,6 +111,15 @@
     复位会被"仍有进程持有 `/dev/dri/renderD128`"挡住；该节点常被 `linglong-agent.service`（监控）持有 ⇒
     `systemctl stop linglong-agent` → `mthreads-gmi -r 0 -i <gpu>` → `systemctl start linglong-agent`（短暂停监控，需记录）。
 18. **收尾必须确认 8 卡归零**：`mthreads-gmi` 每卡 `0MiB` 且无 `spawn_main` 孤儿；否则下一轮门禁会被 `guard_gpu.py --pick` 判为卡不足。
+19. **所有工作文件与脚本必须放在项目内部（2026-12-15 用户定）**：临时目录、工作目录、探针、日志、脚本
+   一律建在项目目录内（如 `probe/`、`notes/`、`scripts/`，或自建 `.tmp/` 等工作目录并经 `.gitignore` 排除），
+   禁止放到项目外的任意位置（`/tmp`、`$HOME`、`/root/lvllm` 根目录、`build/` 之外的宿主路径等）。
+   派单给子代理时必须显式给出项目内的工作目录；产出路径必须落在项目内。收尾时清理自建临时目录或注明保留原因。
+   判据：`git status --porcelain` 中不得出现项目外路径；脚本/日志引用中不得出现项目外绝对路径。
+20. **性能敏感环节的实现优先序（2026-12-16 用户定）**：先用 Python 等初步实现做**功能验证**（数值对拍、契约），
+    验证通过后按 **tilelang → MUSA C++（.mu）→ C++** 的优先顺序做性能实现；
+    **不得把 Python 用于循环内或高频执行（每 token/每层/每步调用）的场景**。
+
 ## 3. 目录约定
 
 ```

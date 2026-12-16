@@ -149,6 +149,19 @@ class V4AttentionBase(nn.Module):
         self.wv_weight.sf = wv_sf
         self.einsum_out_clamp_value = getattr(attn_module, "einsum_out_clamp_value", None)
         self.use_fp8_einsum_output = PLATFORM.is_gpu and gran == 32 and self.einsum_out_clamp_value is None
+        # R14-A2.3: pure-fp8 tensor-core wv gelm on MUSA. Fold the per-32x32 weight scale into an
+        # fp8 weight copy once at init (keep fp8, same 32 MiB, no bf16 393 MiB) and fold the
+        # context scale per step, then one fp8 tl.dot (probe/r14_a2_3_e2e.py: T=1 0.065 ms vs bf16
+        # path 0.149 ms; probe/r14_a2_3_foldacc.py: cos>=0.99999, relL2~3e-3). Replaces R14-A1 bf16.
+        self.wv_folded_proj = PLATFORM.name == "musa" and self.use_fp8_einsum_output
+        if self.wv_folded_proj:
+            from deepinfer.musa_ops.kernels import wv_fused_einsum_musa as _wvfe
+
+            # wv_sf here is the folded/transformed scale (per-row, packed); use the original
+            # per-32x32 fp32 scale from the source Wv.weight.sf for the fold instead.
+            src_sf = attn_module.Wv.weight.sf
+            src_sf = src_sf.view(self.n_wv_group, self.o_head_dim // 32, self.wv_group_dim // 32).to(torch.float32)
+            self.wv_weight = nn.Parameter(_wvfe.fold_wv_weight(wv_weight.data, src_sf))
         self.out_proj = ReplicatedLinear(
             self.n_wv_group * self.o_head_dim,
             cfg.hidden_size,
@@ -212,13 +225,20 @@ class V4AttentionBase(nn.Module):
             wv = (wv_fp8, wv_sf)
         else:
             wv = torch.empty(wv_shape, dtype=torch.bfloat16, device=context_fp8.device)
-        deep_gemm.fp8_einsum(
-            "bhr,hdr->bhd",
-            (context_fp8, context_sf),
-            (self.wv_weight, self.wv_weight.sf),
-            wv,
-            recipe=(1, 1, gran),
-        )
+        if self.wv_folded_proj:
+            from deepinfer.musa_ops.kernels import wv_fused_einsum_musa as _wvfe
+
+            assert isinstance(wv, tuple), "folded wv path expects fp8 output (use_fp8_einsum_output)"
+            if not _wvfe.wv_fp8_einsum_tc_folded(context_fp8, context_sf, self.wv_weight, wv[0], wv[1]):
+                raise RuntimeError("wv_fp8_einsum_tc_folded: transpose01_cast reuse failed")
+        else:
+            deep_gemm.fp8_einsum(
+                "bhr,hdr->bhd",
+                (context_fp8, context_sf),
+                (self.wv_weight, self.wv_weight.sf),
+                wv,
+                recipe=(1, 1, gran),
+            )
         if self.einsum_out_clamp_value is not None:
             wv.clamp_(min=-self.einsum_out_clamp_value, max=self.einsum_out_clamp_value)
         wv = (wv[0].flatten(1, 2), wv[1]) if self.use_fp8_einsum_output else wv.flatten(1, 2)

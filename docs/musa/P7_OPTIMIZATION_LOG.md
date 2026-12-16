@@ -788,3 +788,116 @@
 
 
 
+
+## 18. Round 14（R14-A1）：wv fp8_einsum 预反量化 bf16 权重（Decode 提速 13.3%）
+
+> 背景：R14-D1 拆解（`docs/musa/R14_DECODE_BREAKDOWN.md`）显示 dense 投影 40L 占 35.2 ms 隔离
+> （73.6% 份额），其中 `wv fp8_einsum` 单点 13.34 ms（每层 0.340 ms）。`probe/r14_a1_wv_breakdown.py`
+> 实测该 op 的分步耗时：`_dequant(b)` 0.255 ms（75%）、bmm 0.099、cast 0.082、dequant a 0.078。
+> b = `wv_weight [8,1024,4096]` fp8 33.5 MiB，**每层每步重反量化**。
+
+### 18.1 改动（`deepinfer/model_executor/models/v4_modules/attn.py`）
+
+- `_init_wv_o_proj`：MUSA + `use_fp8_einsum_output` 时把 `wv_weight` 用 `_dequant(...)` 预反量化为
+  bf16，`old.untyped_storage().resize_(0)` 释放 fp8 存储；新增 `self.wv_bf16_proj` 标记。
+- `_wv_and_o_proj`：`fp8_einsum` 的 b 传 `self.wv_weight`（bf16 tensor，非 tuple）。
+- 净显存 +1.3 GiB（2.6 GiB bf16 换 1.34 GiB fp8+sf）；数值经 `probe/r14_a1_bf16_b_check.py`
+  对拍 **bitwise same True/True**，端到端 golden 逐比特不变（8/8 first、12/64 greedy、4/8 exact）。
+
+### 18.2 口径校正（重要，读旧表时注意）
+
+`scripts/bench_p7.py:108` 默认 `DEEPINFER_ENFORCE_EAGER=1`（eager），`scripts/bench_bs_sweep.py:245`
+默认 `=0`（Graph）。**R12 记录的 53.37 ms/step 来自 Graph 口径**（megamoe 日志
+`All graph capturing finished in 2.3s`）；而 D1 拆解用的 47.836 ms 是 eager。
+⇒ 对比必须同模式。R14-A1 的验证在 **Graph 口径**（`DEEPINFER_ENFORCE_EAGER=0`，`P7_ROUND_TAG=r14a1g`）。
+
+### 18.3 实测（Graph 口径，`bench_p7.py`，`r14a1g`，8 卡 DP=8/EP=8，`nextn=0`）
+
+| 指标 | R12 (megamoe) | **R14-A1 (r14a1g)** | 变化 |
+|---|---:|---:|---:|
+| Decode step_total（profile，4 steps） | 53.368 ms | **46.267 ms** | **-13.3%** |
+| `runner.execute_main_model` | 47.836 ms | **41.344 ms** | -13.6% |
+| **Decode BS=1** | 56.19 ms/tok（17.80 tok/s） | **50.96 ms/tok（19.62 tok/s）** | **+10.2% tok/s** |
+| **Decode BS=4** | 79.20 ms（50.50 tok/s） | **70.57 ms（56.68 tok/s）** | **+12.2% tok/s** |
+| Prefill T=1024 | 1223.10 tok/s | **1275.96 tok/s** | +4.3% |
+| Prefill T=8192 | 2411.44 tok/s | 2149.57 tok/s | -10.9%（2-step 口径，`deep_ep.combine` 88→126 ms 波动，噪声大） |
+| `deep_gemm.fp8_einsum`（prefill，40 calls） | 19.981 ms | **13.132 ms** | -34% |
+| golden（p8_first / greedy64_pos / p8_exact） | 8/8 / 12/64 / 4/8 | **8/8 / 12/64 / 4/8** | 相同 |
+
+### 18.4 后续（R14-D1 §4.7 的其余候选）
+
+- `mhc` 40×0.256 ms = 10.25 ms（95 KiB 数据 = 纯延迟）；shared expert 7.91 ms（独立于 MegaMoE，可合核）；
+- MegaMoE 单 CTA 流水线 12.29 ms（27% 达成率）；attention 8.27 / index p_sum 6.05 ms（每调用 0.05–0.26 ms launch 税 → 合核）。
+
+## 19. Round 14-A2（microbench）：wv ein sum 融合 fp8 单核（Triton-MUSA，未接主线）
+
+> 动机：R14-A1 把 wv 的每步 `_dequant(b)` 摊到加载时（bf16 缓存，0.340→0.149 ms/层）。用户质询
+> "fp8 更快、带宽没道理低、ds41f 全模型 fp8-KV/mxfp4-MoE 没道理 wv 独回 bf16"⇒ 起 A2 探融合 fp8 单核。
+
+### 19.1 带宽标定（`probe/r14_a2_readbw.py` / `r14_a2_bw_sweep.py`，GPU0）
+
+- 动态反量化 ALU 免费：reduction + 逐元素 fp32 ALU，302→298、1138→1134 GiB/s（噪声内）。
+- 纯读带宽（sync-amortized，`r14_a2_bw_sweep.py`）：32 MiB **1103 GiB/s**、64 MiB 1407、512 MiB 1362。
+  之前 `readbw.py` 的 32 MiB=302 GiB/s 是 per-call `synchronize`（~30 µs）污染小 kernel 的假象。
+- ⇒ "32 MiB 吃不满带宽"不成立；grid-stride 无增益，flat 即够。
+
+### 19.2 融合核选型（`probe/r14_a2_fused_gemv.py` / `fused_diag.py` / `lut.py` / `bitvsLut.py` / `fold.py`）
+
+形状 G=8 D=1024 R=4096（wv），grid=(8, D/BLOCK_N, R/BLOCK_K)，k-split + `atomic_add`。launch floor 0.019 ms。
+
+| 解码 | 优化 | ms/层 | GiB/s | cos |
+|---|---|---:|---:|---:|
+| exp2 | — | 0.387 | 81 | 1.0 |
+| 位操作 bitcast | — | 0.645 | 48 | 1.0 |
+| LUT | 2D scale gather | 0.208 | 150 | 1.0 |
+| LUT | 1D scale 广播 | 0.136 | 229 | 1.0 |
+| **LUT** | **1D + 尺度折进 a + BLOCK_K=128** | **0.102** | **308** | **1.0** |
+
+- 位操作输 4.7×：Triton-MUSA 的 `.to(f32, bitcast=True)` + int32 移位/或 编得差（`fused_diag.py`：atomic≈store，
+  sf 2D gather 占 ~0.5 ms）。
+- 1D 尺度广播：BLOCK_N=32 ⇒ `offs_n//32 == nb`（标量）⇒ scale 降为 1D `[BLOCK_K]` 载入。
+- 尺度折进 `a`：`a_f*wsc` 仅 `[BLOCK_K]`（256 次）而非 `[BLOCK_N,BLOCK_K]`（8192 次）。
+- BLOCK_K 最优点 128（32/64 tile 过碎、atomic 争用反噬；256/512 并行度不足）。
+
+### 19.3 结论与未决
+
+- **0.102 ms/层，较 R14-A1 bf16 缓存 0.149 快 31%**，单核（fuse dequant-a+GEMV+cast）、cos=1.0、省回 1.3 GiB。
+- 距 1100 GiB/s 读数天花板仍差 3.6×：余量在逐元素 LUT gather + FMA + `tl.sum` 归约（标量 FP32 2.3 TFLOP/s 路）；
+  吃满需 `tl.dot`(TC)，但 M=1 需 pad≥16 且 block-scale 与 K-tiling 耦合 ⇒ 更大改动（A2.3 候选）。
+- **A2.2（未接主线）**：permute_wv_proj 后真实布局/scale 索引核对、T>1 prefill、输出 fp8+sf 量化；
+  门禁 = `bench_p7` e2e（用户定：eager/graph 换模式流程变，模型内探针不可比）。
+
+## 20. Round 14-A3：纯 fp8 tensor 单元 wv（Triton tl.dot→tilelang-MUSA TME/SQMMA）
+
+### 20.1 从标量核到 tensor 单元（用户方向）
+- 标量融合核 0.107 ms/层（A2.2）受标量 FP32 2.3 TFLOP/s 上限；用户要求“全部在 tensor 单元算”。
+- 全 fp8 域折尺度精度（`probe/r14_a2_3_foldacc.py`，GPU0）：`a_fp8=fp8(a*asf)`、`w_fp8=fp8(w*wsf)` 后
+  裸乘加 vs fp32 参考，三档尺度分布 T=1/16/128 全 **cos≥0.99999、relL2≈3e-3、sat=0**。
+- Triton fp8 `tl.dot`（`probe/r14_a2_3_tcdot.py`）：T=1 0.045 ms(1.5 TF)、T=128 0.082 ms(104 TF)、
+  T=1024 0.481 ms(143 TF)；`probe/r14_a2_3_e2e.py` 整路（fold_a+dot）T=1 0.065 / T=128 0.108 / T=1024 0.627 ms。
+
+### 20.2 接入 R14-A3（`attn.py` + `wv_fused_einsum_musa.py`）
+- `wv_fused_einsum_musa.py`：`fold_wv_weight`（init 预折 fp8 权重，32 MiB 替代 bf16 393 MiB）、
+  `fold_context_a`、`_fold_a_kernel`、`_wv_tc_gemm_kernel`（token-major `[T,G,R]`）、`wv_fp8_einsum_tc_folded`
+  （输出走生产 `transpose01_cast_fp8_ue8m0_musa` 保 out_sf 布局）。单测 `tests/musa/test_wv_fused_einsum.py` 6/6 过。
+- `attn.py`：`wv_folded_proj = PLATFORM.name=="musa" and use_fp8_einsum_output`；`_init_wv_o_proj` 用原始
+  `[8,32,128]` fp32 尺度折权重；`_wv_and_o_proj` 走 `wv_fp8_einsum_tc_folded`，撤 R14-A1 bf16。
+- bug：T>1 错（cos 0.04）——kernel 按 `[G,T,R]` 寻址而输入 `[T,G,R]`（T=1 两布局内存等价）；改 token-major 寻址修复。
+- 门禁（graph，`r14a3g` + `r14a3g2`）：BS=1 50.64→49.15 ms/tok；BS=4 70.46→70.80 ms；prefill 1024
+  821.3 ms（与 r14a1g 802.5 差 2.3%，前次 1011.7 是噪声）；8192 3512 ms（优于 3811）；golden 无退化
+  （p8_first 8/8、greedy 12/64、p8_exact 5/8 vs 4/8）。
+
+### 20.3 tilelang-MUSA 源码编译（v0.1.16+musa.1）与 fp8 GEMM 性能
+- 社区 `tile-ai/tilelang-musa`；上游 PyPI tilelang 0.1.15 无 MUSA 后端（detectors 仅 cuda/hip/ascend/metal，
+  import 报 cudart 缺失）。厂家旧版 0.1.8+musa.3（sglang 镜像可取）已可用。
+- **v0.1.16+musa.1 源码编译**（host clone → tar → scp → docker cp → `tilelang-musa-src`；
+  `pip install -e . --no-build-isolation --no-deps -C USE_MUSA=ON -C USE_CUDA=OFF ...`，255 核 ~1 min，EXIT=0）。
+- **0.1.16 慢于 0.1.8 的根因**：0.1.16 普通 `T.copy` 默认 SIMT cp_async（`src/musa/op/copy.h:92`），
+  0.1.8 默认 TMA+WS(384 threads)。**解法**：`T.copy(..., prefer_instruction="tma")` +
+  `pass_configs={TL_DISABLE_WARP_SPECIALIZED: False}` + 官方风格（`target="musa"`、`T.const`、
+  `T.empty`、`T.use_swizzle(panel_size=4,order="column")`、256×256×128、threads=512、stages=3、
+  `policy=Square`、B(K,N)）。生成码：`MUtensorDescriptor`(TME) + `__launch_bounds__(640)`（512+128 WS）
+  + `sqmma_ss<256,256,128>`。**实测 M=8192,N=5120,K=5120：0.793 ms / 541.6 TF**（vs 0.1.8 321 TF = 1.69×，
+  fp8 峰值 703 的 77%，cos=1.0）；`probe/r14_tl_016_official.py`。
+- 下一步（用户定）：**折尺度进 fp8 操作数（A）** + 把 tilelang fp8 GEMM 接 `deep_gemm` shim M>8 分支
+  （所有 linear 的 prefill 走真 fp8 tensor 单元）。

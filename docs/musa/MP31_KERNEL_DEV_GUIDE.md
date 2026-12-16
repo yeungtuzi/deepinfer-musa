@@ -276,3 +276,23 @@ MP31 每个线程的可用物理寄存器极其宝贵，一旦超限编译器会
    - **Prefill 无退化**：开启 DSpark/DFlash 后 `BS=256` aggregate prefill 保持 `21,679.71–21,713.49 tok/s`、`BS=1` 8K prefill 保持 `3,273–3,312 tok/s`，与 `nextn=0` 基本持平。
 
 
+
+---
+
+## 14. MegaMoE 微基准实测（R14-D2/D3，2026-12-15）
+
+来源：`docs/musa/R14_MEGAMOE_MICROBENCH.md`（`probe/r14_megamoe_40l_world8.py`、`probe/r14_megamoe_stage_split.py`）。
+
+1. **不是 HBM 带宽受限**：单卡 T sweep（world=1，E=48）T≥8 进入 **325–332 GB/s 平台**，
+   为平台峰值 1278–1300 GB/s 的 **~25%**；计入 sf（+25% 字节）也仅 ~410 GB/s。world8 bs1 eager
+   345.6 GB/s 交叉印证。瓶颈是**单专家单 CTA**（1 wave、M=32）的 TMA load + SWAR112 LUT + MMA
+   流水线吞吐：T=128 实测 ~54.3 µs/专家；T=1 另加 ~17 µs/专家启动/排空延迟。
+2. **40L world8 口径更正**：eager BS=1 **12.29 ms**（bs4 17.97 / bs8 24.91 / bs32 51.40 /
+   bs128 96.38）；**Graph 40L 更慢**（18.57 / 24.24 / 36.70 / 64.63 / 110.84，BS=1 折算 ~157 µs/replay
+   固定开销）。R12 日志 §15.2 记录的 40L（18.78/38.24/59.62/105.25）与 Graph 列吻合 ⇒ 旧数字是图回放口径。
+3. **SMEM 余量**：stage1 192,256 B（上限 196,608，**余 4,352 B = 2.2%**，任何 +4 KB 增量即破限）；
+   stage2 173,824 B（余 22,784 B = 11.6%）。E=48/384/416 占用相同。
+4. **prepare_inputs** 恒 ~7–9 µs（<2%）；stage1→stage2 的 C-ABI 单独计时两次失败（misaligned
+   address，疑为 kernel 间 workspace/arrival 状态依赖），已记为未闭环，勿重复试同一路径。
+5. 改进方向（据证据）：`kNumExpertsPerWave>1`（多专家共享 wave 摊薄 T=1 的 17 µs 延迟）、
+   每专家 CTA 内 TMA/MMA 重叠（当前 ~310 GB/s 单流）、stage2 CD 双缓冲（余量可行）。

@@ -265,6 +265,9 @@ def bf16_gemm_nt(a: torch.Tensor, b: torch.Tensor, d: torch.Tensor, c: torch.Ten
 cublaslt_gemm_nt = bf16_gemm_nt
 
 
+_TL_ENTRY_HIST: dict[tuple, int] = {}
+
+
 def fp8_fp4_gemm_nt(a: Any, b: Any, d: torch.Tensor, c: torch.Tensor | None = None, recipe: tuple[int, int, int] = (1, 1, 32), **kwargs: Any) -> None:
     aq, bq = (a[0] if isinstance(a, tuple) else a), (b[0] if isinstance(b, tuple) else b)
     if aq.shape[0] == 0 or bq.shape[0] == 0:
@@ -309,6 +312,31 @@ def fp8_fp4_gemm_nt(a: Any, b: Any, d: torch.Tensor, c: torch.Tensor | None = No
             a_bf16 = _dequant(a, gm, gk, torch.bfloat16) if isinstance(a, tuple) else (a if a.dtype == torch.bfloat16 else a.to(torch.bfloat16))
             if mp31_gemm_musa.fp8_block_gemv_musa(a_bf16, bq, sf_b, d, gn_eff, gk_eff):
                 return
+    if (
+        gm == 1
+        and gn == 1
+        and gk == 32
+        and dt == torch.bfloat16
+        and isinstance(a, tuple)
+        and isinstance(b, tuple)
+        and aq.device.type == "musa"
+        and os.environ.get("DEEPINFER_MUSA_TILELANG_FP8_GEMM", "1") != "0"
+    ):
+        from deepinfer.musa_ops.kernels import fp8_gemm_tilelang_musa
+
+        if os.environ.get("DEEPINFER_MUSA_TILELANG_FP8_STATS") == "1":
+            _k = (int(aq.shape[0]), int(bq.shape[0]), int(aq.shape[1]))
+            _TL_ENTRY_HIST[_k] = _TL_ENTRY_HIST.get(_k, 0) + 1
+            if _TL_ENTRY_HIST[_k] == 1:
+                import atexit
+
+                def _dump_tl():
+                    if _TL_ENTRY_HIST:
+                        print("[TL_ENTRY]", sorted(_TL_ENTRY_HIST.items(), key=lambda kv: -kv[1])[:20], flush=True)
+
+                atexit.register(_dump_tl)
+        if fp8_gemm_tilelang_musa.fp8_gemm_nt_tilelang(a, b, d, c):
+            return
     bf16_gemm_nt(_dequant(a, gm, gk, dt), _dequant(b, gn, gk, dt), d, c)
 
 
