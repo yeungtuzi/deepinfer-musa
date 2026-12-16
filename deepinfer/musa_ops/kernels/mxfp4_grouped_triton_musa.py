@@ -3,6 +3,7 @@
 
 import os
 import weakref
+from collections import OrderedDict
 
 import torch
 import triton
@@ -437,6 +438,30 @@ def _grouped_fp8_blk128_mm_graph_kernel(
         m_off += BM
 
 
+_W8_CACHE: "OrderedDict[tuple, torch.Tensor]" = OrderedDict()
+
+
+def _get_cached_w8_fp8(bq, b_sf, E: int, N: int, K: int, device):
+    """Per-weight SWAR112 dequant of all experts into a cached fp8 tensor (LRU, env-capped)."""
+    key = (int(bq.data_ptr()), int(b_sf.data_ptr()), int(E), int(N), int(K))
+    t = _W8_CACHE.get(key)
+    if t is not None:
+        _W8_CACHE.move_to_end(key)
+        return t
+    from deepinfer.musa_ops.kernels import mp31_gemm_musa
+
+    out = torch.empty((E, N, K), dtype=torch.float8_e4m3fn, device=device)
+    ps_full = torch.arange(1, E + 1, dtype=torch.int32, device=device)
+    if not mp31_gemm_musa.dequant_mxfp4_active_fp8_swar112_musa(bq, b_sf, ps_full, out, E):
+        return None
+    _W8_CACHE[key] = out
+    _W8_CACHE.move_to_end(key)
+    max_entries = int(os.environ.get("DEEPINFER_MUSA_SWAR_W8_CACHE_MAX", "6"))
+    while len(_W8_CACHE) > max_entries:
+        _W8_CACHE.popitem(last=False)
+    return out
+
+
 def m_grouped_fp8_mxfp4_swar_tc_graph_musa(
     aq: torch.Tensor,
     a_sf: torch.Tensor,
@@ -446,7 +471,9 @@ def m_grouped_fp8_mxfp4_swar_tc_graph_musa(
     d: torch.Tensor,
 ) -> bool:
     """Lossless SWAR112 MXFP4->FP8 + direct FP8 gk32->blk128 + FP8 Tensor Core grouped GEMM."""
+    _dbg = os.environ.get("DEEPINFER_MUSA_SWAR_DEBUG") == "1"
     if os.environ.get("DEEPINFER_MUSA_GROUPED_FP8_TC", "1") == "0":
+        if _dbg: print(f"[SWAR] off via env M={int(aq.shape[0])}", flush=True)
         return False
     if (
         aq.device.type != "musa"
@@ -466,9 +493,11 @@ def m_grouped_fp8_mxfp4_swar_tc_graph_musa(
         return False
     M, K = int(aq.shape[0]), int(aq.shape[1])
     E, N, half_k = int(bq.shape[0]), int(bq.shape[1]), int(bq.shape[2])
+    m_limit = int(os.environ.get("DEEPINFER_MUSA_GROUPED_TC_BIG_M_MAX", "4096")) if os.environ.get(
+        "DEEPINFER_MUSA_GROUPED_TC_BIG_M", "0") == "1" else 4096
     if (
         M <= 0
-        or M > 4096
+        or M > m_limit
         or N <= 0
         or K <= 0
         or E <= 0
@@ -479,22 +508,30 @@ def m_grouped_fp8_mxfp4_swar_tc_graph_musa(
         or int(d.shape[1]) != N
         or int(m_indices.shape[0]) < E
     ):
+        if _dbg: print(f"[SWAR] shape-fail M={M} K={K} E={E} N={N} d={tuple(d.shape)}", flush=True)
         return False
 
     capturing = bool(torch.musa.is_available() and torch.musa.is_current_stream_capturing())
     if not _is_bsf_swar112_safe(b_sf, capturing):
+        if _dbg: print(f"[SWAR] bsf-unsafe M={M}", flush=True)
         return False
 
     from deepinfer.musa_ops.kernels import mp31_gemm_musa
 
     a8, bsc = _get_grouped_a_fp8_scratch(M, K, aq.device)
-    w8 = _get_grouped_w_fp8_scratch(E, N, K, aq.device)
     ps = m_indices.contiguous()
 
     if not mp31_gemm_musa.rescale_active_fp8_gk32_to_blk128_musa(aq, a_sf, ps, a8, bsc, M, w_inv_scale=2.0 ** (-9)):
+        if _dbg: print(f"[SWAR] rescale-fail M={M}", flush=True)
         return False
-    if not mp31_gemm_musa.dequant_mxfp4_active_fp8_swar112_musa(bq, b_sf, ps, w8, M):
-        return False
+    use_w8_cache = os.environ.get("DEEPINFER_MUSA_SWAR_W8_CACHE", "0") == "1"
+    w8 = _get_cached_w8_fp8(bq, b_sf, E, N, K, aq.device) if use_w8_cache else None
+    if w8 is None:
+        w8 = _get_grouped_w_fp8_scratch(E, N, K, aq.device)
+        if not mp31_gemm_musa.dequant_mxfp4_active_fp8_swar112_musa(bq, b_sf, ps, w8, M):
+            if _dbg: print(f"[SWAR] dequant-fail M={M}", flush=True)
+            return False
+    if _dbg: print(f"[SWAR] OK M={M} E={E} N={N} K={K}", flush=True)
 
     bm = 32 if M > 64 else 16
     grid = (triton.cdiv(N, 64), E)

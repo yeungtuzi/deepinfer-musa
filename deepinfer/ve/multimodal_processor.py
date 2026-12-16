@@ -255,6 +255,20 @@ class MultimodalProcessor:
         self._compute_and_strip_cached_images(multi_modal_data, num_cached_tokens)
 
         self.multi_modal_dict[id] = multi_modal_data
+        # 无图（text-only）请求无需 VE 计算：mapper 只产出全 0 的 mm_token_type；
+        # 同步完成可避免等待 worker 跨进程队列 → 避免无谓的 placeholder step（双态来源）。
+        _seg = multi_modal_data.get("segment_input")
+        _no_img = not multi_modal_data.get("image_sizes") and (_seg is None or not _seg.meta.get("image_spans"))
+        if _no_img:
+            try:
+                mapped = self.multi_modal_mapper(dict(multi_modal_data))
+                self.multi_modal_dict[id].clear()
+                self.multi_modal_dict[id].update(mapped)
+                self.scheduler.set_schedulable(id)
+                return
+            except Exception:
+                # fallback to the worker path
+                self.multi_modal_dict[id] = multi_modal_data
         if not self._pending:
             # Starting a fresh batch after idle: reset the progress clock
             self._last_output_ts = time.time()

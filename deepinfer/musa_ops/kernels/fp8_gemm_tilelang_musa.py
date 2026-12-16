@@ -58,7 +58,6 @@ def _load_tilelang():
 
     @tilelang.jit(
         target="musa",
-        out_idx=[-1],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False},
     )
     def matmul(M, N, K, block_M, block_N, block_K, num_stages, threads):
@@ -217,12 +216,11 @@ def fp8_gemm_nt_tilelang(a, b, d: torch.Tensor, c: torch.Tensor | None = None) -
         block_k = 512 if K % 512 == 0 else 32
         af = fold_sf_to_fp8(aq, asf, block_k=block_k, rows_group=M // int(asf.shape[0]), reuse=True)
         bf = _bfold(bq, bsf)
-        out = kern(af, bf)
+        kern(af, bf, d)
     except Exception as _e:
         if os.environ.get("DEEPINFER_MUSA_TILELANG_FP8_STATS") == "1":
             import traceback; traceback.print_exc()
         return False
     if c is not None:
-        out = (out.float() + c.float()).to(torch.bfloat16)
-    d.copy_(out)
+        d.add_(c)
     return True

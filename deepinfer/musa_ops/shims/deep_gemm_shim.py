@@ -404,7 +404,14 @@ def _grouped_gemm_impl(a: Any, bq: torch.Tensor, b_sf: torch.Tensor | None, d: t
         use_psum_layout
         and dt == torch.bfloat16
         and aq_dev.type == "musa"
-        and (aq_rows <= 256 or (capturing and aq_rows <= 4096))
+        and (
+            aq_rows <= 256
+            or (capturing and aq_rows <= 4096)
+            or (
+                aq_rows <= int(os.environ.get("DEEPINFER_MUSA_GROUPED_TC_BIG_M_MAX", "4096"))
+                and os.environ.get("DEEPINFER_MUSA_GROUPED_TC_BIG_M", "0") == "1"
+            )
+        )
         and b_sf is not None
         and not is_seq
         and bq.ndim == 3

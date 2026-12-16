@@ -144,6 +144,8 @@ def main(dp_size: int, dp_rank: int) -> None:
     )
     t_build = time.perf_counter() - t_build
     step_profiler.PROFILER.wrap_llm(llm)
+    if os.environ.get("P7_DISABLE_MM", "0") == "1":
+        llm.llm_engine.multi_modal_processor = None
     tok = llm.llm_engine.tokenizer
 
     if rank == 0:
@@ -202,6 +204,65 @@ def main(dp_size: int, dp_rank: int) -> None:
             prefill_lengths = (1024, 4096, 8192) if mode == "profile_baseline" else (1024, 8192)
             for plen in prefill_lengths:
                 pids = _make_cold_prompt_ids(tok, plen, salt=plen + (1 if mode == "profile_baseline" else 2))
+                _ct_print = os.environ.get("P7_CPU_TIMER", "0") == "1" and rank == 0
+                if _ct_print:
+                    from deepinfer.timer import cpu_timer as _ct
+                    _ct.clear()
+                _op_prof = os.environ.get("P7_PREFILL_OPS", "0") == "1"
+                if _op_prof:
+                    step_profiler.PROFILER.reset()
+                    step_profiler.PROFILER.enabled = True
+                _sc = os.environ.get("P7_STEP_COUNT", "0") == "1"
+                _sc_cnt = [0]
+                if _sc and rank == 0:
+                    try:
+                        print(f"[P7] CFG num_gpu_blocks={llm.llm_engine.cache_config.num_gpu_blocks}", flush=True)
+                    except Exception:
+                        pass
+                    print(f"[P7] PRE T={plen} decode_step={int(getattr(llm.llm_engine.scheduler, 'decode_step', -1))} "
+                          f"free_blocks={int(llm.llm_engine.scheduler.get_num_free_gpu_blocks())} "
+                          f"unfinished={int(llm.llm_engine.scheduler.get_num_unfinished_seqs())}", flush=True)
+                if _sc:
+                    _eng = llm.llm_engine
+                    if not hasattr(_eng, "_p7_orig_step"):
+                        _eng._p7_orig_step = _eng.step
+                        _eng._p7_sc_cnt = [0]
+                        _eng._p7_sc_lens = []
+                        _eng._p7_sc_aux = []
+                        def _step_cnt(*a, **k):
+                            _eng._p7_sc_cnt[0] += 1
+                            try:
+                                _sc = _eng.scheduler
+                                _wl = _sc.waiting
+                                _sched = -1
+                                if len(_wl) > 0:
+                                    try:
+                                        _sched = int(bool(_wl[0].schedulable))
+                                    except Exception:
+                                        _sched = -2
+                                _eng._p7_sc_aux.append((
+                                    int(_sc.get_num_free_gpu_blocks()),
+                                    int(_sc.get_sum_prompt_len_waiting()[1]) if isinstance(_sc.get_sum_prompt_len_waiting(), tuple) else -1,
+                                    int(_sc.get_num_unfinished_seqs()),
+                                    int(getattr(_sc, "decode_step", -1)),
+                                    _sched,
+                                ))
+                            except Exception:
+                                _eng._p7_sc_aux.append((-1, -1, -1, -1, -1))
+                            return _eng._p7_orig_step(*a, **k)
+                        _eng.step = _step_cnt
+                        _orig_async = _eng._execute_model_async_step
+                        def _async_wrap(sml, so, *a, **k):
+                            try:
+                                _eng._p7_sc_lens.append([int(m.seqlen_q) for m in sml])
+                            except Exception:
+                                _eng._p7_sc_lens.append([-1] * len(sml))
+                            return _orig_async(sml, so, *a, **k)
+                        _eng._execute_model_async_step = _async_wrap
+                    _eng._p7_sc_cnt[0] = 0
+                    _eng._p7_sc_lens.clear()
+                    _eng._p7_sc_aux.clear()
+                    _sc_cnt = _eng._p7_sc_cnt
                 _, p_ms = _timed_generate(
                     llm, prompt_token_ids=[pids], sampling_params=SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True)
                 )
@@ -209,6 +270,19 @@ def main(dp_size: int, dp_rank: int) -> None:
                 prefill_stats[str(plen)] = {"wall_ms": round(p_ms, 2), "tok_s": round(p_tok_s, 2)}
                 if rank == 0:
                     print(f"[P7] PREFILL T={plen} wall={p_ms:.1f}ms tok_s={p_tok_s:.2f}", flush=True)
+                if _ct_print:
+                    _top = sorted(_ct.times.items(), key=lambda kv: -kv[1])[:14]
+                    print("[P7] CT " + " ".join(f"{k}={v*1000:.1f}" for k, v in _top), flush=True)
+                if _sc and rank == 0:
+                    _ds = int(getattr(llm.llm_engine.scheduler, "decode_step", -1))
+                    _fb = int(llm.llm_engine.scheduler.get_num_free_gpu_blocks())
+                    print(f"[P7] STEPS T={plen} count={_sc_cnt[0]} decode_step={_ds} free_blocks={_fb} lens={llm.llm_engine._p7_sc_lens[:8]} aux={llm.llm_engine._p7_sc_aux[:8]}", flush=True)
+                if _op_prof:
+                    step_profiler.PROFILER.enabled = False
+                    if rank == 0:
+                        _rep = step_profiler.PROFILER.report_dict("prefill", top_k=40)
+                        _ops = " ".join(f"{o['op']}={o['excl_ms']:.1f}" for o in _rep["ops"][:24])
+                        print(f"[P7] OPS T={plen} steps={_rep['steps']} total={_rep['step_total_ms']:.1f} " + _ops, flush=True)
 
         # 6. Save/check P5 golden on rank 0
         if mode == "profile_baseline" and rank == 0:
@@ -251,7 +325,7 @@ def main(dp_size: int, dp_rank: int) -> None:
         _timed_generate(
             llm, prompts=[P5_PROMPTS[0] + "！"], sampling_params=SamplingParams(temperature=0.0, max_tokens=4, ignore_eos=True)
         )
-        pids_prof = _make_cold_prompt_ids(tok, 1024, salt=9991)
+        pids_prof = _make_cold_prompt_ids(tok, int(os.environ.get("P7_PROF_LEN", "1024")), salt=9991)
         _timed_generate(
             llm, prompt_token_ids=[pids_prof], sampling_params=SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True)
         )

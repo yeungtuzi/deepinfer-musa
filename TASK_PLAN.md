@@ -382,3 +382,259 @@
         r14e192g3（graph）：BS1 73.10 ms/tok、BS4 125.77 ms/step、prefill 1024 1659.7 / 8192 5788.5 ms；
         golden 不适用（模型变了，p8_first 1/8）。**EP=4 每卡专家 = 192/4 = 48 = 原 8 卡 EP=8 的 48**，
         per-GPU 形状一致 → 可用作 4 卡功能/性能调试（同配置相对比较）。
+
+  - [x] **关键优化：tilelang GEMM 原位写 C（去 out_idx）**：
+      · 之前 `out_idx=[-1]` → 每次调用分配 M×N bf16 输出 + `d.copy_(out)`；改为 C 参数原位写
+        `kern(af, bf, d)`，`c` 累加改为 `d.add_(c)`。微基准全面变快：
+        M=1024/N=5120/K=5120 0.174→**0.1555 ms**（vs bf16 0.1566，1.01×）；M=4096 0.57→**0.4706**（1.18×）；
+        M=2048 0.28→**0.2422**（1.19×）；M=1024/N=1024/K=4096 0.095→**0.0574**（1.0×）。
+      · 小 M tile 补充（`probe/r14_tl_tile_tune_mid.py`，M=41）：bm 必须 ≤ M（T.copy 限制），只有 bm≤32 可用：
+        M=41/N=5120/K=5120 bm=32/bn=128/th=128 → 0.0472 ms（45.5 TF）；M=256/N=5120/K=5120 256×128 → 0.0529（253.7 TF）。
+      · 4 卡 e192 A/B（graph，热 cache）：r14e192g5（in-place C）= BS1 55.30 ms/tok、BS4 126.43、
+        prefill 1024 **909.1 ms**（g3 1659.7，−45%）、8192 **5680.1**（g3 5788.5）；待 r14e192g6
+        （`DEEPINFER_MUSA_TILELANG_FP8_GEMM=0` 基线）对比。
+      · 单测 6/6 过（in-place C 版）。
+
+  - [~] **4 卡 e192 fp8 A/B（in-place C 后）与方差**：
+      · g6/g8（`DEEPINFER_MUSA_TILELANG_FP8_GEMM=0`，bf16 路，热 cache）：BS1 82.77/71.01（方差 15%）、
+        BS4 120.38/120.04、prefill 1024 1469.4/1504.1、8192 3283.0/3300.4。
+      · g5/g7/g9（fp8 tilelang，热 cache）：BS1 55.30/85.39/71.34、BS4 126.43/126.43/126.47、
+        prefill 1024 909.1/954.2/1654.7、8192 5680.1/5699.6/**3315.9** ⇒ **同配置 8192 方差 1.7×**；
+        不可单次下结论（4 卡 e192 + musa-stress 占 4–7 卡 99% 背景下）。
+      · 1024 profile 对比（g7 fp8 vs g8 基线）：step_total 882 vs 979 ms（fp8 −10%）；
+        `fp8_fp4_gemm_nt` 202 calls 65.3 vs 54.5 ms（tilelang 反慢 10.8ms）；`bf16_gemm_nt` 1334/159.7 vs
+        1595/210.6。8192 profile（g9）step_total 1830 ms、`fp8_fp4_gemm_nt` 202 calls 153.4 ms。
+      · bench_p7 新增 `P7_PROF_LEN`（profile 采样长度，默认 1024；8192 profile 已可采）。
+      · 待：同 config 多次取中位，或等 8 卡空闲后测；重点确认 in-place C 是否让 prefill 真的变快。
+
+  - [x] **多次中位（med2，4 卡 e192，graph，热 cache，3+3 次）**：
+      · fp8：BS1 54.43/71.63/71.32 → **中位 71.32**；BS4 125.65/125.92/124.89 → **125.65**；
+        prefill 1024 897.87/912.16/903.66 → **903.66**；8192 3318.22/5699.56/3306.32 → **3318.22**。
+      · base（`DEEPINFER_MUSA_TILELANG_FP8_GEMM=0`）：BS1 55.65/86.30/86.28 → **86.28**；
+        BS4 120.62/121.26/120.49 → **120.62**；1024 847.97/1518.52/838.26 → **847.97**；
+        8192 3316.68/5675.56/5796.14 → **5675.56**。
+      · **两态波动**（快/慢 ~1.5–1.7×）：BS1 55/71–86、1024 850–910/1500、8192 3317/5700；
+        **快态对比**：BS1 55.65 vs 54.43（1.02×）；BS4 120.62 vs 125.65（fp8 慢 4%）；
+        1024 847.97 vs 897.87（fp8 慢 6%）；8192 3316.68 vs 3306–3318（持平）⇒ **充分预热后 fp8 在 e2e 与
+        bf16 基本持平，无明显加速**（微基准 M=1024 1.01× / M≥2048 1.18–1.19×）。
+      · 假说：e2e 的 202 个 `fp8_fp4_gemm_nt` 调用含小 M（41/45/46，tilelang 比 bf16 慢很多）+ fold_a 0.02ms
+        + tvm_ffi per-call；下一步：测 202 calls 的 M 分布/耗时，小 M 回退 bf16，或把 fold 融入 kernel。
+
+  - [x] **同进程交替 A/B（`probe/r14_e192_ab_interleave.py`，4 卡 e192，每轮交替切 env）**：
+      · prefill 1024：fp8 **792.9** vs bf16 820.9 ms（fp8/bf16=**0.966**，−3.4%）；
+        prefill 8192：fp8 **3218.2**（3217–3219 非常稳）vs bf16 3320.1（其中一次 5634 outlier）
+        → **0.969**（−3.1%）。
+      · 微基准（同路径对比）：1024 的 4 个 prefill shape tl vs shim bf16（dequant+matmul）：
+        N=1792/K=5120 0.0735 vs 0.1789（2.29×）、N=5120/K=8192 0.2024 vs 0.4413（2.18×）、
+        N=4608/K=5120 0.1574 vs 0.2564（1.63×）、N=5120/K=2304 0.1095 vs 0.1449（1.30×）
+        ⇒ 每层 0.543 vs 1.022 ms，×40 层省 ~19 ms（prefill 1024 的 ~2%）。
+      · **结论**：fp8 linear GEMM 自身快 1.3–2.3×，但 prefill 时间大头不在它：
+        1024 profile：`m_grouped_fp8_fp4_gemm_nt_contiguous` 223.9ms(25%)、`bf16_gemm_nt` 159.7ms(18%)、
+        `deep_ep.combine` 72.6、`fp8_fp4_gemm_nt` 65.3、flash_mla 53 等。
+        ⇒ 想「显著快」需扩到 MoE grouped GEMM / bf16_gemm_nt 调用点；单 linear 只值 ~3%。
+      · 另记：`fp8/bf16` 两种态（快/慢 1.5–1.7×）在同进程交替时消失 → 系统态切换所致；
+        fp8 的 8192 值稳定（3217–3219）。
+
+  - [x] **扩展调查：MoE grouped GEMM（224ms）与 bf16_gemm_nt（160ms）**
+      · `_grouped_gemm_impl`（shim）：prefill 大 M（aq_rows>256，非 capturing）时 `is_mxfp4_b` 为 False →
+        走 general 路：`a = _dequant(a)`（整块 bf16），再 per-expert `get_bg(g)` dequant MXFP4→bf16 +
+        `bf16_gemm_nt`（use_psum_layout 循环）。可选项：`DEEPINFER_MUSA_PREFILL_GROUPED_MM=1`（走
+        `dequant_mxfp4_active_bf16_musa` + `torch._grouped_mm`）。
+      · 同进程 A/B（`probe/r14_e192_grouped_ab.py`，4 卡 e192）：PREFILL_GROUPED_MM 0/1：
+        prefill 1024 1365.1 vs 1403.0（0.973）、8192 5583.5 vs 5545.3（1.007）⇒ **无改善**；
+        且该 run 完全处于慢态（8192 ~5.5s），说明快慢态在 run 之间/之内都随机出现（round1 1024 sticky
+        1378/799、round2 反过来）。
+      · `DEEPINFER_MUSA_TRITON_GROUPED_FP4=1`（`m_grouped_mxfp4_gemm_triton`）在大 M prefill 下
+        **hang**（init 18:04 后无输出 10 分钟，GPU 0%，CPU 200%；triton 编译 18:04 已完成；
+        按精确 PID kill，GPU 0-3 回到 0 MiB）。**勿重复**（记为 hang）。
+      · 备注：`bf16_gemm_nt` 1334 calls/159.7ms（1024 prefill）中相当一部分是 grouped per-expert 的嵌套调用；
+        不是独立可换的。下一步可选：大 M 也用 `mxfp4_grouped_triton_musa` 的 tc_graph 路径（要放开
+        `is_mxfp4_b` 的 aq_rows≤256 限制）或为 grouped 写 tilelang fp8/fp4 GEMM。
+
+  - [x] **方向 1：放开 grouped tc_graph 路径到 aq_rows>256（`DEEPINFER_MUSA_GROUPED_TC_BIG_M`）**：
+      · shim `_grouped_gemm_impl` 的 `is_mxfp4_b` 条件加 env 开关（默认 0，不改原行为）：
+        `aq_rows <= int(os.environ["DEEPINFER_MUSA_GROUPED_TC_BIG_M_MAX"]) (default 4096)` 且 BIG_M=1。
+        `mxfp4_grouped_triton_musa.m_grouped_fp8_mxfp4_swar_tc_graph_musa` 的 `M>4096` 也改为同 env 上限。
+      · **同进程 A/B（`probe/r14_e192_big_m_grouped_ab.py`，4 卡 e192）**：
+        `BIG_M=1` vs `0`：prefill 1024 fp8 **805.9** vs 1417.8 → **0.568（快 1.76×）**（三次：1399.8/821.8/793.6 vs
+        1423.3/1440.7/1434.1）；prefill 8192 3254.2 vs 3229.6 → **1.008（持平）**。
+      · 8192 持平原因猜：8192 大 chunk（M=8192）时 `m_limit` 默认 4096 → swar 返回 False；已支持 env
+        `BIG_M_MAX=8192` 并重跑 a3（结果待查）。加了 `DEEPINFER_MUSA_SWAR_DEBUG=1` 的 debug 打印。
+
+      · **后续 ab2（default MAX=4096）复现**：1024 fp8 805.9 vs bf16 1417.8 → **0.568**；8192 1.008 持平。
+        **ab3（`BIG_M_MAX=8192`）**：1024 1533.0 vs 1396.8（**1.098，变慢**）、8192 1.002。
+        ⇒ **BIG_M=1（MAX 默认 4096）对 1024 prefill 稳定快 ~1.76×；把 MAX 放到 8192 反而伤 1024**
+        （疑 M>4096 的 swar 慢）。**建议用默认 4096**。
+      · SWAR debug（`DEEPINFER_MUSA_SWAR_DEBUG=1`，swar_dbg1）：prefill 时 aq_rows（dispatch 后每层总）多为
+        48–168，也有大 M（到 7943）；[SWAR] OK 覆盖到 M=7943；有 36 次 bsf-unsafe（b_sf 不在 112..124 → fallback）。
+
+  - [~] **方向 2：大 M grouped GEMM 的 tilelang 版（进行中）**
+      · 形态：SWAR 后 `a8[M,K] fp8 + bsc[M,K/128] fp32 + w8[E,N,K] fp8 + psum[E]` → `d[M,N] bf16`
+        （现由 Triton `_grouped_fp8_blk128_mm_graph_kernel` 算，bm=32/bn=64/bk=128）。
+      · 写了 `probe/r14_tl_grouped_fp8.py`（tilelang TMA/SQMMA grouped：grid (N/BN, E)，
+        `for mi in T.serial(T.ceildiv(end-start, BM))` + `for k in Pipelined`）。
+        BM=32/BN=128/BK=128/th=128 → **1.06 ms**（M=1024,E=48,N=5120,K=5120），但 **cos 0.71（数值不对）**；
+        去 swizzle 仍 0.80 ⇒ 疑 **tile 末尾越界覆盖下一专家行**（tilelang 不知 end 边界；T.copy/C 写 mask 需要加）。
+        正确性修正待做（boundary predicate 或 per-expert 调 fp8_gemm_nt_tilelang）。
+      · 备注：方向 1（SWAR fp8 grouped）已让 1024 prefill 快 1.76×，方向 2 的额外收益需要先修好其 correctness。
+
+      · **修好 correctness**（masked store：`T.Parallel` 里 `if m+i<end: C[m+i, ...] = C_local[i,j]`）→
+        cos **0.99999**。速度：BM=32/BN=64/BK=128/th=128 **1.019 ms**（M=1024,E=48,N=5120,K=5120）；
+      · **同口径对比**（`probe/r14_triton_grouped_breakdown.py`）：现役 Triton SWAR 全路径 2.755 ms =
+        rescale 0.031 + **dequant(SWAR112 mxfp4→fp8) 1.707** + grouped gemm ≈ 1.02；⇒ **tilelang grouped
+        gemm 与 Triton grouped gemm 持平（1.019 vs 1.02）**；**SWAR 路径的大头是 b 的 fp4→fp8 dequant
+        1.707 ms**（~1.1 TB/s，带宽受限）。
+      · 机会：weights 固定 → **w8 dequant 可缓存**（按 bq/bsf data_ptr；全 E 版），每次省 ~1.7 ms/层
+        （1024 prefill 40 层 → ~68 ms）。
+
+      · **w8 缓存实现**（`mxfp4_grouped_triton_musa._get_cached_w8_fp8` + env `DEEPINFER_MUSA_SWAR_W8_CACHE=1`，
+        LRU 上限 `DEEPINFER_MUSA_SWAR_W8_CACHE_MAX` 默认 6）：按 (bq.data_ptr, bsf.data_ptr, E, N, K) 缓存
+        全专家 dequant 的 fp8 tensor（用 ps_full=[1..E] 一次 dequant）。微基准：
+        **2.7477 → 1.0437 ms（2.63×）**（M=1024,E=48,N=5120,K=5120）。
+        注意显存：每 weight w8 = E*N*K bytes（N=4608,K=5120,E=56 ≈ 1.3 GB）→ LRU 6 约 ~5-6 GB。
+      · 待 e2e A/B（`probe/r14_e192_w8cache_ab.py`，BIG_M=1 固定，切换 W8_CACHE 0/1）。
+
+      · **W8 cache 首轮 A/B 遇到 OOM**（`W8_CACHE_MAX=6` 占 4–6 GB；e192 4 卡 70.3/79.9 GiB）→ 改 `MAX=2`。
+      · **发现「两态波动」真凶**：此前多次 run 留下**残留进程**占用 GPU（如 18:22 的 big_m_grouped_ab rank 进程、
+        w8cache OOM 后的进程）→ 旧进程还跑在新进程之外时 → 「慢态」。清掉（kill 精确 PID）后 GPU 0–3
+        全 0 MiB、无 spawn 进程 ⇒ **以后测量前必须先确认 `mthreads-gmi` 0 MiB + 无残留 spawn**。
+      · W8 cache e2e A/B（`w8cache_ab3`，清 GPU、MAX=2、BIG_M=1）重跑中。
+
+      · **W8 cache e2e A/B（w8cache_ab3，MAX=2，BIG_M=1，清 GPU）**：1024 fp8 1444.0 vs 1383.1（1.044 略慢）、
+        8192 5524.3 vs 5516.6（持平）；round1 快态 774.4 vs 768.4（也持平）⇒ **e2e 无收益**。
+        原因：**40 层 × 2 个 MoE weight（80 个 key）≫ LRU 容量（MAX=2→2 个）→ 每次 evict → miss**；
+        80 个全缓存需 ~80 GB 显存，装不下。微基准（单 shape 重复）的 2.63× 只在「同一 weight 多次调用」时体现。
+      · 注：清 GPU 后「双态」（1024 774/1444、8192 3222/5524）仍在 → 双态不是残留进程造成。
+
+  - [x] **最终 A/B 复测（4 卡 e192，干净 GPU，A/B 交替 3 轮，中位数；A=2ef9c9f，B=今日优化）**：
+      · A：BS1 71.02 ms/tok（14.08）、BS4 125.36 ms/step（31.91）、prefill 1024 903.7 ms（1,133 tok/s）、
+        8192 5,723.2 ms（1,431 tok/s）；B：BS1 68.36（14.63）、BS4 124.57（32.11）、1024 1,574.0（651）、
+        8192 3,344.2（2,450）。
+      · 双态仍在（1024 在 ~860–1,070 vs ~1,570；8192 在 ~3,280–3,360 vs ~5,630–5,790 之间 flip），
+        且**与 A/B 无关**（A/B 交替后两版本都出现在两态）；decode/BS4 稳定（BS1 ~56–72、BS4 ~124–126）。
+        ⇒ prefill 中位数比较在噪声内；BS1/BS4 B 略快（3/3 轮都更快）。
+      · README 新增 Round 14 表（单开一张：**4× MTT S5000 + 剪枝模型 n_routed_experts 384→192、EP=4**，
+        A/B 中位数 + 双态说明）。A/B 切换脚本 `scripts/ab_switch_e192.sh` / `scripts/run_ab_e192.sh`；
+        版本快照在 `notes/ab_versions/{A,B}`。
+      · 结束时 worker 已同步 B 版（md5 三路一致）；GPU 0–3 0 MiB、无残留进程。
+
+  - [!] **稳定性（双态）调查 + 带 env 的 A/B 复测（4 卡 e192）**
+      · 现象：prefill 1024 在 ~900 ms / ~1,600 ms 之间、8192 在 ~3,340 ms / ~5,650 ms 之间**逐次随机**切换，
+        且**两个长度相互独立**（可能一个快一个慢）；清空 GPU（0 MiB、无 spawn）后仍在；GPU0 clock 1750MHz
+        / 377W / 34°C 全过程不变（`notes/clock_watch.log`）；BS1/BS4 稳定（BS4 ~124–126）。
+      · cpu_timer（`P7_CPU_TIMER=1`，ct1 快 / ct2、ct3 慢）：慢态 wall 1627 → engine_step 1630、
+        run_workers 1618、**launch_forward 1504**（快态 840）；schedule/sample/prepare_input 都不变
+        ⇒ 差异全部在 eager model forward 内。
+      · 慢态 op profile（`P7_PREFILL_OPS=1` po1，1024 慢 1630）：所有算子约 2×：
+        grouped 440（快 229）、bf16_gemm_nt 386（174）、fp8_fp4_gemm_nt 151（58）、flash_mla 90（51）、
+        deep_ep.combine 136（69–90）、dispatch 67（38–41）。**steps=1（慢）vs steps=2（快）**（未定性）。
+      · torch profiler 结果（`notes/torchprof_state.log`）开销不定，只作参考：dev_kernel_sum 725→2850。
+      · **带 env 的 A/B 重测**（B 设 `DEEPINFER_MUSA_GROUPED_TC_BIG_M=1`；之前 runner 忘设 env → 那是
+        「无提升」的主要原因之一）：A 中位 BS1 68.73 / BS4 125.93 / 1024 909.98 / 8192 3358.2；
+        B 69.61 / 124.15 / 918.14 / 3330.97 ⇒ **e2e 基本一致（≤1%）**。
+      · ⇒ 之前 BIG_M 同进程 A/B 的 1024「800 vs 1400」很可能混入了双态（1.76× 不可信）。
+        今日 fp8 路径 e2e 的可证实收益：tilelang fp8 linear 同进程 A/B −3.1%（1024）/ −3.4%（8192）。
+
+## R14 当前状态快照（2026-12-16 22:10，未 push）
+
+- 分支 `musa-port`；最后提交 `2ef9c9f`（剪枝脚本）；**以下改动未提交**：
+  · `deepinfer/musa_ops/kernels/fp8_gemm_tilelang_musa.py`（in-place C、tile 调优）
+  · `deepinfer/musa_ops/kernels/mxfp4_grouped_triton_musa.py`（`BIG_M_MAX`、`SWAR_DEBUG`、W8 cache）
+  · `deepinfer/musa_ops/shims/deep_gemm_shim.py`（`DEEPINFER_MUSA_GROUPED_TC_BIG_M`）
+  · `scripts/bench_p7.py`（`P7_PROF_LEN`、`P7_CPU_TIMER`、`P7_PREFILL_OPS`）
+  · `scripts/ab_switch_e192.sh` / `scripts/run_ab_e192.sh`、`notes/ab_versions/{A,B}`
+  · `README.md` Round 14 表（**数字是旧 A/B 中位，已被新 A/B 取代，待改**）
+  · `TASK_PLAN.md`、probe/*（tilelang grouped、w8 cache、state 诊断等）
+- 4 卡 e192（剪枝 n_routed_experts 384→192，EP=4）最新 A/B（带 `BIG_M=1` env）：
+  A：BS1 68.73 / BS4 125.93 / 1024 909.98 / 8192 3358.2；
+  B：69.61 / 124.15 / 918.14 / 3330.97 ⇒ e2e 基本一致（≤1%）。
+- 已知：**双态**（1024 在 ~900 / ~1600、8192 在 ~3340 / ~5660 随机切换、两长度独立；全在 launch_forward，
+  耗时中所有算子约 2×；时钟/功耗/温度不变；清 GPU 后仍在）。**未解**。
+- 结论：今日 fp8 路径 e2e 可证实收益只有 tilelang linear 同进程 A/B 的 −3.1%/−3.4%；微基准 2×/1.76× 不等于 e2e。
+
+  - [~] **双态排查（2026-12-16 22:10 起）**：
+      · `probe/r14_prefill_steps.py`（每步 sync 的 per-step wall）与 `r14_prefill_stepcount.py`（计 step 次数）：
+        **fresh LLM 的 1024 prefill = 71–73 steps、total ~3,300 ms**（多数 step ~36.5 ms，有 1 步 700–850 ms）。
+      · `bench_p7` 的 [5] 1024（warm 后）实测 **901.9 ms / steps=3**（`P7_STEP_COUNT=1`，sc1）。
+        ⇒ **同一个 1024 prompt：bench 是 3 step / 900 ms，fresh probe 是 71 step / 3,300 ms**；
+        chunk 划分（scheduler 状态）差异极大。**下一步查 chunk 大小由什么决定**（是否与
+        之前的 request/缓存/调度器内部状态有关），以及双态是否就是 chunk 数变化。
+      · 注意 probe 里每次 step 后 sync 会放大 per-step 时间，不能直接和 bench 比较绝对值；
+        但 step 次数是确定的。
+
+  - [~] **双态排查续（22:30–23:05）**：
+      · 「70 空步」来源查明：`csrc/engine/scheduler.hpp` 的 NORMAL 引擎 prefill 尝试点：
+        `is_all_point = (decode_step % prefill_attempt_interval == 0)`，默认 `prefill_attempt_interval=70`、
+        `prefill_any_attempt_interval=100`（environ.py）。**bench_p7 在 LLM 创建前 setdefault 两者=1**（line 111-112）
+        → 每步都能 prefill 尝试；我的 probe 只调了 setup_common_env（这两个 env 不在其内）→ 默认 70
+        → 空 decode step ×69 + 1 次 prefill = 71 steps、~3,300 ms（`[SL]`/`[STEPS]`）。
+      · bench（env=1）的 [5]：[5] 前 `decode_step=65`、free_blocks=2777x、unfinished=0；
+        快态 1024：3 steps / 890–940 ms；8192：3 steps / 3314–3324 ms（sc1–sc4 连续 4 次快态、全 3 步）。
+      · 未抓到 bench 中的慢态（sc5–sc8 在跑）→ 慢态下的 step 数是不是仍=3 待定。
+      · `bench_p7` 的 P7_STEP_COUNT 曾递归（每次 plen 重复包装 eng.step）→ 已修为只包装一次。
+      · musa-stress-4 仍占 GPU 4–7 (99%)；GPU0-3 正常。
+
+  - [~] **双态 = placeholder 步数不同（23:05–23:20 的发现）**：
+      · 快态 1024（sc8）：3 steps，lens `[[], [1024], []]`（1 空 + 1024 + 1 空），wall 890；
+        快态 8192：3 steps `[[], [8192], []]`，3299。
+      · **慢态 1024（sc7）**：5 steps，lens `[[], [1024], [], [], []]`，wall 1633；慢态 8192（sc5）：5 steps，5678。
+        ⇒ **慢态 = 额外 2 个空（placeholder）步**。反推：placeholder 步的代价 ≈ (1633-890)/2 ≈ 366 ms；
+        1024 prefill 本体 ≈ 170 ms（因为 `is_placeholder` 仍执行一次完整 model forward +
+        sample：`worker.py:124-129` 构造 `_placeholder_seq_metadata(is_prompt)` 并 `execute_main_model`）。
+      · placeholder 来源：scheduler 对 NORMAL 引擎的 prefill 尝试点投票 `want = (gpu_cache_usage <= 0.9)
+        && _has_prefill_waiting()`（`csrc/engine/scheduler.hpp:313`, `_has_prefill_waiting` 看
+        `waiting.front()->schedule.schedulable`），want=False → `_schedule_decode`（无 running → 空）→
+        `execute_model_step(is_placeholder=True)` 仍在跑全模型 forward。
+      · **待定**：为什么有时多出 2 个空步（变慢）；正加 per-step 的 aux 打印
+        （free blocks / waiting prompt len / unfinished / decode_step）到 bench 找触发条件。
+
+      · **慢态细节（sc7 / sc12）**：
+        - sc7 1024：5 steps，lens `[[], [1024], [], [], []]`，1633 ms；
+        - sc12 8192：5 steps，lens `[[], [], [], [8192], []]`，5646 ms；aux（free, waiting_len, unfinished, decode_step）逐 step：
+          `(27765,8192,1,1) (27765,8192,1,2) (27765,8192,1,0) (27765,8192,1,1) (27701,0,1,0)`
+        - 快态 sc9–sc11 8192：3 steps `[[], [8192], []]` aux `(…,1) (…,2) (…,0)`。
+        - ⇒ 慢态 = 在第一次 prefill attempt（decode_step=1）时 scheduler 返回空（`want` false 或 `_schedule_prefill`
+          空手）→ 走过 2 个额外的 placeholder step（全模型 forward），到下一个 attempt point 才真正做 prefill。
+        - 已排除的候选：waiting 非空（1024/8192）、unfinished=1、free_blocks 很多且与快态相同。
+          待查：`get_gpu_cache_usage()>0.9`（需 total blocks 数）或 `waiting.front().schedule.schedulable`。
+
+  - [~] **双态根因 Candidate（23:30–23:40）：mm processor 让 prompt 的 schedulable=False 直到异步 fetch**
+      · aux 显示快态 sc13 8192：`(27763, 8192, 1, decode_step=1, schedulable=0)` → 下一步 `(…, 2, 1)` → 再下一步才 `[8192]`；
+        `waiting.front().schedule.schedulable` 初值 0。
+      · 来源：`deepinfer/entrypoints/llm.py:159-160`：`if multi_modal_data is None and self.llm_engine.multi_modal_processor is not None:
+        multi_modal_data = dict(image_bytes=[], image_sizes=[])` → 文本 prompt 也带非 None 的 mm dict
+        → `pybind_sequence.cpp:35` 里 `schedulable = init.input.multi_modal_data.is_none()` → **False**
+        → 必须等 `multimodal_processor.add()` 入 worker 队列 → 每 step 的 `multi_modal_fetch` → `fetch()` 收到结果 → `set_schedulable(id)`。
+      · 因此在等待 mm 返回的若干 step 里 `want=False`（`_has_prefill_waiting()` 看 waiting.front().schedulable）→
+        `_schedule_decode`（无 running → 空）→ `execute_model_step(is_placeholder=True)` 仍跑完整 forward
+        ≈ 366 ms/步。**快/慢态 = 这个 mm 异步返回等待 0 步 vs 2 步**（timing 决定）。
+      · 验证中：`P7_DISABLE_MM=1`（bench 建好 LLM 后把 `llm_engine.multi_modal_processor=None`）→ 预期
+        prefill 恒为 3 steps（无额外 placeholder）。
+
+  - [x] **根因验证（P7_DISABLE_MM=1，bench 建好 LLM 后 `llm_engine.multi_modal_processor=None`）**：
+      · mmn1：1024 **2 steps / 827.4 ms**；8192 **2 steps / 3243.9 ms**；`schedulable=1` 从第 1 步起
+        （aux `(…,65,1)`）→ 无额外 placeholder。
+      · 对比无此设置：快态 3 步（1 个 placeholder），慢态 5 步（3 个 placeholder）。
+      ⇒ **确认：文本 prompt 被塞了非 None 的 mm dict（`llm._add_request` 的 `dict(image_bytes=[], image_sizes=[])`）
+        → `schedulable=False` → 要等 mm worker 跨进程队列返回-fetch→`set_schedulable` 才可调度；
+        等待步数（0 / 2…）随 timing 变化 → 多跑的 placeholder 步（完整 forward ~366 ms）→ 双态。**
+      · 修复方向（待做）：text-only（image_sizes 为空）请求在 `MultimodalProcessor.add` 同步完成 / 直接
+        set_schedulable（不经过 worker 队列）。需确认 model forward 是否依赖 mapper 产出的 mm keys。
+      · 期间遇到：mm run 首次因端口 29560 冲突挂起（旧进程占用）→ 按 PID kill 干净后重跑正常。
+
+  - [x] **修复（2026-12-16 23:50）**：`deepinfer/ve/multimodal_processor.py` 的 `MultimodalProcessor.add`：
+      text-only（`image_sizes` 为空且无 `image_spans`）的请求 → 在主进程同步调用 `multi_modal_mapper`
+      （只产全 0 的 `mm_token_type`），写回 `multi_modal_dict`，并 `scheduler.set_schedulable(id)`；不走
+      worker 跨进程队列。其它（含图）请求路径不变；无 `segment_input`（ve_failed）也安全（`_seg is None`）。
+      · 验证（mmf1–3，带 P7_STEP_COUNT=1，未设 DISABLE_MM）：1024 **2 steps / 865.4、853.2、866.1 ms**；
+        8192 **2 steps / 3274.4、3283.8、3369.8 ms**；schedulable=1 从第 1 步起。**双态消失（3×3 全单态）**。
+      · `P7_DISABLE_MM=1` 时也是 2 steps / 827.4 / 3243.9 ms（一致）。
+  - [~] **在稳定基线上复测 A/B**（`scripts/run_ab2_e192.sh`，3 轮交替；只切 3 个源文件
+      `scripts/ab_switch_src_e192.sh`，bench/mm 修复不动；B 带 `DEEPINFER_MUSA_GROUPED_TC_BIG_M=1`）→ 进行中。
+
+  - [x] **稳定基线 A/B 完成（2026-12-17 00:15）**：`run_ab2_e192.sh`（只切 3 源文件；bench/mm 修复共用；B 带 BIG_M=1），3 轮交替：
+      · A：BS1 68.05 / BS4 125.22 / 1024 850.2 / 8192 3327.6（各轮 1024 = 879.8, 850.2, 829.6）
+      · B：BS1 68.77 / BS4 122.99 / 1024 818.7 / 8192 3260.5（1024 = 815.9, 825.1, 818.7）
+      · 1024 A 三次全 > B 三次（3/3）→ −3.7%；8192 −2.0%；BS4 −1.8%；BS1 持平。全部 2 steps、无 placeholder。
+      · README Round 14 表已更新为新数字 + 稳定性根因与修复说明。
+      · worker 文件与本地一致（B + mm 修复）；GPU 0-3 空、无残留进程。
