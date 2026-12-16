@@ -371,3 +371,14 @@
   - **RC#7–RC#8**：修 `mqa_logits_musa`/`deep_gemm_shim` `FP4_INDEX_KV_FORMAT` 块级 `[blk*64 data | blk*4 sf]` 布局、透传 `block_tables`/`klen`/`query_indices`、E4M3 次正规 `2^-9` LUT；修 `core_ops.py` `compress_and_update_state_decode_tl` 零长负取模与 `convert_kv_index_tl` `-1` 处理。
   - **RC#9**：对照真实 DeepSelect CUDA 内核（`v3_cluster/topk_select.cuh:11` / `common_parts.cuh:856-945` / `deep_select.py:245-246`），修复 `deep_select_shim` 把 `sorted_index=True` 写反导致 Pass #7（`klen=9`）时 partial block 排前触发 `L24.post` NaN 与多卡漂移。
   - **门禁与回归**：`p4_20261214_210155` `runner_rc=0 timed_out=0`，8/8 `CLOSE OK`、`EXIT code=0`（`wall=205.4..205.6s`、`TTFT=5520.4 ms`、`decode=1768.08 ms/tok`、`#GPU blocks=95936`、`vram_used=59.98 GiB`），8 卡全部输出逐字一致流利中文 `' 我是个热爱生活、喜欢探索新鲜事物的人，既能在安静读书时'`，`p4_text_check.py` 与 **`P4 GATE: PASS`**；`tests/musa` 26 文件 369 项全量验证通过（详见 `docs/acceptance/P4_STATUS.md`、`docs/acceptance/P4.md`、`docs/musa/T13V_DEEP_SELECT.md`）。
+
+  - [x] **4 卡剪枝模型调试**（musa-stress 占 4–7 卡期间，GPU 0–3 可用）：
+      · `scripts/prune_deepseek_experts.py`（raw safetensors IO，无需 torch）：`n_routed_experts 384→192`，
+        `layers.*.ffn.experts.N` 留 N<192，`layers.*.ffn.gate.{weight,bias,bias_vl}` 截 192 行；
+        dspark/mtp（128 专家）不动；注意 gate 截断仅 `.ffn.gate.`（`attn.compressor.wgate.weight` 是 [512,5120]，
+        勿截）；tokenizer json 要一并复制。产物 `/data/models/deepseek-ai/DeepSeek-V4.1-Flash-1017-e192`
+        （340.7 GiB，48 shards）。
+      · **4 卡 EP=4 能装下**：READY rank=0/4 llm_init=111.48s **vram_used=70.36 GiB/卡**；
+        r14e192g3（graph）：BS1 73.10 ms/tok、BS4 125.77 ms/step、prefill 1024 1659.7 / 8192 5788.5 ms；
+        golden 不适用（模型变了，p8_first 1/8）。**EP=4 每卡专家 = 192/4 = 48 = 原 8 卡 EP=8 的 48**，
+        per-GPU 形状一致 → 可用作 4 卡功能/性能调试（同配置相对比较）。
