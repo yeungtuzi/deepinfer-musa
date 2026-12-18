@@ -1355,3 +1355,25 @@
 
 ⇒ T=1024 **1.65~1.68×**（480/487 vs 805），T=8192 **~8%**（3004/3011 vs 3247），decode 无退化；
 两次图开数字一致（±1.5%），GOLDEN CHECK 两次都与基线相同。
+
+## 长 prompt 桶切分（chunk_checkpoints，pfg104~113）
+
+实现：`LLMEngine._prefill_graph_chunk_checkpoints()`（`deepinfer/engine/llm_engine.py`）在
+`DEEPINFER_PREFILL_CUDA_GRAPH=1` 且 `scheduler_config.chunked_prefill` 时，按已捕获桶集合把单个 prompt
+的 chunk 边界写进 `seq.chunk_checkpoints`（贪心取最大桶：4500 → 4096+404；13000 → 8192+4808）；
+`scripts/bench_p7.py` 加 `P7_PREFILL_LENS` 覆写测量长度。开关 `DEEPINFER_PREFILL_GRAPH_CHUNK`（**默认 0**）。
+
+实测（4× S5000，e192，EP=4，TL_GROUPED=1，TL_GROUPED_MAX=262144；每格两次 warm 测量）：
+
+| 场景 | 图关（eager 单步） | 图开 + 切分 | 备注 |
+|---|---|---|---|
+| T=4500（4096+404） | 2110.4 / 2055.5 ms | 2210.0 / 2137.1 ms（另一次 2224.5） | 切分反而慢 ~5% |
+| T=4096 单独 | 1967.4 / 1899.5 ms | 1567.4 / 1568.7 ms（bucket 命中） | 图在 4K 仍快 1.21× |
+| T=4500 首次 | 40613 ms | 31799 ms | 首次含新 shape 的 TileLang/Triton JIT，勿用于比较 |
+| T=13000 单步 | OOM（`Tried to allocate 814 MiB`, 361 MiB free） | — | 单步 13K 超出当前 KV 预算，未测成 |
+
+结论：`[PFG] miss total_q=404 seqlen_q=404 seqlen_k=4500` 证明 4096 段命中图、尾段走 eager；
+但带 context 的尾段（404 token / seqlen_k=4500）实测 ~600 ms，抵消了 4096 段省下的 ~330 ms
+⇒ 在“只有 fresh 桶图”的前提下切分不划算，故默认关闭，等有带 context 的 tail 图再启用。
+
+- pfg114（默认关切分 + 三桶图）复验：T=1024 484.4ms、T=8192 3012.7ms、GREEDY64 4005.1ms、GOLDEN CHECK 同基线 ⇒ 默认路径无变化。

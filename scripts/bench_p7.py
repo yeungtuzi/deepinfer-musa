@@ -201,7 +201,9 @@ def main(dp_size: int, dp_rank: int) -> None:
 
         # 5. Cold Prefill benchmark (skipped in golden_only mode)
         if mode != "golden_only":
-            prefill_lengths = (1024, 4096, 8192) if mode == "profile_baseline" else (1024, 8192)
+            prefill_lengths = tuple(int(x) for x in os.environ.get("P7_PREFILL_LENS", "").split(",") if x) or (
+                (1024, 4096, 8192) if mode == "profile_baseline" else (1024, 8192)
+            )
             for plen in prefill_lengths:
                 pids = _make_cold_prompt_ids(tok, plen, salt=plen + (1 if mode == "profile_baseline" else 2))
                 _ct_print = os.environ.get("P7_CPU_TIMER", "0") == "1" and rank == 0

@@ -468,6 +468,36 @@ class LLMEngine:
             offline_inference=engine_args.offline_inference,
         )
 
+    def _prefill_graph_chunk_checkpoints(self, prompt_len: int) -> list[int] | None:
+        """Chunk boundaries so a single-request prefill lands on captured prefill-graph buckets.
+
+        With DEEPINFER_PREFILL_CUDA_GRAPH=1 a long prompt is split at bucket boundaries (e.g. 4500 tokens with
+        buckets 1024/4096/8192 -> 4096 + 404); the fresh chunk replays its captured graph and the tail runs eager.
+        Returns None when the feature is off or nothing would be split.
+        """
+        # experimental: measured ~5% slower than one eager step at T=4500 (4096-chunk graph saves ~330 ms,
+        # but the chunked tail step with context costs ~600 ms for 404 tokens) -> off unless asked for.
+        if os.environ.get("DEEPINFER_PREFILL_GRAPH_CHUNK", "0") == "0":
+            return None
+        if not envs.DEEPINFER_PREFILL_CUDA_GRAPH or not self.scheduler_config.chunked_prefill:
+            return None
+        buckets = sorted(
+            {int(b) for b in str(envs.DEEPINFER_PREFILL_CUDA_GRAPH_BUCKETS).split(",") if b.strip()},
+            reverse=True,
+        )
+        if not buckets:
+            return None
+        checkpoints: list[int] = []
+        pos = 0
+        remaining = prompt_len
+        for bucket in buckets:
+            while remaining >= bucket:
+                pos += bucket
+                remaining -= bucket
+                if pos < prompt_len:
+                    checkpoints.append(pos)
+        return checkpoints or None
+
     @cpu_timer.record("add_request")
     def add_request(
         self,
@@ -612,6 +642,8 @@ class LLMEngine:
             else:
                 so_pending = True
 
+        if chunk_checkpoints is None:
+            chunk_checkpoints = self._prefill_graph_chunk_checkpoints(int(prompt_token_ids.shape[0]))
         if chunk_checkpoints is not None:
             seq.chunk_checkpoints = chunk_checkpoints
         # Add the sequence group to the scheduler.

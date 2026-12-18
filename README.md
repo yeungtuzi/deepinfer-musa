@@ -160,8 +160,14 @@ Measured on 4 SM100 GPUs for prefill and 64 for decode — each within one scale
   (isolated single-rank repro passes, so the trigger is the multi-rank graph context; unresolved).
   `PrefillCudaGraphRunner.capture` therefore sets `DEEPINFER_MUSA_PPF_FALLBACK_GATE=1` around the prefill
   capture, so the captured graph uses the torch gate fallback; decode graphs and eager steps keep the fast gate.
-- **Gains:** `T=1024` ×1.65–1.68 (805 → 480/487 ms), `T=8192` ~8% (3,247 → 3,004/3,011 ms), decode and
-  `GREEDY64` unchanged. Long prompts that exceed a bucket are not split yet (no `4K+1K` decomposition).
+- **Gains:** `T=1024` ×1.65–1.68 (805 → 480/487 ms), `T=4096` ×1.21 (1,900 → 1,568 ms),
+  `T=8192` ~8% (3,247 → 3,004/3,011 ms), decode and `GREEDY64` unchanged.
+- **Bucket-aligned splitting (experimental, off by default):** `LLMEngine._prefill_graph_chunk_checkpoints`
+  writes `chunk_checkpoints` so one prompt is chunked at bucket boundaries (4,500 → 4,096 + 404); enable with
+  `DEEPINFER_PREFILL_GRAPH_CHUNK=1`. The fresh chunk replays its graph (`[PFG] miss` shows only the 404 tail),
+  but the tail runs eager with context: 2,137–2,224 ms vs 2,055–2,110 ms for one eager step, i.e. ~5% slower,
+  so it stays off until a context-aware tail graph exists. A single 13,000-token step OOMs with the current
+  KV budget (814 MiB request, 361 MiB free).
 
 - **Reproduce & Docs:** Run [bench_bs_sweep.py](scripts/bench_bs_sweep.py) (`source scripts/env_musa.sh && SWEEP_PROMPT_MODE=realistic DEEPINFER_USE_NEXTN_DECODE=3 DEEPINFER_ENABLE_MTP_VARLEN=1 python3 scripts/bench_bs_sweep.py`) for 8-GPU aggregate `BS=1..256` sweeps, [plot_musa_pareto.py](scripts/plot_musa_pareto.py) to regenerate the MUSA Pareto charts, or [bench_p7.py](scripts/bench_p7.py) for per-GPU P7 suites and golden checks (`DEEPINFER_MUSA_MEGA_MOE=0` toggles back to MCCL/EP). See [MP31_KERNEL_DEV_GUIDE.md](docs/musa/MP31_KERNEL_DEV_GUIDE.md) and [P7_OPTIMIZATION_LOG.md](docs/musa/P7_OPTIMIZATION_LOG.md) for MUSA kernel architecture details and full optimization logs.
 
