@@ -101,12 +101,17 @@ class InputMetadata:
         for f in fields(self):
             x = getattr(self, f.name)
             x_other = getattr(other, f.name)
+            # NOTE: `self` may carry derived fields filled by a forward (or graph capture) that the source
+            # never has (None) — those are recomputed inside the graph, so only copy what exists on both.
             if isinstance(x, torch.Tensor):
-                x.copy_(x_other, non_blocking=True)
+                if x_other is not None:
+                    x.copy_(x_other, non_blocking=True)
             elif isinstance(x, dict):
                 for k, v in x.items():
                     if isinstance(v, torch.Tensor):
-                        v.copy_(x_other[k], non_blocking=True)
+                        o = x_other.get(k) if isinstance(x_other, dict) else None
+                        if o is not None:
+                            v.copy_(o, non_blocking=True)
 
     def to_flatten_dict(self) -> dict:
         # NOTE Override only in subclasses with nested dict fields (broadcast_dict handles one level).

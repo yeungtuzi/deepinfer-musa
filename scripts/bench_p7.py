@@ -322,9 +322,10 @@ def main(dp_size: int, dp_rank: int) -> None:
         prof.reset()
         prof.sync = True
         prof.enabled = True
-        _timed_generate(
-            llm, prompts=[P5_PROMPTS[0] + "！"], sampling_params=SamplingParams(temperature=0.0, max_tokens=4, ignore_eos=True)
-        )
+        if os.environ.get("P7_PROF_ONLY", "0") != "1":
+            _timed_generate(
+                llm, prompts=[P5_PROMPTS[0] + "！"], sampling_params=SamplingParams(temperature=0.0, max_tokens=4, ignore_eos=True)
+            )
         pids_prof = _make_cold_prompt_ids(tok, int(os.environ.get("P7_PROF_LEN", "1024")), salt=9991)
         _timed_generate(
             llm, prompt_token_ids=[pids_prof], sampling_params=SamplingParams(temperature=0.0, max_tokens=1, ignore_eos=True)

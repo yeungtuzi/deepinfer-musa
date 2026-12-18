@@ -156,6 +156,9 @@ class envs:
     # -- CUDA Graph --
     DEEPINFER_ENFORCE_EAGER = EnvVar.bool()
     DEEPINFER_CUDAGRAPH_BATCH_SIZE_INTERVAL = EnvVar.int(default=8)
+    # Prefill token-bucket CUDAGraph capture (single request, fresh prefill); buckets are total_q values.
+    DEEPINFER_PREFILL_CUDA_GRAPH = EnvVar.bool(default=False)
+    DEEPINFER_PREFILL_CUDA_GRAPH_BUCKETS = EnvVar.str(default="1024,4096,8192")
     DEEPINFER_DFLASH_ENFORCE_EAGER = EnvVar.bool()
     DEEPINFER_DFLASH_CUDAGRAPH_BATCH_SIZE_INTERVAL = EnvVar.int(default=8)
     DEEPINFER_DECODE_PERF_CACHE_DIR = EnvVar.str_or_none()

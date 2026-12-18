@@ -11,6 +11,21 @@ import triton.language as tl
 
 GKS = tl.constexpr(32)
 
+# Hot-path switches are read once at import (no os.environ lookups / cold branches per layer call).
+_SWAR_DEBUG = os.environ.get("DEEPINFER_MUSA_SWAR_DEBUG") == "1"
+_GROUPED_FP8_TC = os.environ.get("DEEPINFER_MUSA_GROUPED_FP8_TC", "1") != "0"
+_BIG_M_ON = os.environ.get("DEEPINFER_MUSA_GROUPED_TC_BIG_M", "1") == "1"
+_BIG_M_MAX = int(os.environ.get("DEEPINFER_MUSA_GROUPED_TC_BIG_M_MAX", "4096"))
+_TL_GROUPED = os.environ.get("DEEPINFER_MUSA_TL_GROUPED", "0") == "1"
+_TL_GROUPED_MAX = int(os.environ.get("DEEPINFER_MUSA_TL_GROUPED_MAX", "32768"))
+_TL_STOP_AFTER = int(os.environ.get("DEEPINFER_MUSA_TL_STOP_AFTER_LAYERS", "0") or 0)
+_TL_DEBUG = os.environ.get("DEEPINFER_MUSA_TL_GROUPED_DEBUG") == "1"
+_TL_OLD_FOLD = os.environ.get("DEEPINFER_MUSA_TL_OLD_FOLD", "0") == "1"
+_TL_FOLD_SCRATCH = os.environ.get("DEEPINFER_MUSA_TL_FOLD_SCRATCH", "1") == "1"
+_SWAR_W8_CACHE = os.environ.get("DEEPINFER_MUSA_SWAR_W8_CACHE", "0") == "1"
+_SWAR_W8_CACHE_MAX = int(os.environ.get("DEEPINFER_MUSA_SWAR_W8_CACHE_MAX", "6"))
+_M_LIMIT = max(_BIG_M_MAX if _BIG_M_ON else 4096, _TL_GROUPED_MAX if _TL_GROUPED else 0)
+
 
 @triton.jit
 def _e2m1_nibble(nib):
@@ -225,6 +240,54 @@ def _tensor_version_safe(t: torch.Tensor) -> int:
         return -1
 
 
+_BSF_SWAR112_SHIFT: dict[int, tuple] = {}
+
+
+def _bsf_swar112_shift(b_sf: torch.Tensor, capturing: bool) -> tuple[int, torch.Tensor | None]:
+    """Return (shift, b_sf_used): shift s = max(0, max_code-124) when min_code-s >= 112, so dequant uses
+    (b_sf - s per byte) and the GEMM output is multiplied by 2**s; shift -1 = not swar112-representable.
+
+    Codes above 124 overflow the fp8 exponent field (sf 125 makes e4m3 exp 16 -> sign bit), so a few
+    weight tensors (validated max 125/126) are shifted instead of falling back to the per-expert bf16
+    path, which is not graph-capturable (it loops over a host copy of psum).
+    """
+    key = id(b_sf)
+    ptr = int(b_sf.data_ptr())
+    numel = int(b_sf.numel())
+    ver = _tensor_version_safe(b_sf)
+    entry = _BSF_SWAR112_SHIFT.get(key)
+    if entry is not None:
+        wref, c_ptr, c_numel, c_ver, shift, shifted = entry
+        if wref() is b_sf and c_ptr == ptr and c_numel == numel and c_ver == ver:
+            return shift, shifted
+    if capturing or numel == 0:
+        return -1, None
+    if b_sf.dtype == torch.uint8:
+        u = b_sf
+        one = 1
+    elif b_sf.stride(-1) == 1:
+        u = b_sf.view(torch.uint8)
+        one = 0x01010101
+    elif b_sf.ndim >= 2 and b_sf.stride(-2) == 1:
+        u = b_sf.transpose(-1, -2).view(torch.uint8)
+        one = 0x01010101
+    else:
+        u = b_sf.contiguous().view(torch.uint8)
+        one = 0x01010101
+    mn, mx = int(u.min().item()), int(u.max().item())
+    shift = max(0, mx - 124)
+    if mn - shift >= 112:
+        shifted = b_sf - shift * one if shift else None
+    else:
+        shift, shifted = -1, None
+    if _SWAR_DEBUG:
+        print(f"[SWAR] bsf-validate shape={tuple(b_sf.shape)} dtype={b_sf.dtype} min={mn} max={mx} shift={shift}", flush=True)
+    if len(_BSF_SWAR112_SHIFT) >= 512:
+        _BSF_SWAR112_SHIFT.clear()
+    _BSF_SWAR112_SHIFT[key] = (weakref.ref(b_sf), ptr, numel, ver, shift, shifted)
+    return shift, shifted
+
+
 def _is_bsf_swar112_safe(b_sf: torch.Tensor, capturing: bool) -> bool:
     """Validate lazily during eager/warmup (never .item() during graph capture) that b_sf ∈ [112..124]."""
     key = id(b_sf)
@@ -237,6 +300,9 @@ def _is_bsf_swar112_safe(b_sf: torch.Tensor, capturing: bool) -> bool:
         if wref() is b_sf and c_ptr == ptr and c_numel == numel and c_ver == ver:
             return ok
     if capturing or numel == 0:
+        if _SWAR_DEBUG:
+            ent = None if entry is None else (entry[0]() is b_sf, entry[1] == ptr, entry[2] == numel, entry[3] == ver, entry[4])
+            print(f"[SWAR] bsf-miss key={key} ptr={ptr} numel={numel} ver={ver} entry={ent} cache_len={len(_BSF_SWAR112_SAFE)}", flush=True)
         return False
     if b_sf.dtype == torch.uint8:
         u = b_sf
@@ -247,7 +313,10 @@ def _is_bsf_swar112_safe(b_sf: torch.Tensor, capturing: bool) -> bool:
         u = b_sf.transpose(-1, -2).view(torch.uint8)
     else:
         u = b_sf.contiguous().view(torch.uint8)
-    ok = bool(int(u.min().item()) >= 112 and int(u.max().item()) <= 124)
+    _mn, _mx = int(u.min().item()), int(u.max().item())
+    ok = bool(_mn >= 112 and _mx <= 124)
+    if _SWAR_DEBUG:
+        print(f"[SWAR] bsf-validate shape={tuple(b_sf.shape)} dtype={b_sf.dtype} min={_mn} max={_mx} ok={ok}", flush=True)
     if len(_BSF_SWAR112_SAFE) >= 512:
         _BSF_SWAR112_SAFE.clear()
     _BSF_SWAR112_SAFE[key] = (weakref.ref(b_sf), ptr, numel, ver, ok)
@@ -456,7 +525,7 @@ def _get_cached_w8_fp8(bq, b_sf, E: int, N: int, K: int, device):
         return None
     _W8_CACHE[key] = out
     _W8_CACHE.move_to_end(key)
-    max_entries = int(os.environ.get("DEEPINFER_MUSA_SWAR_W8_CACHE_MAX", "6"))
+    max_entries = _SWAR_W8_CACHE_MAX
     while len(_W8_CACHE) > max_entries:
         _W8_CACHE.popitem(last=False)
     return out
@@ -469,11 +538,11 @@ def m_grouped_fp8_mxfp4_swar_tc_graph_musa(
     b_sf: torch.Tensor,
     m_indices: torch.Tensor,
     d: torch.Tensor,
+    n_layer_list: list | None = None,
 ) -> bool:
     """Lossless SWAR112 MXFP4->FP8 + direct FP8 gk32->blk128 + FP8 Tensor Core grouped GEMM."""
-    _dbg = os.environ.get("DEEPINFER_MUSA_SWAR_DEBUG") == "1"
-    if os.environ.get("DEEPINFER_MUSA_GROUPED_FP8_TC", "1") == "0":
-        if _dbg: print(f"[SWAR] off via env M={int(aq.shape[0])}", flush=True)
+    _dbg = _SWAR_DEBUG
+    if not _GROUPED_FP8_TC:
         return False
     if (
         aq.device.type != "musa"
@@ -493,8 +562,10 @@ def m_grouped_fp8_mxfp4_swar_tc_graph_musa(
         return False
     M, K = int(aq.shape[0]), int(aq.shape[1])
     E, N, half_k = int(bq.shape[0]), int(bq.shape[1]), int(bq.shape[2])
-    m_limit = int(os.environ.get("DEEPINFER_MUSA_GROUPED_TC_BIG_M_MAX", "4096")) if os.environ.get(
-        "DEEPINFER_MUSA_GROUPED_TC_BIG_M", "0") == "1" else 4096
+    m_limit = _M_LIMIT
+    _tl_grp = _TL_GROUPED
+    if _TL_STOP_AFTER and n_layer_list is not None and len(n_layer_list) >= _TL_STOP_AFTER:
+        return False
     if (
         M <= 0
         or M > m_limit
@@ -512,29 +583,85 @@ def m_grouped_fp8_mxfp4_swar_tc_graph_musa(
         return False
 
     capturing = bool(torch.musa.is_available() and torch.musa.is_current_stream_capturing())
-    if not _is_bsf_swar112_safe(b_sf, capturing):
+    bsf_shift, bsf_shifted = _bsf_swar112_shift(b_sf, capturing)
+    if bsf_shift < 0:
         if _dbg: print(f"[SWAR] bsf-unsafe M={M}", flush=True)
         return False
+    b_sf_use = bsf_shifted if bsf_shifted is not None else b_sf
 
     from deepinfer.musa_ops.kernels import mp31_gemm_musa
 
-    a8, bsc = _get_grouped_a_fp8_scratch(M, K, aq.device)
     ps = m_indices.contiguous()
 
-    if not mp31_gemm_musa.rescale_active_fp8_gk32_to_blk128_musa(aq, a_sf, ps, a8, bsc, M, w_inv_scale=2.0 ** (-9)):
+    if _tl_grp and M > 4096:
+        # TL grouped: one-pass rescale+fold (gk32 -> fp8 with 2^16 boost), skip C rescale + fold.
+        from deepinfer.musa_ops.kernels import fp8_grouped_tilelang_musa as tlg
+
+        w8 = _get_cached_w8_fp8(bq, b_sf_use, E, N, K, aq.device) if _SWAR_W8_CACHE else None
+        if w8 is None:
+            w8 = _get_grouped_w_fp8_scratch(E, N, K, aq.device)
+            if not mp31_gemm_musa.dequant_mxfp4_active_fp8_swar112_musa(bq, b_sf_use, ps, w8, M):
+                if _dbg: print(f"[SWAR] dequant-fail M={M}", flush=True)
+                return False
+        SHIFT = 16
+        _tlgdbg = _TL_DEBUG
+        if _tlgdbg:
+            print(f"[TLG] enter M={M} E={E} N={N} K={K} a_sf_contig={a_sf.is_contiguous()} ps_last={int(ps[-1])}", flush=True)
+        if _TL_OLD_FOLD:
+            # bisect switch: previous working path (C rescale + fold_bsc_into_fp8).
+            a8o, bsco = _get_grouped_a_fp8_scratch(M, K, aq.device)
+            if not mp31_gemm_musa.rescale_active_fp8_gk32_to_blk128_musa(
+                aq, a_sf, ps, a8o, bsco, M, w_inv_scale=2.0 ** (-9)
+            ):
+                if _dbg: print(f"[SWAR] rescale-fail M={M}", flush=True)
+                return False
+            a8f = tlg.fold_bsc_into_fp8(a8o, bsco, M, K, scale=2.0 ** SHIFT)
+            if n_layer_list is not None and len(n_layer_list) < 200:
+                n_layer_list.append((M, N, K))
+        else:
+            out_buf = _get_capture_safe_1d("a_fp8_folded", int(M) * int(K), torch.float8_e4m3fn, aq.device).view(M, K) if _TL_FOLD_SCRATCH else None
+            a8f = tlg.rescale_fold_gk32_to_fp8(aq, a_sf, M, K, shift=SHIFT, out=out_buf)
+        if _tlgdbg:
+            print(f"[TLG] folded M={M} {N}x{K}", flush=True)
+        ok_tl = tlg.fp8_grouped_tilelang(a8f, w8, ps, d, E, N, K)
+        if _tlgdbg:
+            print(f"[TLG] gemm-done M={M} ok={ok_tl}", flush=True)
+        if ok_tl:
+            d.mul_((2.0 ** (-SHIFT)) * (2.0 ** bsf_shift))
+            return True
+        if _dbg: print(f"[SWAR] tl-fallback M={M}", flush=True)
+
+    a8, bsc = _get_grouped_a_fp8_scratch(M, K, aq.device)
+    if M <= 65535:
+        rescale_ok = mp31_gemm_musa.rescale_active_fp8_gk32_to_blk128_musa(aq, a_sf, ps, a8, bsc, M, w_inv_scale=2.0 ** (-9))
+    else:
+        # the C launcher rejects M_max > 65535 (grid.y-style guard); chunk rows (kernel only uses
+        # psum[E-1] as total_m, so per-chunk psum = clamp(ps - off, 0, n) gives total_m = n).
+        rescale_ok = bool(_tl_grp)
+        off = 0
+        while rescale_ok and off < M:
+            n = min(65535, M - off)
+            ps_c = torch.clamp(ps - off, 0, n).to(torch.int32).contiguous()
+            rescale_ok = mp31_gemm_musa.rescale_active_fp8_gk32_to_blk128_musa(
+                aq[off:], a_sf[off:], ps_c, a8[off:], bsc[off:], n, w_inv_scale=2.0 ** (-9)
+            )
+            off += n
+    if not rescale_ok:
         if _dbg: print(f"[SWAR] rescale-fail M={M}", flush=True)
         return False
-    use_w8_cache = os.environ.get("DEEPINFER_MUSA_SWAR_W8_CACHE", "0") == "1"
-    w8 = _get_cached_w8_fp8(bq, b_sf, E, N, K, aq.device) if use_w8_cache else None
+    w8 = _get_cached_w8_fp8(bq, b_sf_use, E, N, K, aq.device) if _SWAR_W8_CACHE else None
     if w8 is None:
         w8 = _get_grouped_w_fp8_scratch(E, N, K, aq.device)
-        if not mp31_gemm_musa.dequant_mxfp4_active_fp8_swar112_musa(bq, b_sf, ps, w8, M):
+        if not mp31_gemm_musa.dequant_mxfp4_active_fp8_swar112_musa(bq, b_sf_use, ps, w8, M):
             if _dbg: print(f"[SWAR] dequant-fail M={M}", flush=True)
             return False
     if _dbg: print(f"[SWAR] OK M={M} E={E} N={N} K={K}", flush=True)
 
-    bm = 32 if M > 64 else 16
-    grid = (triton.cdiv(N, 64), E)
+    if M > 4096:
+        bm, bn, nw = 64, 128, 8
+    else:
+        bm, bn, nw = (32 if M > 64 else 16), 64, 4
+    grid = (triton.cdiv(N, bn), E)
     with torch.musa.device(aq.device):
         _grouped_fp8_blk128_mm_graph_kernel[grid](
             a8,
@@ -552,10 +679,12 @@ def m_grouped_fp8_mxfp4_swar_tc_graph_musa(
             w8.stride(1),
             d.stride(0),
             BM=bm,
-            BN=64,
+            BN=bn,
             BK=128,
-            num_warps=4,
+            num_warps=nw,
             num_stages=2,
         )
+    if bsf_shift:
+        d.mul_(2.0 ** bsf_shift)
     return True
 

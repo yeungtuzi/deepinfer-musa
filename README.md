@@ -26,6 +26,7 @@ Supported features:
 - **Asynchronous scheduling:** overlap CPU batch scheduling with device execution. Enabled by default.
 - **Batch-invariant inference:** keep model results identical across different batch compositions. Enable with `DEEPINFER_BATCH_INVARIANT=1` (NVIDIA only).
 - **Deterministic sampling:** produce identical outputs for identical input tokens and sampling parameters. Set `DEEPINFER_BATCH_INVARIANT=1 DEEPINFER_ENABLE_MTP_VARLEN=0` and pass a fixed `seq_seed` to `SamplingParams` (NVIDIA only).
+- **Prefill CUDA graph (MUSA):** capture prefill forwards for a few token buckets and replay them instead of launching kernels one by one. Set `DEEPINFER_PREFILL_CUDA_GRAPH=1` and `DEEPINFER_PREFILL_CUDA_GRAPH_BUCKETS=1024,4096,8192` (defaults `1024,4096,8192`); prompts whose `total_q` matches a bucket and that have no multimodal rows are replayed, others stay eager. See [Round 15](#round-15-prefill-cuda-graph-4-mtt-s5000-pruned-checkpoint-e192-ep4).
 - **Structured outputs:** constrain generation to a regex, JSON schema, or EBNF grammar. Pass `so_args={"schema_type": ..., "schema": ...}` to `SamplingParams`; see [examples](examples/_structured_output.py).
 
 </details>
@@ -134,6 +135,33 @@ Measured on 4 SM100 GPUs for prefill and 64 for decode — each within one scale
 - **A→B changes**: tilelang fp8 GEMM writes `C` in place (microbench M=1024 0.174→0.1555 ms, M≥2048 1.18–1.19×); MoE grouped tc_graph fp8 SWAR path enabled for large `aq_rows` via `DEEPINFER_MUSA_GROUPED_TC_BIG_M=1`; W8 fp4→fp8 dequant cache (`DEEPINFER_MUSA_SWAR_W8_CACHE`, microbench 2.63×).
 - **Stability fix (this round)**: the prefill slow state (~1.7×) was **extra placeholder steps** — text-only prompts were given a non-None `multi_modal_data` dict, so the sequence stayed `schedulable=false` until the multimodal worker returned through its process queue → 1–3 extra placeholder model forwards. Fixed in `deepinfer/ve/multimodal_processor.py` (`MultimodalProcessor.add`: text-only requests run `multi_modal_mapper` synchronously and `set_schedulable`). After the fix every prefill step is 2 steps (no placeholder), 1024 ≈ 820–880 ms / 8192 ≈ 3,250–3,370 ms, no two-state switching.
 - **A/B result on the fixed baseline**: B −3.7% prefill 1024 (850.2 → 818.7 ms), −2.0% prefill 8192 (3,327.6 → 3,260.5 ms), −1.8% BS4 step, BS1 ≈ flat; B faster in 3/3 interleaved pairs for both prefill lengths. This is consistent with the micro-level gains: linear fp8 is ~7% of prefill time (same-process fp8/tilelang on/off A/B: −3.1%/−3.4%), MoE grouped is ~26%.
+
+
+#### Round 15: Prefill CUDA Graph (4× MTT S5000, pruned checkpoint `e192`, EP=4)
+
+> Same machine/checkpoint as Round 14. `scripts/bench_p7.py`, graph mode, three buckets `1024,4096,8192`
+> (`DEEPINFER_PREFILL_CUDA_GRAPH=1 DEEPINFER_PREFILL_CUDA_GRAPH_BUCKETS=1024,4096,8192
+> DEEPINFER_MUSA_TL_GROUPED=1 DEEPINFER_MUSA_TL_GROUPED_MAX=262144`). Golden is not comparable (pruned model).
+
+| run | Prefill `T=1024` | Prefill `T=8192` | Decode BS=1 | `GREEDY64` wall | Golden (`greedy64_prefix` / `p8_first`) |
+|---|---:|---:|---:|---:|---|
+| **graph off** (eager, same session) | 805.4 ms (`1,271 tok/s`) | 3,246.7 ms (`2,523 tok/s`) | — | — | — |
+| **graph on** (`pfg99`) | **480.3 ms** (`2,132 tok/s`) | **3,004.2 ms** (`2,727 tok/s`) | 60.78 ms/tok | 3,988.1 ms | `0` / `2` |
+| **graph on** repeat (`pfg101`) | **487.0 ms** (`2,103 tok/s`) | **3,010.6 ms** (`2,721 tok/s`) | 60.40 ms/tok | 3,958.5 ms | `0` / `2` |
+
+- **What is captured:** one graph per bucket (`DEEPINFER_PREFILL_CUDA_GRAPH_BUCKETS`); a prefill step is
+  replayed when `total_q` equals a captured bucket, the request is a single fresh prompt
+  (`seqlen_q == seqlen_k == total_q`) and it carries no multimodal rows. Otherwise the step runs eager;
+  set `DEEPINFER_MUSA_PFG_DEBUG=1` to print the `[PFG] miss ...` reason.
+- **Capture-time host reads** (`cu_seqlens` of the compressor, MQA-logits `ks_min/ks_max/klen_max`, KV-load
+  `sum(seg_lens)`, EP `t_max`) are recorded during the warmup forward and replayed at capture time
+  (`deepinfer/musa_ops/capture_cache.py`); timers/events created inside the capture are kept alive.
+- **MP31 gate fallback:** on MUSA the mp31 `gate_topk_post` kernel faults on prefill graph replay
+  (isolated single-rank repro passes, so the trigger is the multi-rank graph context; unresolved).
+  `PrefillCudaGraphRunner.capture` therefore sets `DEEPINFER_MUSA_PPF_FALLBACK_GATE=1` around the prefill
+  capture, so the captured graph uses the torch gate fallback; decode graphs and eager steps keep the fast gate.
+- **Gains:** `T=1024` ×1.65–1.68 (805 → 480/487 ms), `T=8192` ~8% (3,247 → 3,004/3,011 ms), decode and
+  `GREEDY64` unchanged. Long prompts that exceed a bucket are not split yet (no `4K+1K` decomposition).
 
 - **Reproduce & Docs:** Run [bench_bs_sweep.py](scripts/bench_bs_sweep.py) (`source scripts/env_musa.sh && SWEEP_PROMPT_MODE=realistic DEEPINFER_USE_NEXTN_DECODE=3 DEEPINFER_ENABLE_MTP_VARLEN=1 python3 scripts/bench_bs_sweep.py`) for 8-GPU aggregate `BS=1..256` sweeps, [plot_musa_pareto.py](scripts/plot_musa_pareto.py) to regenerate the MUSA Pareto charts, or [bench_p7.py](scripts/bench_p7.py) for per-GPU P7 suites and golden checks (`DEEPINFER_MUSA_MEGA_MOE=0` toggles back to MCCL/EP). See [MP31_KERNEL_DEV_GUIDE.md](docs/musa/MP31_KERNEL_DEV_GUIDE.md) and [P7_OPTIMIZATION_LOG.md](docs/musa/P7_OPTIMIZATION_LOG.md) for MUSA kernel architecture details and full optimization logs.
 

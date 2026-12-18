@@ -638,3 +638,720 @@
       · 1024 A 三次全 > B 三次（3/3）→ −3.7%；8192 −2.0%；BS4 −1.8%；BS1 持平。全部 2 steps、无 placeholder。
       · README Round 14 表已更新为新数字 + 稳定性根因与修复说明。
       · worker 文件与本地一致（B + mm 修复）；GPU 0-3 空、无残留进程。
+
+## R15 目标：MoE grouped（26%）+ bf16_gemm（20%）走 fp8 tensor core、去掉每层 dequant
+
+- 读代码归因（`deepinfer/musa_ops/shims/deep_gemm_shim.py` 的 `_grouped_gemm_impl`；bf16 stats env 一次）：
+  · `bf16_gemm_nt` 20% 的主要 caller = **grouped general path 的 per-expert `bf16_gemm_nt`**
+    （shape (M_e,5120)x(4608,5120) / (M_e,2304)x(5120,2304)，M_e≈1445 属 8192 prefill，50–200 属 1024 prefill；
+    decode 后的小 M 1–12 也在）。即 `a=_dequant(a)` + `get_bg(g)` dequant → bf16 gemm。
+  · BIG_M=1（aq_rows≤4096）确实减少 bf16_gemm_nt 调用数：15953→10784（−32%，bfs1 vs bfs2 stats），
+    但 profile 的 bf16 时间 174.4→185.5 ms 没降、prefill 1024 只 −3.7% → 生效的是 1024 那部分
+    （aq_rows 1024≤4096）；**8192 的 aq_rows > 4096 → BIG_M 不生效**（M_e=1445 groups 仍在）→ 8192 的 46% 还没吃到 fp8。
+  · 另：bf16 unquantized weights 少；模型 fp8_mlp=True（quant_method fp8）→ shared expert 走 tuple fp8 path。
+  · 下一步：在稳定基线上测 `DEEPINFER_MUSA_GROUPED_TC_BIG_M=1 BIG_M_MAX=8192`，看 8192 prefill 是否大幅下降
+    （此前 8192 的 MAX 测试在双态期间，不可信）。
+
+- [~] **Big-M 上限与 8192 路径（07:25–07:35）**：
+  · 稳定基线上 `BIG_M=1 BIG_M_MAX=8192`（2 次）：1024 = **1001.2 / 1002.1**（vs MAX=4096 的 ~820，慢 ~22%）；
+    8192 = 3259.3 / 3281.1（与 MAX=4096 的 ~3260 相同）。
+  · SWAR_DEBUG 旧 log 里 `[SWAR] OK` 的 M 最大到 7943 → 8192 prefill 的 aq_rows≈7943（≈prompt len，每个 token 不被 topk 放大）。
+    ⇒ MAX=4096 时 8192 不走 swar；MAX=8192 时走 swar 但**不更快**。
+  · 读代码：`_grouped_fp8_blk128_mm_graph_kernel` grid=(N/64,E)、`bm=32 if M>64`、`while m_off < end: ...; m_off += BM`
+    → 每 expert 1445 行要 45 次串行 m-tile，每次都重读 W 的 k 块 → 大 M 时效率差于 bf16 matmul（BLAS）。
+    ⇒ 要给 8192 走 fp8 tensor core 得换更优的 grouped fp8 kernel（大 tile；之前 tilelang grouped 版 1.019 ms
+    @ M=1024 E=48 N=5120 K=5120 与 Triton gemm 部分 1.02 持平，但对大 M 可设更大 BM）。
+  · 现状组成（BIG_M=1 profile，1024）：grouped 245.8 + bf16_gemm 185.5 几乎与 BIG_M=0 相同 →
+    group 内 dequant(SWAR 1.71ms/层) 才是大头；`bf16_gemm_nt` 是 grouped general path 的 per-expert bf16 GEMM。
+
+- [x] **grouped 各路径的同形 micro 对比（`probe/r14_grouped_paths_compare.py`，E=48,N=5120,K=5120 均衡 psum）**：
+  · M=1024: general(bf16 per-expert) **5.54 ms** → swar **2.78 ms**（0.50×，快 2×）
+  · M=8192（默认 BM=32/BN=64）：general 6.62 → swar 7.85（1.19×，更慢）
+  · **调 swar 大 M 配置**（`mxfp4_grouped_triton_musa.py`：M>4096 → BM=64, BN=128, num_warps=8）后：
+    M=8192 swar **6.64 ms** ≈ general 6.62（**持平**，仍不更快）。
+  · profile（bm1）：`m_grouped...` calls=80/step excl 245.8 **incl 427.2**；`bf16_gemm_nt` 1381 calls excl 185.5
+    是 nested 在 grouped 内（incl 含之）→ **「grouped+bf16」合计约 45% 的 prefill 时间**（不是两块独立）。
+  · 每层 dequant（SWAR 1.7 ms/call at 5120×5120 shape）对 1024 约 2×40×1.7≈136 ms（16%）→「不去 dequant」还不够，
+    w8 cache 受 80 个 key 的容量限制。
+  · 待做：把 `BIG_M` 默认打开（1024 走 swar 快 2×）；在单态基线上做「只切 BIG_M 0/1」的 3+3 A/B，
+    分清 BIG_M 的真实 e2e 收益（之前 A/B 混了 in-place C 等）。
+
+- [~] **BIG_M 默认开启 + 单态基线 A/B（07:45–）**：
+  · `deep_gemm_shim.py`：`DEEPINFER_MUSA_GROUPED_TC_BIG_M` 默认 "0"→"1"（MAX 默认 4096；>4096 仍走 general）。
+  · `scripts/run_bigm_ab_e192.sh`：3 轮交替 BIG_M 0 vs 1（其余代码一样，B=d06f9ca+swar 大M配置+stats 代码），
+    测 BIG_M 真实 e2e 收益（此前 A/B 混了 in-place C 等）。
+
+  - [x] **BIG_M 0 vs 1 A/B 结果（单态基线，3+3）**：BS1 68.83→68.32、BS4 124.94→123.33、
+      1024 **865.56→843.54（−2.5%）**、8192 3292.35→3266.17（−0.8%）。
+  - [x] **为何比 micro 的 2× 小得多**：swar_dbg1 的 SWAR 调用 M 分布：≤256 793 次、256–4096 只有 **67 次（7%）**、
+      >4096 57 次。⇒ 1024 prefill 的 aq_rows 多数已是 ≤256（在 A 里就已经走 swar）；BIG_M 只新增 7% 的 calls。
+      **prefill grouped 的剩余大成本 = 每次 call 固定的 SWAR dequant 1.7 ms（E×N×K，与 M 无关）**。
+  - 结论：要让 prefill 「再」上 fp8 大涨，关键在**去掉每 call 的 SWAR dequant**（~80 call×1.7ms≈136ms，16%），
+    而不是把更多 aq_rows 送进 swar。
+
+  - [x] **swd2（BIG_M 默认=1，MAX 4096）SWAR M 分布**：总 789 次，≤256 **722**、256–4096 **67 次**（32 个不同 M 值）。
+    ⇒ 1024 prefill 的 aq_rows 大多 ≤256（在 A 里早已走 swar）——BIG_M 只覆盖 67 calls → e2e 只 −2.5% 一致。
+    ⇒ prefill grouped 剩余的大头 = swar 每 call 固定 dequant（E×N×K，1.7 ms@5120×5120，与 M 无关），
+      profile grouped incl 427 里 = excl 245.8 + nested bf16 185.5（BIG_M 下的 nested per-expert bf16 是
+      67 个 256-4096 calls 等所产生）。
+  - [!] **「去每层 dequant」的难点**：w8 全量缓存需 40 层×2 权重 ≈ 68 GB，4 卡可用显存余量 ~9.6 GiB（已用 70.3/79.9）
+    → LRU 只可 ~8 个 entry；但每 step 按层序 0..39 走一遍，LRU8 必 miss。cache 方案受限。
+    可能方向：跨 step 复用（需 capacity ≥ 80 个 key）、dequant 带宽优化（~1.1 TB/s 已近上限）、
+    或改用不 dequant 的 fp4 tensor-core 路径。
+
+  - [~] **融合 dequant+gemm 的 Triton kernel（`probe/r14_swar_fused_grouped.py`）**：
+      · 把 SWAR112 fp4→fp8 转换直接放在 grouped fp8 gemm kernel 的 k-loop 里（读 bq uint8、nibble 展开、
+        算 base/mask、按 sf_code 加 d、bitcast float8e4nv 供 tl.dot），省掉 w8 的写回/重读。
+      · 正确性：与 swar 路径输出 **cos = 1.0** ✓；但速度 **29.9 ms**（vs swar full 2.78 ms）→ 10× 慢
+        （triton 字节级位运算 + 无 pipeline 的 load）。需优化（如先把 w8 tile 载入 shared/用更粗的 k 块）
+        才可能替代现有 dequant+gemm。
+
+  - [~] **fused triton 优化尝试（round 6）**：改 nib 展开用 `tl.interleave`、sf 用 1D load + broadcast → cos 0.75（错）；
+    换回 gather nib（cos 1.0）但 ms **157**（比上一版 29.9 更慢）。⇒ Triton 的字节级位运算/layout 很敏感，
+    fused-triton 路线目前不可用（21–157 ms vs swar full 2.78）。需要别的融合方式（C++ kernel 或改 dequant）。
+
+- [x] **round 7**：用调好的 swar 大 M（BM64/BN128/nw8）再测 `BIG_M_MAX=8192`：1024 = **856.0**（此前未调时 1001 的回退消失）、
+  8192 = **3263.0**（与默认 MAX=4096 的 3266 相同）→ 8192 走 tuned swar 与 general 持平（与 micro 一致）。
+  另修 `m_limit` 的 `BIG_M` env 默认 "0"→"1"（与 shim 默认一致，避免 MAX 单独设置时不一致）。
+
+- [x] **round 8**：读 `scripts/bench_p7.py` 的 profile 流程发现：profile 的 "prefill" phase 含 **2 个 prefill step**
+  （短的 P5 prompt + `P7_PROF_LEN` 的 cold prompt）→ `steps=2`、`step_total_ms` 940（=(短+1024)/2 级别）、
+  `m_grouped` 245.8 / `bf16_gemm_nt` 185.5 都是 **两个 step 的平均**，不是 1024 prefill 的单独占比。
+  ⇒ 之前用该 profile 推「26%+20%」「grouped incl 45%」的口径要打折扣（1024 prefill 的真实占比未单测）。
+
+- [x] **round 9 重大发现：prefill 的 aq_rows 是 1.8万～14.8万，不是 1024**（gdbg1 的 `[GROUPED] aq_rows=` 统计 1280 次）：
+  · <100: 564、100–256: 410、256–4096: 76、4k–20k: 70、>20k: 160（max 148,267）。
+  · 大值 ≈ 1024×18≈18432、8192×18≈147456（≈147676；18=topk×?）。→ **prefill 1024/8192 的 aq_rows 都 >4096**，
+    is_mxfp4_b=False → **走的都是 general（bf16 per-expert）路径** ⇒ 这解释 1024-only profile 里 bf16_gemm_nt
+    2748 calls（nested in grouped，incl grouped 792/1550≈51%）。
+  · ⇒ BIG_M（MAX 4096）对真实 prefill 原本没生效；之前 A/B 的 −2.5% 来自 76 个 256–4096 的 call（别的阶段）。
+  · 之前 micro 用 M=1024/8192 的 swar 对比不代表 prefill 实际规模，需按 aq_rows=18432/147676 重测 swar vs general。
+  · profile 已改为 1024-only（`P7_PROF_ONLY=1`，bench_p7 新开关）；一步 1024 prefill 总 1550（含 profiler sync 开销）。
+
+- [x] **round 10：按真实 prefill aq_rows 重测 grouped 路径**（`probe/r14_grouped_paths_compare.py` 加 M=18432/147676）：
+  · M=1024: general 5.53 → swar 2.78（0.50×）
+  · M=8192: 6.63 → 6.63（1.00×）
+  · **M=18432（1024 prefill 的 aq）: general 7.45 → swar 7.45（1.00×）**
+  · **M=147676（8192 prefill 的 aq）: general 26.80 → swar 26.80（1.00×）**
+  ⇒ 真实 prefill 尺度上 swar 与 general 持平 → 单靠"换 swar"没有收益。
+  · tile sweep（`probe/r14_swar_bigm_sweep.py`，M=18432/147676）：当前 BM=64/BN=128/nw8/st2 最快
+    （18432: 9.54；147676: 80.7）；BM=128 或 BN=256 都更慢；BM128/BN256/BK64 还 illegal memory access。
+  · 分析：大 M 时两者都 ~130–300 TF（约 bf16 率）→ swar 的 fp8 tl.dot 大 M 没吃 2×；idle 可能需更好的
+    grouped fp8 kernel（tilelang 大 tile 版）或先排清 MUSA Triton fp8 dot 的效率。
+
+- [x] **round 11：tilelang grouped fp8 在大 aq_rows 下**（`probe/r14_tl_grouped_bigm.py`、`r14_tl_grouped_scaled.py`）：
+  · 纯 gemm（无 scale）：M=18432 **BM=128/BN=128/BK=128/st3/th256 = 3.52 ms**，cos 1.0 —— 比 general 7.45 快 **2.1×**；
+    M=147676 最好 27.35 ms（≈ general 26.8，cos 0.96：per-expert M 非 128 倍数时的边界问题）。
+  · 加 blk-128 激活 scale（T.Parallel 逐块乘）：M=18432 BM=128 → **7.79 ms**、BM=64 → 6.91 ms（≈ swar 7.45），
+    scale 乘法把 3.52 拉回 7.8 → 与 swar 持平。
+  · 想拿到 3.5 ms：需把 bsc 在 rescale 阶段**折进 a8**（一次再量化，多一次 fp8 舍入；与当前已在用的 tilelang fp8
+    精度损失同性质），gemm 变成无 scale 版 3.52 ms + dequant 1.7 + rescale ~0.5 ≈ 5.7 vs general 7.45（~1.3×）。
+
+- [x] **round 12：把 blk-128 激活 scale 折进 a8（fp8）→ 用无 scale 的 tilelang grouped gemm**（`probe/r14_tl_grouped_fold.py`）：
+  · `bsc` 是 2 的幂（来自 ue8m0 smax × w_inv=2^-9）→ 折进 a8 等价于原量化（精度同 e4m3）。
+  · M=18432：folded pure gemm **3.559 ms，cos 1.0** → 与 3.52 一致；总成本 ≈ 3.56 + dequant 1.7 + rescale ~0.5 ≈ 5.7
+    vs general 7.45 → **~1.3×**（1024 prefill 的 grouped）。M=147676（8192）立 tilelang 仍 ~27（only cos 0.96 边界）。
+  · 下一步（未做）：写 `fp8_grouped_tilelang_musa.py`（tilelang grouped kernel + fold），在 shim 里对
+    aq_rows∈(4096, ~20000)（prefill 1024）分流；需处理 per-expert M 非 BM 倍数边界、a8 fold、dequant。
+
+- [~] **round 13：把 tilelang grouped 接入 swar 路径（大 M）**：
+  · 新文件 `deepinfer/musa_ops/kernels/fp8_grouped_tilelang_musa.py`：tilelang grouped（BM128/BN128/BK128/st3/th256）+
+    边界 mask store（per-expert 行数非 BM 倍数）+ `fold_bsc_into_fp8`（triton：a8×bsc×2^16 → fp8；**bsc~1.5e-5
+    会把 a8 压成 0，必须 ×2^16 的 boost，gemm 后 `d.mul_(2^-16)` 还原**）。
+  · 条件：`DEEPINFER_MUSA_TL_GROUPED=1`（默认 0）→ `is_mxfp4_b` 放宽到 `TL_GROUPED_MAX`(32768) 且 m_limit 同步；
+    swar 函数里 `M > 4096` 时走 fold+tilelang，成功 return True。
+  · patent：M=18432 cos **1.0**，tl 6.26 ms vs general 7.67 → **0.816（1.23×）**。
+  · 首版 kernel 静态 M → 每层 aq_rows 不同 → 每 call 重编译（4s×80，卡住）→ 改 `T.symbolic` 动态 M/MP，
+    编译一次；动态版 M=18432/18440/15000 2nd call 3.5–5.5 ms ✓。
+  · e2e bench（tlg2，TL_GROUPED=1）在跑。
+
+  - [!] **e2e with TL_GROUPED=1 挂住（tlg2）**：BS1/BS4(123.39)/GREEDY64 正常完，tilelang 2 次 compile（09:14:10）后
+    无输出 5 分钟，4 rank CPU 200%、GPU 0%；已杀（PID exact）、4 卡回到 0 MiB。
+    疑点：(a) fold kernel 的 BLOCK=512 没 mask → K=2304（down 投影，2304%512≠0）时 grid=K//512=4 只覆盖
+    2048 列 → 结果错（不是挂）；(b) e2e 中某些 M 让动态 kernel 走坏（probe 只测 3 个 M）；(c) psum/边界。
+    下一步：给 `_fold_bsc_kernel` 加 mask（K%512!=0 用 BLOCK=256 或 BLOCK=K//?）、或 BLOCK = 512 但
+    pid_k 覆盖 ceil(K/512)。以及打印 e2e 里的 M 以复现挂点。
+
+- [~] **round 14：修 fold mask 后 TL_GROUPED e2e 能跑完**（tlg3：1024 1048.6、8192 3259.1；tlg4：1024 892.0、8192 3320.5）。
+  · TL 进入统计（tlg3）：1024 prefill 前 65 个 [TLG] 条目、8192 前 10 个；M 范围 4172–32583（不是单一 18k）。
+  · 微基准按 e2e 实际 M 复测（E=56）：M=31411 general 10.22 vs tl 10.25（1.004）、M=19261 8.60 vs 7.17（0.833）、
+    M=32583 1.003 → **TL 只在 18k 附近有增益，31k 左右持平**；e2e 1024 = 892 vs 基线 ~850 → **没有 e2e 收益**（+5%）。
+  · 另：e2e 中 E=56（不是 48；e192 / 4 卡 = 48? 实际 psum 长度 56）。
+  · 结论：TL grouped 的 6.26ms（M=18432）微基准收益在 e2e 的 M 分布下被摊薄 + 额外 rescale/fold/mul 成本吃掉。
+    要 e2e 收益需按 M 分段只对收益区用 TL，或继续优化大 M 的 tl kernel 效率（31k 处应更快）。
+
+- [~] **round 15：TL grouped 换 BM=256**：sweep（`probe/r14_tl_grouped_sweep2.py`，E=56，dynamic+masked）
+  · M=31411: BM128/BN128 6.91 → **BM256/BN128 6.04** ms（pure gemm）；M=18432: 4.35 → 4.06。
+  · 3-path 测试（E=56，含 dequant/rescale/fold/mul）：M=18432 general 8.51 vs tl **6.83（0.802）**；
+    M=31411 10.23 vs **9.23（0.903）**；M=19261 8.62 vs **6.92（0.803）**；cos 均 1.0。
+  · e2e tlg5（TL_GROUPED=1，BM=256）在跑。注意 dynamic+masked store 比早前 static+unmasked（3.52@18432）慢。
+
+  · e2e BM=256：tlg5 1024 **9601.6**（首次编译计入 1024 prefill 墙钟：kernel 编译 ~8.7s）→ tlg6 重跑（cache 热）
+    1024 **840.0**、8192 3257.4。→ 与基线 (~850) 持平/略好。**结论还需 3+3 A/B（TL 0 vs 1）确认**；
+    warm-up 需至少跑一次让 tilelang 磁盘缓存命中（否则 wall 被 compile 污染）。
+
+- [~] **round 16：TL_GROUPED 0 vs 1 A/B（单态基线，3 轮交替 + warm 一次）**：`scripts/run_tlg_ab_e192.sh`，在跑。
+
+  - [x] **TL_GROUPED 0 vs 1 A/B（单态基线，3+3，warm cache）**：
+    · off：1024 [823.0, 857.4, 849.0] 中位 **849.0**；8192 [3243.2, 3267.1, 3269.2] 中位 **3267.1**
+    · on ：1024 [835.4, 857.6, 836.3] 中位 **836.3**；8192 [3256.3, 3263.0, 3254.7] 中位 **3256.3**
+    ⇒ −1.5%（1024）、−0.3%（8192）→ 与 micro 的 −20% 差距大。1024 prefill 里 TL 只覆盖 65/80 calls
+      （M 4k–32.5k），且 micro gain 只在部分 M（31411 仅 −10%）；e2e 中还有 per-call M 分布、其他 overhead。
+    ⇒ 现状：TL grouped 对 e2e 基本 neutral / −1.5%（1024）。
+
+- [x] **round 17：1024-only profile 对比（P7_PROF_ONLY=1，TL off/on）**：
+  · off (prtl0)：total 1568（含 per-op sync 开销）、grouped incl **798.9**（excl 444.1）、bf16_gemm_nt **2748 calls/359.8 ms**
+  · on  (prtl1)：total 1033.8、grouped incl **307.1**（excl 264.3）、bf16_gemm_nt **349 calls/47.9 ms**
+  · → **profile 层面 bf16_gemm_nt 降 87%、grouped 降 62%**（「profile 中 bf16_gemm 显著下降」达成）；
+    但 e2e wall 只 849→836（−1.5%）→ wall 由别的东西（通信/其它 rank、同步依赖）主导。
+  · 每 rank TLG 进入次数不同（rank0-3: 75/81/69/71，全 bench）→ 有些 rank 部分 calls 走 general。
+  · 未达成「不再有每层 dequant」：TL path 仍然每 call 走 rescale+dequant（SWAR fp4→fp8 1.7ms 固定）。
+
+- [~] **round 18：B(d06f9ca) vs C(当前+TL grouped) A/B**：快照 `notes/ab_versions/C`（4 个源文件，含新 TL 模块）；
+  `scripts/ab_switch_bc_e192.sh` + `scripts/run_bc_ab_e192.sh`：B 走 d06f9ca 源码 + `DEEPINFER_MUSA_GROUPED_TC_BIG_M=1`，
+  C 走当前源码 + `DEEPINFER_MUSA_TL_GROUPED=1`；3 轮交替（同 bench_p7），在跑。
+  目的：给「相对 B(d06f9ca) 的可验证 e2e 提升」的直接数据（此前 ab2 的 B 中位 818.7；今天的 TL-on 836 不能直接比）。
+
+  - [x] **BC A/B 结果（B=d06f9ca vs C=当前+TL，3+3）**：
+    · B：1024 [852.6, 821.7, 848.9] → 中位 **848.9**；8192 [3277.0, 3250.6, 3267.5] → **3267.5**
+    · C：1024 [875.7, 872.3, 871.1] → 中位 **872.3**；8192 [3304.0, 3291.6, 3268.6] → **3291.6**
+    ⇒ C 比 B 慢 +2.8% / +0.7%（relatively）；与 tlgab（TL on 836 vs off 849）矛盾，差异在 ±3-4% run-to-run drift 量级。
+    ⇒ 目前**未**证明 e2e 相对 B(d06f9ca) 的可验证提升（TL 只在 profile 上大降：grouped 799→307、bf16 360→48）。
+
+- [x] **round 19：同进程交替 A/B（消除 run-to-run drift）**：`probe/r14_tl_interleave_probe.py`——**同一 LLM 进程内**
+  切 `DEEPINFER_MUSA_TL_GROUPED` 0/1，交替跑 1024 cold prompt（n=6 对，同一 prompt 集）+ 3 次 warm。
+    · off: [3308.4, 3356.6, 3376.6, 3317.8, 3300.7, 3299.4] 中位 **3313.1**
+    · on : [3230.8, 3246.8, 3273.0, 3260.3, 3231.8, 3244.3] 中位 **3245.6** → **−2.0%（6/6 对 on<off）**
+    · 注：probe 里 1024 prefill 绝对时间是 3.3 s（与 bench 的 850 不同——probe 的 step loop 计入更多步/开销），但 A/B 相对比可直接用。
+    ⇒ TL on 一致快 ~2%（tlgab −1.5% 同向）；BC A/B 的 +2.8% 是 drift 噪声。**结论：TL grouped e2e ≈ −2% 级**，不是"显著"。
+
+- [~] **round 20：试把 rescale+fold 合成一个 Triton kernel**（`fp8_grouped_tilelang_musa.rescale_fold_gk32_to_fp8`）：
+  · 数学：a8f = fp8(aq × 2^(code-127) × 2^-9 × 2^16) = q × 2^(code-120)（不需要 smax/block 逻辑）。
+  · 结果：cos NaN（实现/溢出 bug，待修）；速度 **0.83 ms** vs 两步 0.66 ms（M=18432）→ 合并反而慢
+    （grid = M×K/128 = 737k 个 128-elem 小 program，开销大）。⇒ 无收益，可留待以后再调（不了 也许没必要）。
+
+- [x] **round 21：dequant 成本量测 + tilelang 融合 fp4→fp8 gemm 尝试**：
+  · `probe/r14_dequant_time_probe.py`：真实 e2e shapes（E=56）dequant_mxfp4_active_fp8_swar112：
+    N=4608/K=5120 → **1.81 ms**；N=5120/K=2304 → **0.91 ms** ⇒ 每层 2.72 ms ×40 = **~109 ms（840 的 ~13%）**。
+    带宽受限（~1.1 TB/s，1.98 GB）。⇒ 「去每层 dequant」的潜在收益 ~13%（加上 rescale/fold/mul 等 ~1-2 ms/call）。
+  · `probe/r14_tl_fused_fp4.py`：tilelang 在 k-loop 里 T.Parallel 做 MXFP4(swar112)→fp8 转换 + T.gemm：
+    **26.79 ms**（vs 纯 fp8 gemm 4.06 / general 8.51）→ 太慢，in-kernel 元素操作开销大。
+  ⇒ 目前没有可用的「去 dequant」实现；「一次性 dequant」受显存限制（80 个权重 ≈ 79 GB，余量 9.6 GiB）。
+
+- [x] **round 22：同进程交替 TL 0/1 @8192**（ILV_LEN=8192, n=4）：
+    · off [5793.0, 5763.6, 5728.1, 5730.4] med **5747.0**；on [5743.3, 5754.1, 5770.8, 5720.9] med **5748.7** → **无差（+0.03%）**
+    · 8192 的 aq_rows ≈147k > TL_GROUPED_MAX 32768 → 仍走 general（TL 只覆盖 4k–32k）✓ 与预期一致。
+  ⇒ 「相对 B(d06f9ca)」（= TL off + BIG_M=1，等价）: 1024 −2.0%（6/6 一致）、8192 ~0%。
+
+- [x] **round 23**：修 `rescale_fold_gk32_to_fp8` 的 a_sf stride（按 K//32 而非 K//128）；probe 里 ref（两步：rescale+fold）
+  反而有 191 个 NaN（out 无）→ NaN 来自两步路的 rescale/fold（很可能 `fold_bsc_into_fp8` 的 out 复用 + 上一轮部分写导致）。
+  该函数无 e2e 使用（未接入），不再投入。
+  · 状态小结（goal 23/30）：profile 上 bf16_gemm_nt −87%、grouped −62%；同进程 A/B：1024 −2.0%（6/6），8192 无差；
+    「每层 dequant」仍存在（2.72 ms/层 ×40 ≈109 ms，13%），待融合/缓存。
+
+- [x] **round 24**：复核 w8 cache 对 TL path 的适用（swar 函数里 w8 获取在 TL 分支前 → 走 cache 若 `DEEPINFER_MUSA_SWAR_W8_CACHE=1`）；
+  但 LRU 容量受显存限制（~9.6 GiB 余量 ≈ 4-5 个 entry vs 80 weight keys），e2e 命中率低；此前 w8cache A/B 也得中性 →
+  不再投入。当前状态：无别的 e2e 大改思路，准备按当前结论收尾（目标 24/30）。
+
+### R15 结论（2026-12-17，goal 25/30，未 push）
+
+- **达成**：建了 `fp8_grouped_tilelang_musa.py`（dynamic M/MP tilelang grouped fp8 gemm，BM=256/BN=128/BK=128/st3/th256 +
+  fold bsc×2^16 → gemm → d×2^-16；env `DEEPINFER_MUSA_TL_GROUPED` 默认 0）。
+  · 1024-only profile：grouped incl 798.9→307.1 ms（−62%）、bf16_gemm_nt 2748 calls/359.8 ms → 349 calls/47.9 ms（−87%）。
+  · 同进程交替 A/B（等价 B(d06f9ca) vs 当前 TL）：1024 med 3313.1→3245.6（**−2.0%**，6/6 一致）；8192 5747.0→5748.7（~0）。
+  · 3+3 bench A/B（TL on/off）：1024 849.0→836.3（−1.5%）、8192 3267.1→3256.3（−0.3%）；BC A/B（B vs C）受 drift 影响阳性值 +2.8%。
+- **未达成**：「不再有每层 dequant」——dequant_mxfp4_active_fp8_swar112 仍每层 2.72 ms（真实 shapes）×40 ≈109 ms（~13%）；
+  tilelang 内融合 fp4→fp8 太慢（26.8 ms）；全 w8 缓存需 79 GB（余量 9.6 GiB）。e2e 也只有 −2%（不是显著）。
+- **原因分析**：e2e wall 并非 per-op 求和（profile sync 1568 vs wall 850）；per-op 大降没有等比映射到 e2e。
+- adopt 建议：默认 `DEEPINFER_MUSA_TL_GROUPED=0`（未默开），要不要默开由用户定（收益仅 −2%）。
+
+## R15-B 新目标（2026-12-17 11:05，goal-b4a81…）：大收益：融合 dequant / 8192 大 aq
+
+- **round 1**：
+  · 8192 覆盖尝试：`TL_GROUPED=1 TL_GROUPED_MAX=200000` e2e：1024 847.6、8192 **3432.6**（比 general ~3260 慢 5%）。
+  · `M=147676` 全路径 micro（probe56）：general 27.37 vs tl 27.33 → 0.999（无收益）；而在 sweep2 纯 gemm 22.12 比 general 的 gemm 快 →
+    差值 5.2 ms 是 overhead。
+  · 组件计时（M=18432, E=56, N=K=5120，`probe/r14_tl_overhead_parts.py`）：
+    **rescale 0.43、dequant 2.00、fold 0.24、tl gemm 3.97**、mul≈0（0.3）→ 总 ~6.7 vs measured 6.83 ✓
+    ⇒ **dequant（2.0 ms）是最大 overhead（29%）**；去掉它 → tl 4.8 vs general 8.51 → −44%。
+  · 下一步：攻「融合 dequant 进 gemm」（重新做 tilelang fused fp4 → 上次 26.8 ms 太慢，要降转换成本/改循环顺序/LUT）。
+
+- [x] **goal-b4a81 round 1**（同上 round 1 已记）；本轮复核：
+  · 大 M（147676）时 overhead 5.2 主要是 **rescale/fold/mul（∝M）** 而不是 dequant；若要让 8192 快
+    需去掉这几遍 elementwise（或 pipe 进 gemm）。
+  · 思路评估：dequant 的 side-stream 并发/hoist 转换出 mi-loop 等都要改 model 层，暂缓。
+
+- [x] **goal-b4a81 round 2**：
+  · 发现 `mp31_rescale_active_fp8_gk32_to_blk128` C 里 `M_max > 65535 → return -1`（grid.y 式保守 guard）→
+    147676 时 rescale 直接 False → swar 函数提前 return False → 走 general（所以之前 147676 的「TL」测量其实是 general）。
+  · 修复：swar 函数里 M>65535 时**分块 rescale**（每块 ≤65535，`ps_c = clamp(ps-off, 0, n)`，kernel 只用 psum[E-1] 当 total_m）。
+  · 结果（M=147676, TL_GROUPED_MAX=200000）：tl 29.93 vs general 27.36 → **1.094（更慢）**，cos 1.0（路径正确）。
+  · 分解：tl gemm 21.15；overhead ~8.8 = dequant 2.03 + fold 1.72 + rescale ~1.5 + **d.mul_(2^-16) ~2.4**（147676×5120 bf16 读写 3GB）。
+    ⇒ 8192 要快起来必须删掉/合并这些 M 正比遍（rescale+fold 合成一遍、避免 d.mul_）。
+
+- [x] **goal-b4a81 round 3：把 rescale+fold 真正合成一遍（修慢因）**：
+  · 之前 fused 慢是因为 BLOCK=128（M×K/128 个极小 program）。改为 **BLOCK=1024**（逐 chunk 覆盖 K，mask km）：
+    M=18432 → **0.19 ms**（two-step 0.66）；M=147676 → **1.34 ms**（two-step ~3.2）。
+    正确性：非均匀 code 有限；uniform code 与 torch ref **exact_equal=True**、cos 0.99999994。
+  · 接入：swar 函数把 TL 分支移到 rescale 之前——`rescale_fold_gk32_to_fp8(aq, a_sf, M, K, shift=16)`（= aq×2^(code-120)）
+    → dequant → `fp8_grouped_tilelang` → `d.mul_(2^-16)`；不走 C rescale。
+  · 结果（probe56, TL_GROUPED_MAX=200000）：M=18432 general 8.578 → tl **6.376（0.743）**；M=147676 27.428 → **26.619（0.971）**；cos 1.0。
+  · e2e tlgf1（TL=1，新代码）在跑。
+
+- [~] **goal-b4a81 round 4**：tlgf1 的「挂住」其实是 **tilelang 首次编译**：probe `r14_tl_4608_warm.py` 显示
+  N=4608/K=5120 TL 首 call **3578 ms** 编译，之后 6 ms/6 ms（我们改了 fp8_grouped_tilelang_musa.py 源码 →
+  tilelang jit 缓存失效）。e2e 的 1024 prefill 首 call 编译 ~3.6s+（两种 shape）→ 墙钟大，看起来像卡住。
+  · 做法：先 warm-run 一次（tlgf2）再测（tlgf3），在跑。
+
+  · tlgf2/tlgf4（new TL 路径 e2e）也在 GREEDY64 后的 prefill 阶段卡住（>7 min）。加 debug（[TLG] enter/folded/gemm-done）
+    的 tlgf5 显示：rank0 M=4172 第一个 call（N=4608,K=5120, a_sf_contig=True）走完、第二个 call（N=5120,K=2304,
+    a_sf_contig=False）走完（ok=True），之后无更多 [TLG] → 卡在 calls 之间/之后（swiglu/combine 等）。
+    · a_sf 在 e2e 是列主 TMA 对齐（is_contiguous()=False）→ 已在 `rescale_fold_gk32_to_fp8` 里加 `.contiguous()`
+      （tlgf4/5 已带此修，仍卡）。
+    · 各 rank M 不同（4172/4752/10100/5552，EP 正常）；rank1 只看到第一 call（gemm-done ok=True）。
+    ⇒ 当前：**新 TL 路径 e2e 挂**，旧 TL 路径（C rescale + fold_bsc + tilelang）能跑（tlg6 840/3257）。
+    待查：为何新的 rescale_fold 路径后卡（可能 rank 间进度不一→等待；或 triton kernel 的 compile/stream 现象）。
+
+- [x] **goal-b4a81 round 5**：tlgf5 已杀（PID exact）并查看各 rank 的 [TLG] 序列：
+    rank0: 2 calls（4172: 4608x5120 OK → 5120x2304 OK）；rank2 (10100), rank3 (5552): 2 calls OK；
+    **rank1 (4752): 只有第一个 call 的 enter/folded/gemm-done，之后没有第二个 call 的 [TLG] enter**（即停在
+    第一个 call 返回之后到第二个 call 的 enter 之前 → 可能是 dequant（在 enter print 之前）或中间 combine/dispatch）。
+  ⇒ 挂点更可能在 rank1 的「两次 TL call 之间」；pending: 用 `DEEPINFER_MUSA_SWAR_DEBUG=1` + TLG debug 看
+    rank1 是否在 dequant 处失败/等待；或对比旧 TL 路径（C rescale+fold）为什么 rank 同步正常。
+
+- [x] **goal-b4a81 round 6**：tlgf6（TLG+SWAR debug）：rank 同 tlgf5（rank0/2/3 各 2 个 TL call、rank1 仅 1 个）。
+  rank1 第二个 call 的日志：`[GROUPED] aq_rows=4752 ... is_mxfp4_b=True` → **`[SWAR] bsf-unsafe M=4752`**
+  → swar 函数返回 False → shim 走 general 路径（dequant a + per-expert bf16）。bsf-unsafe 各 rank 很常见
+  （99/89/132/121 次）→ 本来就是回退 general。
+  · 4 个 worker 都 CPU 200% 忙转（Rl state，不是等锁）——「卡」看起来是 Python 层忙等/死循环或 GPU 等。
+  · 待继续：判明为何在 prefill 的 2-6 个 call 后停（旧 TL 路径 tlg6 能跑完 840/3257）。
+    tlgf6 进程还没杀（PID 62428/62541/62543-62546）→ 下轮先杀。
+
+- [x] **goal-b4a81 round 7**：tlgf6 已杀（PID exact）。观察：4 ranks 的 `[GROUPED] aq_rows` 行数相同（1122），
+  无 rank 落后；rank0 的 **[GROUPED] 最后两行就是 prefill 第 0 层的两个 call（aq_rows=4172）**（各 1 次 TLG 2 calls）→
+  **挂在 prefill 第 0 层之后、第 1 层的 grouped call 之前**（attention/norm/下一层 dispatch 等环节无 print）。
+  · 旧代码（C rescale + fold_bsc）能完整跑（tlg6 840/3257）→ 要 bisect：加 env `DEEPINFER_MUSA_TL_OLD_FOLD=1`
+    用旧 fold 路径（C rescale + fold_bsc）与 new rescale_fold 对比，确认 hang 是否新 triton kernel 引起。
+
+- [x] **goal-b4a81 round 8：bisect 第 1 步——旧 fold 路径（C rescale + fold_bsc）在 TL 分支里**：
+  加 env `DEEPINFER_MUSA_TL_OLD_FOLD=1`（swar TL 分支里走 `rescale_active_fp8_gk32_to_blk128_musa` + `fold_bsc_into_fp8`），
+  e2e `tlgold` 跑完：**1024 wall 843.5 ms、8192 3255.0 ms**（退出 142.9 s，rank0 exit 0）→ 不挂。
+  ⇒ 挂的是**新 `rescale_fold_gk32_to_fp8`（triton）** 这一段，而不是 TL branch 位置/顺序。
+  · 另加了 shim 侧模块级 `_TL_LAYER_LIST` + atexit 写 `notes/tl_layers.txt`（记录每次 swar 函数返回 ok/fallback 与
+    (M,N,K)），并加 `DEEPINFER_MUSA_TL_STOP_AFTER_LAYERS` 开关（用于下一步 bisect：跑到 N 个 TL 调用后停止用 TL）。
+  · 新路径 e2e `tlgnew` 在跑（带 list 记录）。
+
+  · bisect 第 2 步（`DEEPINFER_MUSA_TL_STOP_AFTER_LAYERS=N`，N 为 swar 函数总调用数计数，含 fallback）：
+    - new fold + STOP=2 → 完成 1024 864.8 / 8192 3284.5
+    - new fold + STOP=8 → 完成 1024 866.3 / 8192 3274.7
+    - new fold + STOP=16 → 完成 1024 833.0 / 8192 3250.1
+    - old fold + STOP=2 → 完成 1024 889.9 / 8192 3455.3
+    - old fold + 无 stop → 完成 843.5 / 3255.0
+    - new fold + 无 stop → **卡住**（tlgf1/2/4/5/6）
+    ⇒ 问题在「新 fold 多次调用后」累积出现（>16 次）；STOP=64 在跑。
+
+  · 关键修正：`TL_STOP_AFTER_LAYERS` 由 `_TL_LAYER_LIST` 长度计（shim 每次 swar 调用 append 一条，ok 或 fallback），
+    而该日志（tlgf6, SWAR_DEBUG=1）显示 **prefill 前已有 880 次 swar 调用**（含 decode 各阶段，[SWAR] 行 880）
+    ⇒ STOP=2/8/16/64/128 这些 run 的 prefill 根本没走 TL（所以都完成）。STOP=882（=880+2，即 prefill 的 layer0
+    两个 TL 调用后停 TL）→ **跑在 GREEDY64 后卡住**（log mtime 13:16:44、13:21 仍无进展）→ 杀（PID exact）、GPU 归零。
+    - 结论：**只要有 ≥1 次「new rescale_fold 的 TL 调用」发生在 e2e prefill，就可能挂**；与次数无关的累积。
+      旧 fold（C rescale + fold_bsc）同环境下可跑完（tlgold 843.5/3255.0）。
+    - 单进程 probe（_grouped_gemm_impl 调用）用新 fold 完全正常且更快（M=18432 6.376 / M=147676 26.619）。
+    - 候选原因（未证）：e2e 里 Triton `_rescale_fold_kernel` 的编译/启动/流 与 4 进程/图捕获 之间的交互；
+      或 `torch.empty` 每次分配 a8f 与 allocator 的交互。下一步可试：给 rescale_fold 用预分配缓冲（scratch）
+      复用（像 `_get_grouped_a_fp8_scratch`）避开每次 torch.empty；或在 e2e 前先单进程 exp 预热该 kernel。
+
+- [x] **goal-b4a81 round 9（stack-of-8 results + root cause found）**：
+  · 早先 round 8 的结论（STOP bisect）复核后修正：`_TL_LAYER_LIST` 长度计的是 swar 调用总数；tlgf6 的
+    `[SWAR]` 行 880 且都在 prefill 前 → STOP≤128 的 run 的 prefill 没走 TL（所以完成）。STOP=882 让 prefill 走 2 次 TL 后卡。
+  · 也试了 rescale_fold 用 capture-safe scratch（`DEEPINFER_MUSA_TL_FOLD_SCRATCH=1`，`_get_capture_safe_1d("a_fp8_folded")`）→
+    tlgsc 仍卡（不是分配问题）。
+  · **根因（推断）：`_rescale_fold_kernel` 的 a_sf 行 stride 写错**。e2e 的 a_sf 来自
+    `per_token_cast_fp8_ue8m0_musa(use_tma_aligned_col_major_sf=True,use_packed_ue8m0=True)` → shape (M, K//128) int32
+    （每 int32 装 4 个 ue8m0 code），列主对齐（stride=(1, m_pad)）；`.contiguous()` 后行 stride = K//128。
+    我的 kernel 原写 `row * (K // 32)`（把 probe 里手工造的 (M,K//32) 布局当成了真实布局）→ e2e 读越界
+    （row 接近 M 时读到 M*160 之外）→ 可能非法地址 → hang。probe 用同布局全 0x78787878 看不出。
+  · 已改 `w = tl.load(asf_ptr + row * (K // 128) + (offs // 128), ...)`；用真实布局重建 probe
+    （`probe/r14_rescale_fold_v5.py`）：uniform cos 0.99999994 exact_equal True；non-uniform cos 1.0 maxdiff 0.0。
+  · 已同步 worker（md5 核对），重跑 e2e tlgfix（TL_GROUPED=1，新 fold）在跑。
+
+  · **修复后 e2e 跑通**：tlgfix（cold）1024 964.1 / 8192 3331.2；tlgfix2（warm）**1024 867.5 / 8192 3278.2**
+    （exit 0，147.1/144.1 s）——与旧 TL（tlgab 836.3 / 3256.3）相当，无明显 e2e 改善（微基准从 6.83→6.38 的 7% 没体现在 e2e 上，与之前一致）。
+  · 备注：`DEEPINFER_MUSA_TL_FOLD_SCRATCH` 默认 1（reuse capture-safe scratch "a_fp8_folded"）。
+
+- [x] **goal-b4a81 round 9b（另一个 round 9）**：同进程交替 A/B，OLD_FOLD 0（新 rescale_fold）vs 1（旧 C rescale + fold_bsc），
+  都用 TL_GROUPED=1：`probe/r14_tl_oldfold_interleave_probe.py`（ILV_LEN=1024，ILV_N=4）：
+  old（=1）med **3197.2**、new（=0）med **3186.3** → **−0.34%**（基本持平）。
+  （注：此 run 的绝对值 3197 vs 之前 ilv 3313——修复后 e2e 可能略快，但也可能 drift。）
+  ⇒ 新 fold 相比旧 fold 的 e2e 收益 ~0（微基准 6.83→6.38 的 7% 未体现；老问题：e2e wall 不跟 per-op 时间走）。
+
+- [x] **goal-b4a81 round 10：CPU timer 看 e2e wall 的构成**（`P7_CPU_TIMER=1`，TL=1，tlgct）：
+  · 1024: wall 839.0，`CT engine_step=840.9 run_workers=835.8 launch_forward=795.5 prepare_sampler_inputs=33.3 …`
+  · 8192: wall 3255.6，`CT launch_forward=3199.6 prepare_sampler_inputs=45.3 …`
+  ⇒ **wall ≈ launch_forward（`self.model(...)` 的 wall-time，forbid_cuda_sync 的代码块内）**，其余 negligible。
+  · 这意味着 e2e 的 840 ms 几乎全在 model forward 的 Python 发射里（cpu_timer 是 perf_counter 墙钟，不含显式 sync，
+    但含 `.tolist()`/D2H/队列满阻塞）。⇒ **只优化 GPU 算子（TL/新 fold）不改变 e2e wall 的原因**：瓶颈可能在 CPU 发射
+    /同步点（如 general 路径的 `m_indices.tolist()`、dispatch 的 host 同步等）。
+  · 下一步候选：用 P7_PREFILL_OPS（step profiler）或用 python 层计时找 forward 里 CPU 热点（哪些 numpy/tolist/sync），
+    若能减少 CPU 发射开销 → 可能大收益。
+
+- [x] **goal-b4a81 round 11：cProfile 一遍 1024 prefill（`probe/r14_cprofile_prefill.py`，在 interleave-probe 的 loop 风格下）**：
+  · total 3.384 s / 572k calls。第一名 **`deepinfer._C.engine.prepare_sampler_inputs` 2.207 s（71 calls）**，
+    其次 `deep_ep_shim._dispatch` 0.273 s（40 calls）、`tolist` 0.048、`item` 0.046、all_reduce 0.034 等。
+  · 注意：该 probe 的 Python `while has_unfinished_requests(): step()` loop 风格里 1024 prefill 的 wall 是 3.39 s
+    （bench 的 `_run_engine` 是 839 ms，CT launch_forward=795.5）→ **loop 风格差异大**（71 次 prepare_sampler_inputs = 71 steps，
+    bench 的 STEPS count=2）。⇒ cProfile 结果不能直接映射到 bench wall；
+    下一步要用 bench 的方式（`llm._run_engine`）+ cProfile 复测，看 795 ms 的 launch_forward 里到底烧在哪。
+  · 另：cProfile 显示 `_dispatch` 40 calls（每层 1 次）0.273 s → ~7 ms/layer CPU 开销，And `tolist/item` 等小的合计不大。
+
+- [x] **goal-b4a81 round 12：bench 风格 cProfile（`probe/r14_cprofile_benchlike.py`，`_timed_generate`= `_run_engine` 包 cProfile）**：
+  · 1024 prefill profiled **836.7 ms**（与 bench 一致）；0.833 s / 463k calls。
+  · 热点：**`deep_ep_shim._dispatch` 0.251 s tottime（80 calls，≈3.1 ms/次）、cum 0.311 s → 占 37%**；
+    其次 tolist 0.046、torch.empty 0.019、item 0.014、`_grouped_gemm_impl` cum 0.083、`_mega_mhc` cum 0.080（154 calls）、
+    triton.run cum 0.054。
+  · ⇒ 在 bench 的 839 ms 里，**CPU 侧（Python/发射）已经是主要成分**（_dispatch 就 0.31 s），而 GPU 算子总时间
+    （profile 后 TL 下的 grouped+bf16 ~350 ms）只占一部分且与就绪的 CPU 流水重叠。**这解释了 GPU 算子加速对 e2e 无感**。
+  · 下一步线索：查 `_dispatch` 里 3 ms/次的来源（ep_pack_slab_musa/ep_route_plan/ gather 的 python wrapper 开销？
+    或某处隐式同步. 可打 cProfile print_stats(80) 或给 _dispatch 加分段计时）。
+
+- [x] **goal-b4a81 round 13：看 `_dispatch` CPU 3.1 ms/次的可能来源（读代码）**：
+  · `_dispatch`（deep_ep_shim.py:197）：world>1 时 prefill（t_max>64）→ 不走 `can_reuse`（`_cached_step_tmax` 只缓存 t_max≤64）
+    → **每次 `dist.all_reduce(t_buf)`（MAX 同步）+ `t_buf.tolist()`** → 每层一个 CPU 同步点（tolist 等 GPU 追上）。
+    `tolist` 总 0.046 s / 74 次（≈0.6 ms/次）—— 不大。
+  · 其余大量小操作（torch.empty 0.019、item 0.014、`is_contiguous` 等）也小 → 0.251 s 的 tottime 很可能含**C 级调用
+    排队阻塞**（队列满时 enqueue 阻塞）——即 CPU 在等 GPU。两种可能（CPU 发射瓶颈 vs GPU 队列背压）未区分。
+  · 下一步候选实验：给 `_dispatch` 内分段计时（用 perf_counter 在函数里打点，临时 probe 版）以确认 3 ms 花在哪；
+    如果真是队列背压 → GPU 时间下降应传达到 wall（但实测没有），矛盾待解。
+
+- [x] **goal-b4a81 round 14：CPU 时间 vs wall（`probe/r14_cpu_wall_probe.py`，TL=1）**：
+  · 1024 prefill：wall=775 ms，**process_time（所有线程 CPU）≈2.3 s**（i=1,2），cpu/wall ≈ 3×。
+  ⇒ 进程内 CPU 忙 ~3 核心（主线程 + 其它线程）；wall 775 ms 基本是 **CPU 侧瓶颈**（cProfile 只统计主线程
+    0.83 s、主线程里 `_dispatch` 0.25 s 占 37%）。⇒ 符合「GPU 算子加速对 e2e 无感」：瓶颈在 CPU 发射/线程。
+  · 下一步：查其它线程在忙什么（cProfile 默认只看主线程）—— 可用 threading.setprofile 或 py-spy，
+    或对 `_dispatch`/forward 里做分段计时。
+
+- [~] **goal-b4a81 round 15：试线程级栈采样（`probe/r14_threads_sampler.py`，sys._current_frames + 2ms 采样线程）**：
+  · 连续 **OOM** 两次（`ts1`/`ts2`/`ts3`/`ts4`）：`torch.OutOfMemoryError` at
+    `flash_mla_shim._out_rope_cast_fast → mp31_gemm_musa.out_rope_cast_fp8_ue8m0_musa`（q_buf 32–40 MB），
+    GPU 79.91 GiB 已满（91.9 MiB free）；降 util 到 0.87 也 OOM（`PROBE_GPU_UTIL`）。
+    另 ts2 OOM 后 3 个 rank 残留占 GPU（OOM 的 rank0 死了 → MCCL 断 → ts3 又报 MCCL error）；
+    已按 PID 逐个清理（5655/5767/5770-5772/6318/6335/6344、7755/7837、7840/7842/8437/8446、8613/8722-8727/9292/9302/9310），
+    现在 0–3 卡 0 MiB、无进程。**未得到采样结果**（此 probe 的 OOM 原因未定：probe 流程与 bench 的内存态不同）。
+  · 结论（沿用 round 14）：wall 775 ms / CPU ~2.3 s（三线程忙）⇒ 瓶颈可能在 CPU；采样工具下一步可在 bench 流程内跑
+    或拿 bench 的 LLOP 用 `P7_CPU_TIMER`（主线程）等。
+
+- [~] **goal-b4a81 round 16：采样线程 probe 继续 OOM（ts5 0.90 / ts7 0.88；ts6 0.85 则 init 报 No available memory for cache blocks）**；
+  已把 flow 改成与成功过的 cprof2 一致（wrap_llm + warm 1024），仍 OOM。每次 OOM 后都要清 3 个残留 rank（已先核 ppid/状态，
+  逐个 PID kill 并确认 0–3 卡 0 MiB）。判断：**采样线程本身可能触发了内存分配/时序变化**（原因未明），先不再试。
+  · 另一条去看其它线程的路：torch.profiler 加 CPU activity（会统计所有线程）；或在 bench 主流程内（`P7_CPU_TIMER`）看。
+
+- [x] **goal-b4a81 round 17：torch.profiler（CPU+MUSA）看 1024 prefill（`probe/r14_torchprof_cpu.py`，TL=1）**：
+  · wall 815.9 ms；**self_cpu_sum 815.2 ms；dev_sum 622.2 ms**。
+  · CPU 热点：**`musaMemcpyAsync` 297.9 ms / 292 calls（36%！）**、`deepinfer:launch_forward_N1_B1024` 182.3 ms（record block，
+    其实含嵌套）、`launch_forward_N1_B1` 90 ms、`musaLaunchKernel` 41.4 ms (7232 calls)、`aten::empty` 38.0 (5893)、
+    `aten::_copy_from` 18.0 (1910)、`record_param_comms` 13.8 (402)、`musaStreamSynchronize` 12.8 (238)、`aten::mm` 9.7 (471)、
+    `aten::as_strided` 9.3 (13658)、`aten::view` 4.7 (4781)、`aten::slice` 4.6 (4073)…
+  · GPU 热点：`main_kernel` 134.9 (269)、`imcclDevKernel_ReduceScatter_Sum_bf16` 72.1 (40)、
+    `dequant_mxfp4_active_fp8_swar112_kernel` 69.0 (71)、bf16 gemm nt 26.0 (77)、`_wv_tc_gemm_kernel` 22.9 (80)、
+    bf16 gemm nn 21.8 (80)、`gather_bf16_rows_2d` 20.0 (80)、`dequant_fp4_bf16` 16.9 (328)、`_mqa_score_indexed_k` 14.3 (49)、
+    `sparse_mla_softmax_vec8_le768_kernel` 13.5 (76)…
+  ⇒ **CPU 侧最大单项是 `musaMemcpyAsync`（298 ms）**——很可能是 D2H/H2D 小拷贝（`.tolist()`/`.item()`/`.cpu()` 或 copy_ 跨流）。
+    GPU 总 622 ms（含 dequant 69 ms、reduce-scatter 72 ms 等）。
+  · 下一步：定位 292 次 musaMemcpyAsync 的来源（profiler with_stack=True；或 grep D2H 调用点）。
+
+- [x] **goal-b4a81 round 18：定位 292 次 musaMemcpyAsync 来源**
+  · profiler `with_stack=True`（tpc2）→ 事件 `stack` 为空（`[MCPY] 292` 全空），没拿到 python 栈；CPU 数字仍一致
+    （wall 860.9、self_cpu 860.2、memcpy 250.7/292、launch_forward_B1024 237.2、launch_forward_B1 120.0）。
+  · 代码里 v4_modules + deep_ep_shim 中 `.tolist()/.item()/.cpu()` 只有 2 处（deep_ep_shim.py:253 `t_buf.tolist()`，
+    :384 `tot_buf.item()`），cProfile 里 tolist 74 次、item 50 次 ≈ 124 次。剩下 ~170 次 memcpy 来源未明
+    （可能是 H2D 小拷贝/`record_param_comms`(402 次)/dist 集体通信的参数拷贝等）。
+  · **观察**：memcpy 每次 ~1 ms 的 CPU 时间（292×~1ms）——不像正常 async memcpy；可能是阻塞（等待）或驱动行为。
+  · 下一步：可在 `_dispatch` 的 tolist 附近打时间戳/用 `torch.profiler` 不同 filter 看 memcpy 的输入……或接受现状。
+
+- [x] **goal-b4a81 round 19：同一 torch.profiler 探针，**TL off**（tpc3）与 TL on（tpc1/tpc2）对比**：
+  · TL on：wall 815.9、self_cpu 815.2、**dev_sum 622.2**；TL off：wall 987.1、self_cpu 986.5、**dev_sum 628.2**。
+    即 **实际 GPU 忙碌时间几乎相同（622 vs 628 ms）**——此前 profile（step_profiler sync 模式）里的 1568→1033 是被 sync 放大的。
+  · TL off GPU 项：`dequant_fp4_bf16_kernel` 133.2 ms / **2774 calls**，bf16 nt gemm 45.4 / 1387 calls + 26.1 / 77；
+    TL on GPU 项：`dequant_mxfp4_active_fp8_swar112_kernel` 69.0 / 71、bf16 nt 26.0 / 77（少很多）等。
+  · 但也有反常：`main_kernel` 134.9 (269) vs 28.1 (202)、`imcclDevKernel_ReduceScatter_Sum_bf16` 72.1 (40) vs 28.3 (40)
+    ——两个 run 间差异大（可能是 tilelang kernel 叫 main_kernel？或 comm 重叠模式不同）。
+  ⇒ 「TL 在 GPU 上省了很多」的印象要靠更细的算子对比；GPU 总忙碌 ~620 ms 与 wall ~816 ms（TL on）差 194 ms。
+
+- [x] **goal-b4a81 round 20：record_shapes 查 memcpy 形状（tpc4）**：
+  · 292 次 `musaMemcpyAsync` 的 input_shapes 都是空（profiler 不记录驱动层 memcpy 的 shape）→ 没拿到。
+  · 注意：同一 TL on 探针的 wall：tpc1 815.9、tpc2 860.9、tpc4 901.5 → **±10% 噪声很大**；
+    「TL on vs off e2e 差异 (−2%)」正落在噪声里，这解释了反复观察到的「无感」。
+  · 观测汇总（同一探针）：TL on dev_sum ≈ 618–622 ms；TL off 628 ms。
+
+- [x] **goal-b4a81 round 21：torch.profiler 的 GPU 内核 top-40（tpc5，TL on）**：
+  · wall 882.6、self_cpu 882.0、dev_sum 619.8。dev 列表合计 ≈600（覆盖几乎全部 GPU）。
+  · 主要项：`main_kernel` **132.9 ms/269 calls**（身份未定，可能含 TL grouped 等 tilelang 内核）、
+    reduce_scatter 70.6/40、`dequant_mxfp4_active_fp8_swar112_kernel` **68.8/71**、bf16 nt gemm 26.0/77、
+    `_wv_tc_gemm_kernel` 22.6/80、bf16 nn gemm 21.8/80、`gather_bf16_rows_2d` 19.8/80、`dequant_fp4_bf16` 16.2/328、
+    `_mqa_score_indexed_k` 13.3/49、`sparse_mla_softmax` 13.3/76、swiglu 12.8/160、out_rope_cast 12.0/80、
+    `_grouped_fp8_blk128_mm_graph_kernel` 10.9/**4**（旧 swar triton 路径仅在少数 call 用）、
+    `_rescale_fold_kernel` **4.2 ms/67**（每 call ~0.06 ms）、`_fold_a_kernel` 5.3/80 …
+  · 注意到：dequant_swar112 71 次、rescale_fold 67 次 → 只有 ~67 个 grouped call 走了 TL；其余走别的路径。
+  · `main_kernel`（269 次）如果含 TL grouped：每次平均 0.49 ms；与 micro 的 6.38 ms/call 对不上 → 身份待查
+    （也可能与别的 tilelang 内核混名）。
+
+- [x] **goal-b4a81 round 22：修好后的同一进程交替 A/B（`r14_tl_interleave_probe.py`，ILV_LEN=1024，ILV_N=6）**：
+  · off（= B d06f9ca 行为）[3256.0, 3248.0, 3255.0, 3232.0, 3251.5, 3262.9] med **3253.25**
+  · on（当前 TL+新 fold）[3184.0, 3198.0, 3202.2, 3203.7, 3184.3, 3192.6] med **3195.3** → **−1.78%**；**6/6 对 on < off，且 on 最大值 3203.7 < off 最小值 3232.0**（完全分离）
+  ⇒ 当前版本（含新 rescale_fold、修 stride、BM=256 等）相对 B(d06f9ca) 的可验证 e2e 1024 提升 = **−1.8%**（8192 ~0%）。
+  · 谓「大收益」仍不达；能找到的收益曲线：微基准 grouped 8.58→6.38（−26%），e2e only −1.8%。
+
+### goal-b4a81 结论（2026-12-17 15:10，23/30，未 push）
+
+- **做了什么**：
+  · TL grouped 路径（tilelang fp8 grouped, dynamic M, BM=256/BN=128/BK=128/st3/th256; a8f = aq×2^(code−120))
+    把 per-layer「rescale + fold」合成**单遍 Triton kernel**（`rescale_fold_gk32_to_fp8`，BLOCK=1024，修了 a_sf 行 stride
+    为 K//128（真实 e2e 打包布局）与 a_sf 列主 contiguous 处理）；之后 dequant→tilelang gemm→`d.mul_(2^-16)`。
+  · `DEEPINFER_MUSA_TL_GROUPED=1`（默认 0）、`TL_OLD_FOLD`（bisect 用）、`TL_FOLD_SCRATCH`（默认 1）。
+  · 修复 C 《rescale》 M>65535 的越界限制：swar 里分块 rescale（若走非 TL 路径）。
+  · 中途也学到：e2e wall 大部分是 CPU/发射/同步开销（torch.profiler：self_cpu 815 vs dev 622；`musaMemcpyAsync` 298 ms
+    等），GPU 算子时间下降不直接压缩 wall；多次探针噪声 ±10%。
+- **量化结果**：
+  · micro（E=56，N=K=5120）：M=18432 general 8.578 → TL 6.376（0.743）；M=147676 general 27.428 → TL 26.619（0.971）。
+  · 同进程交替（1024，6 对）：B(d06f9ca) 行为 3253.25 → 当前 3195.3，**−1.78%**，6/6 对 on<off（完全分离）。
+    8192 ~0%（aq≈147k，TL 只缩小 0.97）。
+  · 分歧：e2e 改善远小于 micro（−26% → e2e −1.8%）；GPU dev_sum TL on 622 vs off 628（几乎不变）。
+  · 自带风险/未完成：「融合 dequant 进 gemm」未做成功（tilelang in-kernel 转换 26.8 ms 太慢）；
+    w8 跨层缓存显存不足（~79 GB vs 9.6 GiB 空闲）；8192 仍未获显著收益。
+  ⇒ **「大收益」未达成；可验证的 e2e 收益 = 1024 −1.78%（6/6），8192 ≈ 0。**
+
+- [x] **goal-b4a81 round 24：再试融合 dequant（tilelang in-kernel）优化**（`probe/r14_tl_fused_fp4.py`）：
+  · 尝试把 BSF 预读到 shared 以减少 per-element global load（原 26.79 ms 在 T.Parallel 里直接 `BSF[by, bx*BN+i, k]`）：
+    - 在 T.Pipelined 的 k 循环内 T.Parallel(BN) 写 BSF_s + sync → **结果 0（Cnorm=0，错的）**，4.13–4.22 ms（假快）；
+    - 改成 T.serial（无流水）→ 正确（Cnorm=52622876）但 35.64 ms（慢）；
+    - 改为**在 k 循环外**一次性把整块 BSF（BN × K//BK）读入 shared → 正确（Cnorm ok）**26.66 ms**（和原来 26.79 一样）。
+  ⇒ BSF 的 per-element load 不是瓶颈；tilelang 里 T.Parallel 逐元素转换本身就慢（26.6 ms vs 纯 fp8 gemm 4.06）。
+    融合 dequant 仍未成功。
+
+### 2026-12-17 19:05 用户要求：把热路径 env 判断改模块常量（避免冷分支开销）
+
+- `mxfp4_grouped_triton_musa.py`：顶部一次性读 `_SWAR_DEBUG/_GROUPED_FP8_TC/_BIG_M_ON/_BIG_M_MAX/_TL_GROUPED/_TL_GROUPED_MAX/_TL_STOP_AFTER/_TL_DEBUG/_TL_OLD_FOLD/_TL_FOLD_SCRATCH/_SWAR_W8_CACHE/_SWAR_W8_CACHE_MAX/_M_LIMIT`；
+  函数体内 os.environ.get 全换成常量（原来每次 grouped 调用 ~10 次 env 查询）。
+- `deep_gemm_shim.py`：新增 `_TC_MIN_M/_TC_GRAPH_ON/_BIG_M_ON/_BIG_M_MAX/_TL_GROUPED_ON/_TL_GROUPED_MAX/_SWAR_DEBUG/_TL_LAYER_TRACE`
+  与 `_BF16_STATS_ON/_DIRECT_FP8_GEMV_ON/_DIRECT_GROUPED_FP8_ON/_TILELANG_FP8_ON/_TILELANG_FP8_STATS/_TRITON_GROUPED_FP4_ON/_PREFILL_GROUPED_MM_ON/_FAST_EINSUM_ON/_FAST_EINSUM_DEC_ON/_FAST_EINSUM_V2_ON/_FAST_GATE_ON/_FAST_GATE_BF16_MM_ON/_MEGA_MHC_ON/_MEGA_MOE_ON/_MQA_FORCE_CPU`；
+  `_TL_LAYER_LIST` 的 append 只在新 env `DEEPINFER_MUSA_TL_LAYER_TRACE=1` 时做（默认不再每次调用 append）。
+- 验证：worker 上 md5 一致；导入常数检查 OK；tlgcln（TL=1 e2e）跑完 1024 871.0 / 8192 3276.5（正常，无回归）。
+- **EP host 同步（回答「GPU 全驻留为何 CPU 还在等」）**：本仓 EP 不是 DeepEP all2all，是
+  `all_gather(dispatch) + ep_route_plan + ep_gather_from_slab` / `ep_combine_scatter_add + reduce_scatter + finalize` 的**设备算子序列**。
+  但每层有 **host 同步点**：`deep_ep_shim.py:253 t_buf.tolist()`（每次 dispatch）、`:384 int(tot_buf.item())`
+  （prefill 时 `zero_sync` 条件要求 n_slots ≤ 512，prefill n_slots 大 → 不满足 → 必走 `.item()` 同步）。
+  这些 D2H 就是 profiler 里的 `musaMemcpyAsync`（292 次/298 ms）；CPU 在这些点等待 GPU 追上（不是 all2all 本身的计算）。
+
+### 2026-12-17 19:55 EP zero_sync / tmax 免同步改动（试）
+
+- `deep_ep_shim.py`: 新增 env `DEEPINFER_MUSA_EP_ZERO_SYNC_LARGE`（默认 1）：`zero_sync` 放宽到 explicit_no_sync 且任意 n_slots；
+  新增 env `DEEPINFER_MUSA_EP_TMAX_NO_SYNC`（默认 1）：explicit_no_sync 且 local_t>64 时 `t_max = local_t`（跳过 all_reduce + tolist）。
+- 测试 epzs1/epzs2：**init 时 `No available memory for the cache blocks`**。memory profiling 里 peak_torch_memory
+  **70.33 GiB**（成功 tlgcln 为 63.08 GiB）→ 多 ~7 GiB：zero_sync 放宽后 `_get_scratch` 的 key 含 n_slots（profile 阶段
+  n_slots 大 = 4×16384×6≈393k → rx_buf ~2GB 等），且与 prefill n_slots 不同的 key 各留一份 → 峰值撑爆 KV 预算。
+  ⇒ 需修：scratch 按最大 size 复用（key 里不要 n_slots），或只在 prefill 真调用时才放开 zero_sync。
+- 回答用户：尾部干扰——下游以 psum[-1]=total_mine 为界（swiglu C kernel 对 n>=psum[-1] 清零输出、grouped tl 用
+  start/end=psum 写、combine 用 mine_tok 尾部 -1）→ 尾部旧数据安全；清零——不需要每次清 rx_buf，只有 fill_tail 填
+  ms/mt 尾部 -1 与 pad 的 send_slab。固定上界对 capture 有好处（形状静态可捕获），但 slab/all_gather 按上界放大；
+  `t_max=local_t`（EP prefill 各 rank token 相同）不浪费代价但形状每 step 变。
+
+### 2026-12-17 19:58 用户问：能否为 prefill 捕获 1K/4K/8K 三个形状，更长的切组合
+
+- 现状（读代码）：`model_runner.py:182` `run_cuda_graph = not is_prompt and self.use_cuda_graph and ...` → graph 只给 decode；
+  `CudaGraphRunner.capture` 用 `padding_seq_metadata(is_prompt=False)` + 按 batch_size 切 input_metadata tensors + `_run_model` + graph pool。
+- 要做的：① 允许 is_prompt 的 total_q ∈ {1024,4096,8192} 走 graph（pad seq 到这些形状）；② 造 prompt 的 placeholder seq
+  metadata（seqlen_q = 该形状 / num_reqs）；③ 形状静态化：t_max 用该形状的固定值（不是 local_t）→ n_slots 固定 →
+  dispatch/all_gather/rx_buf 大小固定（正是上一条 t_max 固定上界对 capture 的价值）；④ 每个 shape 一个 graph
+  （input_metadata device 张量在 replay 前 copy_ 新内容）；⑤ 长 prompt 切 chunk 后，chunk 的 q 形状相同只是
+  seqlen_k/block_table 内容变 → 同一 graph 可复用（只要形状=8K）。
+- 风险：prefill 路径里不能有 host sync（general grouped 路径的 `m_indices.tolist()`、`ep dispatch` 的 t_buf.tolist/
+  tot_buf.item() 等）——要确保 prefill 走 TL/psum 与 zero_sync 路径；显存要能塞下 3 个 graph 的 pool + 静态 metadata
+  （当前 memory profile peak 70.33 GiB 已把 KV 预算挤爆，得先修）。
+- 预期收益：省掉每层 Python 发射（wall 816 ms 中 CPU 大头），replay 一次 graph ~ 1 次调用；代价是 pad 到形状的浪费
+  （与 chunk=8K/16K 的 coding/harness 大 prompt 假设一致，浪费小）。
+
+### 2026-12-17 20:05 查证：xiaotu-sglang CUDA 线的 prefill graph
+
+- 上游 sglang 有 prefill CUDA graph：`cuda_graph_config.py` 的 `Phase.PREFILL` 支持 FULL/BREAKABLE/TC_PIECEWISE/DISABLED，
+  CUDA 默认 BREAKABLE（`default_prefill_backend()`，line 122）；FULL 是「按 num_tokens bucket 一张整前向图，replay 时
+  pad 到最近的 bucket，pad 浪费算运维的」（line 57-61 注释）。
+- 桶：`generate_prefill_cuda_graph_batch_sizes(max_bs)`（`arg_groups/cuda_graph_hook.py:622`）——
+  4..32@4 / 48..256@16 / 288..512@32 / 576..1024@64 / 1280..4096@256 / 4608..max_bs@512；`max_bs` 默认 =
+  `chunked_prefill_size`（非 MLA），MLA 假说下默认 2048（`arg_groups/memory_hook.py:229-233`）；DeepEP a2a 要求
+  bucket 是 8 的倍数（`cuda_graph_hook.py:463-478`）。
+- **xiaotu-sglang 的 A100 启动脚本显式 `--cuda-graph-backend-prefill disabled`**（`a100/launch_a100_ds41f.sh:210`）→
+  实际线上 A100 线的 prefill 也走 eager（只有 decode 图）。MUSA 线试过 prefill 图，QSA 后端捕获报
+  `QSA CUDA graph state is not initialized`（`dev-docs/JOURNAL.md:1394,1569`）。
+- 用户方案「1K/4K/8K 三段 + 余数拆组合」：浪费 ≤1K（按 1K 向上取整）而非 8K；代价是多个 chunk 各一次前向（图
+  replay 的 per-layer 开销/attn 重读 context）。sglang 走的是多桶（每 256/512 一档），不是 3 档。
+
+### 2026-12-17 20:28 EP zero_sync 试跑记录
+
+- epzs1/2（zero_sync 放宽 + tmax=local_t，TL=1, chunk=16K）: init OOM。peak_torch_memory 70.33 vs 63.08。
+- epzs3（加 `_get_grow_nd`：non-capturing zero_sync 的 rx/rsf/rw 改 grow-only，不再按 n_slots 各留一份）：仍 70.33 → 不是缓存重复。
+  根因：zero_sync 让下游张量行数 = n_slots = world*t_max*topk（= 4× 平均 total_mine）→ `gate_up_out`(n_slots×4608 bf16)、
+  `moe_out`(n_slots×5120 bf16)、`down_in`(n_slots×2304 fp8) 各 4× → 16K profile 时多 ~7 GiB。
+- epzs4（`DEEPINFER_MUSA_EP_ZERO_SYNC=0` 关掉 zero_sync，仅 tmax=local_t）：peak 回 63.08，但 **decode 图捕获失败**
+  `deep_ep_shim.py:417 total_mine = int(tot_buf.item()) → RuntimeError: operation not permitted when stream is capturing`
+  ⇒ decode 捕获依赖 zero_sync（capturing 分支 n_slots≤16384），不能整体关。
+- epzs5（`P7_SEQ_LEN=8192`，chunk=8K，zero_sync 开）：init 过但 `index_attn.py:252 assert 0 < topk_blocks <= ...` 挂
+  （max_model_len 被设成 8192 的 artifact，与本次改动无关）。
+- 现在改法：`DEEPINFER_MUSA_EP_ZERO_SYNC_MAX_SLOTS`（默认 262144）：explicit_no_sync 的 zero_sync 只在 n_slots ≤ 该上限时启用
+  （16K profile 393216 > 261144 → 走 .item() 同步，peak 回 63；1024 prefill 24576、8192 prefill 196608 → zero_sync 开）。
+- 跑 epzs6（TL=1, chunk=16K, 默认阈值）待结果。
+
+### 2026-12-17 20:40 EP zero_sync / tmax 交替 A/B（1024，ILV_N=3）
+
+- 新 probe `probe/r14_epzs_interleave_probe.py`（ILV_MODE=zs|tmax；每对交替设置 env，同一进程内 step）。
+- `ILV_MODE=zs`（DEEPINFER_MUSA_EP_ZERO_SYNC 0/1）：off 中位 3199.1（[3264.5,3196.1,3199.1]），
+  on 中位 3240.8（[3256.4,3240.8,3235.9]）→ **zero_sync 没有收益（~+1.3%）**，3 对里 2 对 on 更慢。
+  ⇒ 去掉 `tot_buf.item()` 同步并不能压缩 wall —— 这个同步点不在关键路径上（CPU 在那里等并没挡住 GPU）。
+- 另一个：epzs6（TL=1 + zero_sync on + tmax no-sync on，chunk=16K）：1024 **872.3** / 8192 **3558.2**（tlgcln 871.0 / 3276.5）
+  → 8192 反而慢 ~9%。待 tmax 交替结果分辨。
+- 已知边界：zero_sync 使下游张量行数=n_slots=4×total_mine（内存 ×4）；16K profile 会 OOM（peak 70.33）；
+  `DEEPINFER_MUSA_EP_ZERO_SYNC_MAX_SLOTS`（默认 262144）在 n_slots 超限时回退 .item() 同步。
+
+### 2026-12-17 20:42 EP host-sync 结论：去掉两个同步点，e2e 无收益（已回滚）
+
+- `ILV_MODE=tmax`（DEEPINFER_MUSA_EP_TMAX_NO_SYNC 0/1，1024，3 对）：off 中位 3199.8，on 3214.9 → 无收益（+0.5%）。
+- `ILV_MODE=zs`：off 3199.1，on 3240.8 → 无收益（+1.3%）。
+- ⇒ 每层 `t_buf.tolist()`（all_reduce+sync）与 `tot_buf.item()` 不在关键路径上；CPU 不是在这里等 GPU。
+  结合之前 wall≈816 / dev≈622 / self_cpu≈815 的数字，CPU 时间主要花在**逐 kernel 发射（~7000 次 launch）**上，
+  而不是这两次 D2H 同步 —— 所以接下来要压缩的是发射次数（prefill graph capture / 融合），不是同步点。
+- 已 `git checkout -- deepinfer/musa_ops/shims/deep_ep_shim.py` 回滚（无收益；zero_sync 还会把中间张量行数×4
+  导致 16K profile OOM）。probe `probe/r14_epzs_interleave_probe.py` 保留。
+
+### 2026-12-17 21:10 prefill CUDA graph 第一版（1K bucket 先验）
+
+- 设计：`PrefillCudaGraphRunner`（`deepinfer/worker/cuda_graph_runner.py`）——按 total_q bucket 捕获
+  「单请求、fresh prefill（seqlen_k==seqlen_q）」的整前向图：placeholder 序列 = 1 条 `total_q` token 的 prompt；
+  捕获用 `_run_model`（含 source→device `recursive_copy_` 的 H2D 拷贝），replay 前把真实 metadata
+  `recursive_copy_` 进 `input_metadata_source`。
+- 开关：`DEEPINFER_PREFILL_CUDA_GRAPH=1`（默认 False）、`DEEPINFER_PREFILL_CUDA_GRAPH_BUCKETS`（默认 "1024,4096,8192"）。
+- 选择条件（`_prepare_input_driver`）：is_prompt && prefill_graph_runner 存在 && num_reqs==1 && CP==1 &&
+  total_q ∈ buckets && seqlen_q==total_q && seqlen_k==total_q && multi_modal_data is None。
+  replay 走 `self.cuda_graph_runner.replay(cuda_graph_used)`（这样 `musa_graph_patch` 的 engram 预取钩子生效）。
+- `deep_ep_shim.py`：capturing 分支的 zero_sync 上限 16384 → 524288（否则 prefill 捕获时 n_slots=24576 会走 `.item()` →
+  捕获失败 `operation not permitted when stream is capturing`）。
+- 先试 buckets=1024（pfg1）验证能否捕获 + 数值；之后再 4K/8K。
+
+### 2026-12-17 21:58 pfg1..pfg7：prefill 图捕获 debug 记录
+
+- pfg1/2/3：**prefill 图捕获卡死**（warmup forward 里 `_dispatch` 的 `t_buf` all_reduce/tolist 处；faulthandler 栈：
+  r0/r1/r2 在 `deep_ep_shim.py:253`、r3 在 `:250`，GPU 某卡 100%）。原因：warmup 在 `graph_stream`（非默认流）上
+  跑整前向 → MCCL 的 collectives 在侧流上卡住（decode 图 capture warmup 也在侧流但 T≤128 未触发）。
+  修：warmup 改在默认流（`_run_model` 直接跑 + `torch.cuda.synchronize()`）→ 通过。
+- pfg4：placeholder token 用全 0（会全部路由到同一组专家）→ 换成 `np.random.default_rng(12345)`；
+  pfg5：placeholder 的 compressed_seq_data 要按 compressed tokenizer 编码（照 profile_run 的写法）→ 仍卡死（说明卡死是流的问题）。
+- pfg6：warmup 过后 capture 阶段 `recursive_copy_` 报 `TypeError: copy_(): ... not Tensor, not NoneType`
+  —— 前向在 **device metadata** 上填了派生字段（`compute_attn_info`: compressed_batch_mapping/kv_ca_index/
+  kv_swa_full_index/klen…），而 source 里这些字段是 None。
+- pfg7：去掉 get_clean_list 清除仍报同错 → 因为 device 侧派生字段被 warmup 填了。修：warmup 后重建
+  `input_metadata_device = source.recursive_fn(cuda)`，再捕获（捕获内的 forward 会重新算派生字段）。
+- pfg8 正在跑。
+
+### 2026-12-17 22:10 pfg8..pfg10：prefill 图捕获还差 capture-safe 的 compress 算子
+
+- pfg8：capture 阶段挂在 `tilelang_ops/musa/core_ops.py:81`：`cu_q = cu_seqlens_q.tolist()` 等 4 个 `.tolist()`
+  （设备张量 → host sync → `operation not permitted when stream is capturing`）。
+- 改 `core_ops.py`（MUSA tilelang ops）：加 `_PREFILL_CU_CACHE` —— capturing 时复用前一次 eager(warmup) 的
+  cu_q/cu_k/cu_c 列表（同形状）；loop 的 `sidx` 改成 device scalar `state_block_idx[i]`（不再 `sb = state_block_idx.tolist()`）。
+- pfg9：`state_cache[sidx, c_idx, 0] = score[src_idx]` 处仍报 capture sync → 改成 flat 1-D `index_put`
+  （`flat = state_cache.view(-1, D)`; `base = (sidx*state_token + c_idx)*2`; `flat[base] = ...`）。
+- pfg10 在跑。
+
+### 2026-12-17 22:20 pfg11/12：capture-safe 值回放机制（capture_cache）
+
+- 新文件 `deepinfer/musa_ops/capture_cache.py`：`HostValueReplay` —— eager(warmup) 时记录 host 读到的值，
+  capture 时按调用顺序回放（因为 capture 里 `tolist()/item()` 会报 `operation not permitted when stream is capturing`）。
+- `core_ops.py`（compress prefill）：cu_q/cu_k/cu_c 走 replay；`sidx` 用 device 标量 `state_block_idx[i]`，
+  state 写入改成 `rows = sidx.expand_as(c_idx); state_cache[rows, c_idx, 0] = ...`（1-D 高级索引；
+  4-D 上用 0-dim device 标量索引在 capture 下会触发 host sync，`view` 又因 state_cache 非 contiguous 失败）。
+- `mqa_logits_musa.fp8_fp4_mqa_logits`（index_attn 的 p_sum 计算）：ks_min/ks_max/klen_max 的 `.tolist()` 走 replay。
+- `PrefillCudaGraphRunner.capture`：每个 bucket `reset()` → warmup 记录 → `begin()` 回放 → capture → `end()`。
+- pfg11 失败于 `mqa_logits_musa.py:348 .tolist()`（index_attn 的 `fp8_fp4_mqa_logits`）→ 已在 pfg12 修。
+- pfg12 在跑。
+
+### 2026-12-17 22:35 备注：xiaotu-sglang A100 关 prefill graph 的原因（用户回忆）
+
+- 用户回忆：A100 上 `--cuda-graph-backend-prefill disabled` 是因为当时用 **CPU+GPU 混合 prefill**
+  （xiaotu-llm / QFNMX 的 CPU MoE 分担，见 `xiaotu-sglang/dev-docs/MIGRATION_DS41F_PLAN.md`：CPU prefill 与 GPU prefill 两套路径、
+  `QFNMX_MOE_MODE=prefill_gpu`），CPU 侧参与前向计算 → 整前向图捕获不适用。
+- 这解释了我们 sglang-src 里 CUDA 默认 BREAKABLE、但 A100 launcher 显式 disabled 的现象；deepinfer-musa 是纯 GPU EP
+  前向，没有这个约束，所以 prefill 图捕获仍值得试。
+
+### 2026-12-17 23:40 pfg13..pfg21：prefill 捕获的 capture-safe 清单（逐个 sync 点）
+
+每轮只差 [capture 下 `operation not permitted when stream is capturing`] 的下一个 host sync，逐个修：
+1. `capture_cache.HostValueReplay.begin()` 之前误调 `reset()`（清掉 warmup 记录的 frames）→ pfg12 "ran out of recorded values"；
+   改为只回绕 `_idx`（pfg13）。
+2. `kv_ops.py:_load` / `_rows_per_segment` / `_segment_dst_offsets`：`int(seg_lens.sum())` →
+   `kv_load_replay` 回放（pfg14）。
+3. `tile_kernels.quant.common.unpack_from_e2m1fn_x2` 的 `torch.tensor(-1.0, device=...)`（host copy）→
+   `musa_graph_patch.install()` 里换成 LUT gather（缓存 device LUT，warmup 建表）。
+   注意 `tile_kernels.torch.cast` 属性也是函数 `cast` → 必须从 `sys.modules` 取模块再打补丁（pfg15/16/17）。
+4. `deep_gemm_shim._grouped_gemm_impl` 的 general 路 `for g, end in enumerate(m_indices.tolist())`：
+   pfg18/19/20 查明是 **少数权重 b_sf 的 ue8m0 code = 125**（`[SWAR] bsf-validate max=125`，86 个 b_sf 中 6 个）→
+   swar112 的 sf code 上限 124（125 使 e4m3 指数溢出到 16 → 撞符号位）→ 落 general 路（eager 靠 `tolist()` 能跑）。
+5. pfg21：曾试放开 `_PREFILL_GROUPED_MM_ON`（`torch._grouped_mm`）在 capturing 下走 → `torch._grouped_mm` 本身
+   capture 不支持（同错误）→ 已还原 `not capturing` 门；改为在 swar112 里 **平移 b_sf**：
+   `_bsf_swar112_shift`：mn≥113 且 mx≤125 时用 `b_sf-1`（每字节减 1；int32 减 0x01010101）dequant，
+   GEMM 后 `d.mul_(2.0)`（TL 分支把 ×2 并进 `d.mul_((2**-SHIFT)*2)`）。pfg22 在跑。
+
+## prefill graph: 回放 illegal memory access 定位（pfg53..pfg88）
+
+结论进展：**capture 成功、probe replay 挂在 MoE/MLP 路径**（不是 tail、不是 pre-loop）。
+
+排除项（都用 `DEEPINFER_MUSA_PFG_PROBE=1` + 单 bucket 1024 验证）：
+- pfg53：instantiate 后 sync OK → 故障在 replay。
+- pfg54~56（`PFG_LAYERS` 截断层数）：`nn.ModuleList` 替换 / num_layers 截断会让 capture 期 MCCL 挂（unjoined work）。
+  改用 `PFG_LAYERS` / `PFG_LAYERS_FROM`：把 layer.forward 换成 no-op（需 `.move()` 解 Movable，且实例属性 forward 不绑定 self）。
+- pfg73：全层 no-op 时 tail 的 `residual.pre_layer_mix` 报 None → 加 `DEEPINFER_MUSA_PFG_SKIP_TAIL`（layer 循环后直接 return）。
+- pfg78：**pre-loop only（全层 no-op + skip tail）→ replay OK** ⇒ 故障在 layer 体内。
+- pfg77：全层 + skip tail → 仍挂 ⇒ tail（dflash.update_main_cache / hc_post / output_norm）无关。
+- pfg71/69/68：活跃层 {20..24}、{0..29}、{0..38} 均挂；pfg72 {20..39} 挂；pfg74/76/81 只用 1 层或 25..39
+  会因共享 index/topk 拓扑 assert 或 capture 期 MCCL 挂（层数太少 capture 不稳，观察：≤2 层或 21 层时
+  `_combine` 的 reduce_scatter 在 capture 期报 MCCL/unjoined）。
+- pfg86：`PFG_NO_TIMERS=1`（capture 期把 cuda_timer.record 换成空 ctx）→ 仍挂 ⇒ 计时器无关。
+- pfg85/88：`DEEPINFER_MUSA_EP_BF16_COMBINE=0`（改为 f32 路）→ 需给 `valid_m.all()` 加 capturing 短路，
+  之后仍挂 ⇒ bf16 快合成/bucket kernel 不是唯一原因。
+- 单项 env 关掉都不解决：FAST_TOPK=0(pfg82)、DISABLE_FAST_SPARSE_MLA(pfg83)、FAST_FINALIZE=0(pfg84)、
+  FAST_LOAD_KV=0(pfg58)、FAST_MHC=0(pfg57 形状错)、MEGA_MOE=0/ MEGA_MHC=0(pfg46/47)。
+- **pfg87：`PFG_SKIP_MLP=1` + 活跃层 {20..24} → replay OK** ⇒ 故障在 **MoE/MLP 前向**（attn 正常）。
+  注意 skip-mlp 必须把 hidden_states 设成 tensor（`hidden_states_bf16`），否则 hc_post 收到 NormedHidden tuple 报错。
+- 观察：prefill graph 里 MCCL kernel 是 `imcclDevKernel_{AllGather,ReduceScatter_Sum_bf16}_RING_SIMPLE`，
+  decode graph 是 `..._RING_LL`；`*_SIMPLE` 是否 graph 安全未验证。
+- 排障旋钮（临时，最后要清）：`PFG_LAYERS` / `PFG_LAYERS_FROM` / `PFG_SKIP_TAIL`（deepseek.py）/
+  `PFG_SKIP_MLP` / `PFG_SKIP_ATTN`（decoder_layer.py）/ `PFG_NO_TIMERS` / `PFG_SYNC_AFTER_INSTANTIATE` /
+  `PFG_WARMUP_STREAM`（cuda_graph_runner.py）。
+
+### pfg89~99：根因锁到 MoE gate 的 mp31 fast path（并给了可用解法）
+
+- pfg89 `FAST_SWIGLU=0` 仍挂；**pfg90 `DEEPINFER_MUSA_FAST_GATE=0` → probe replay OK**。
+- pfg93 `FAST_GATE_BF16_MM=0`（gate 仍走 mp31）仍挂 ⇒ 不是 bf16 `torch.mm`，是 `gate_topk_post_musa` 那个 kernel。
+- pfg87 `PFG_SKIP_MLP=1` OK、pfg95/96 `PFG_MLP_GATE_ONLY=1` 挂 ⇒ 差异就在 `gate_forward` 这一句。
+- 但 lo 级复现 `scripts/pfg_gate_repro.py`（同 args：T=1024/E=192/K=6、bias/img_bias/img_mask/fr/pm/lc、
+  out 用大 buffer 切片）单卡 capture+replay **通过**；pfg97 打印出模型里 args 完全一致
+  （idx (1024,6) int32 stride(6,1)，w (1024,6) f32，pm (192,33) musa、lc (192,) musa）。
+  ⇒ 故障依赖多卡/整图上下文（未定），暂用**限定范围的回退**绕开：
+- 解法（已落地）：`deep_gemm_shim.bf16_mega_gate` 的 fast 分支加 `DEEPINFER_MUSA_PPF_FALLBACK_GATE` 开关；
+  `PrefillCudaGraphRunner.capture` 在 warmup+capture 期间设该 env（结束后恢复），
+  即**只让 prefill 图走 torch 回退 gate**，decode 图/普通 eager 步仍用 fast gate。
+- pfg98（`FAST_GATE=0` 全局）+ 三桶图：bench 通过，T=1024 510.9ms、T=8192 3032.4ms，
+  但 decode 退化到 60→91ms/tok ⇒ 证实需要上面的“限定范围”。
+- **pfg99（限定回退 + 三桶图 1024/4096/8192，TL_GROUPED_MAX=262144）**：
+  T=1024 **480.3ms**（eager 843~871，对照 755.7）、T=8192 **3004.2ms**（eager 3255~3263）；
+  BS1 decode 60.78ms/tok、BS1 wall16 1104.5ms、GREEDY64 3988.1ms（≈基线）；
+  GOLDEN CHECK 与基线一致（greedy64_prefix_match=0, p8_first_tok_match=2）。
+- 待确认：重复测量（pfg100 对照 / pfg101 复测）；8192 桶收益只有 ~8%，需要看瓶颈。
+
+### 复测确认（pfg100 对照 / pfg101 复测，同一会话）
+
+| run | T=1024 | T=8192 | BS1 decode | GREEDY64 |
+|---|---|---|---|---|
+| pfg99 图开 | 480.3 ms | 3004.2 ms | 60.78 ms/tok | 3988.1 ms |
+| pfg101 图开复测 | 487.0 ms | 3010.6 ms | 60.40 ms/tok | 3958.5 ms |
+| pfg100 图关（本次 eager 对照） | 805.4 ms | 3246.7 ms | — | — |
+
+⇒ T=1024 **1.65~1.68×**（480/487 vs 805），T=8192 **~8%**（3004/3011 vs 3247），decode 无退化；
+两次图开数字一致（±1.5%），GOLDEN CHECK 两次都与基线相同。

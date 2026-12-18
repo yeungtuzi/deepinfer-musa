@@ -12,12 +12,60 @@ import torch
 logger = logging.getLogger(__name__)
 _INSTALLED = False
 
+_FP4_LUT_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def _patch_fp4_unpack_capture_safe() -> None:
+    """Replace ``tile_kernels.quant.common.unpack_from_e2m1fn_x2`` with a LUT gather.
+
+    The original builds scalar tensors with ``torch.tensor(..., device=n.device)`` (host copy), which MUSA
+    rejects inside graph capture (``operation not permitted when stream is capturing``). The LUT is cached
+    per device and is first built on the (eager) warmup call.
+    """
+    try:
+        from tile_kernels.quant import common as tk_common
+    except Exception as exc:  # pragma: no cover - partial environments
+        logger.debug("tile_kernels fp4 unpack patch skipped: %s", exc)
+        return
+    if getattr(tk_common, "_musa_capture_safe_fp4_unpack", False):
+        return
+    lut_cache: dict = {}
+
+    def _lut(device: torch.device) -> torch.Tensor:
+        t = lut_cache.get(device)
+        if t is None:
+            t = torch.tensor(_FP4_LUT_VALUES, dtype=torch.float32, device=device)
+            lut_cache[device] = t
+        return t
+
+    def unpack_from_e2m1fn_x2(x: torch.Tensor, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        lut = _lut(x.device)
+        lo = lut[(x & 0x0F).to(torch.int64)]
+        hi = lut[((x >> 4) & 0x0F).to(torch.int64)]
+        y = torch.stack([lo, hi], dim=-1).reshape(*x.shape[:-1], x.shape[-1] * 2)
+        return y.to(out_dtype)
+
+    tk_common.unpack_from_e2m1fn_x2 = unpack_from_e2m1fn_x2
+    tk_common._musa_capture_safe_fp4_unpack = True
+    # NOTE: `tile_kernels.torch.cast` is also re-exported as the *function* `cast`, so get the module from
+    # sys.modules (never `from tile_kernels.torch import cast`).
+    import sys as _sys
+
+    try:
+        import tile_kernels.torch.cast  # noqa: F401  (ensures the module is loaded)
+    except Exception:  # pragma: no cover
+        pass
+    tk_cast = _sys.modules.get("tile_kernels.torch.cast")
+    if tk_cast is not None:
+        tk_cast.unpack_from_e2m1fn_x2 = unpack_from_e2m1fn_x2
+
 
 def install() -> None:
     """Wrap ``CudaGraphRunner.{capture,replay}`` to pre-allocate and prefetch host Engram tables."""
     global _INSTALLED
     if _INSTALLED:
         return
+    _patch_fp4_unpack_capture_safe()
     try:
         from deepinfer.worker.cuda_graph_runner import CudaGraphRunner
     except Exception as exc:  # pragma: no cover - partial environments

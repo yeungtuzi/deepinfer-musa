@@ -78,17 +78,20 @@ def compress_and_update_state_prefill_tl(
         del compressed_batch_mapping
         kv_compressed.zero_()
         state_token = state_cache.shape[1]
-        cu_q = cu_seqlens_q.tolist()
-        cu_k = cu_seqlens_k.tolist()
-        cu_c = cu_compressed_seqlens_q.tolist()
-        sb = state_block_idx.tolist()
+        from deepinfer.musa_ops.capture_cache import compress_prefill_replay
+
+        cu_q, cu_k, cu_c = compress_prefill_replay.get(
+            lambda: (cu_seqlens_q.tolist(), cu_seqlens_k.tolist(), cu_compressed_seqlens_q.tolist())
+        )
         score_slice = torch.empty((COMPRESS_RATIO, DIM), device=score.device, dtype=score.dtype)
         latent_slice = torch.empty((COMPRESS_RATIO, DIM), device=latent.device, dtype=latent.dtype)
 
         for i in range(len(cu_q) - 1):
             qs, qe = cu_q[i], cu_q[i + 1]
             ks, ke = cu_k[i], cu_k[i + 1]
-            sidx, cstart = sb[i], cu_c[i]
+            # device scalar index (works inside graph capture; a host int from .tolist() would sync)
+            sidx = state_block_idx[i]
+            cstart = cu_c[i]
             qlen, klen = qe - qs, ke - ks
             qstart = klen - qlen
             blk_start = qstart // COMPRESS_RATIO
@@ -133,8 +136,11 @@ def compress_and_update_state_prefill_tl(
                     if (HAS_INDEX and mirror_cp_reverse_index is not None)
                     else orig
                 )
-                state_cache[sidx, c_idx, 0] = score[src_idx]
-                state_cache[sidx, c_idx, 1] = latent[src_idx]
+                # 1-D advanced index (same shape for both index tensors; a 0-dim device index vector with
+                # a 1-D one mixed in triggers a host sync inside capture on MUSA)
+                rows = sidx.expand_as(c_idx)
+                state_cache[rows, c_idx, 0] = score[src_idx]
+                state_cache[rows, c_idx, 1] = latent[src_idx]
 
     return _prefill
 

@@ -8,6 +8,8 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
+import os
+
 import torch
 
 from deepinfer import PLATFORM
@@ -267,7 +269,12 @@ class CUDATimer(BaseTimer):
                     start_event.synchronize()
                     end_event.synchronize()
                     s = event_scale if event_scale is not None else 1.0
-                    total_time_ms += start_event.elapsed_time(end_event) * s
+                    try:
+                        total_time_ms += start_event.elapsed_time(end_event) * s
+                    except RuntimeError as exc:
+                        if os.environ.get("DEEPINFER_MUSA_TIMER_DEBUG", "0") != "0":
+                            print(f"[TIMER] elapsed failed name={name!r} nb={non_blocking} n={len(name_events)} err={exc}", flush=True)
+                        raise
                 else:
                     remaining.append((start_event, end_event, event_scale))
             if remaining:

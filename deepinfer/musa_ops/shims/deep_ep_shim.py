@@ -356,7 +356,9 @@ class EPBuffer:
                             blk_tmp = torch.empty((256 * n_local,), dtype=torch.int32, device=device)
                         ms_buf = torch.empty((n_slots,), dtype=torch.int64, device=device)
                         mt_buf = torch.empty((n_slots,), dtype=torch.int64, device=device)
-                    zero_sync = ((explicit_no_sync and n_slots <= 512) or (capturing and n_slots <= 16384)) and os.environ.get("DEEPINFER_MUSA_EP_ZERO_SYNC", "1") != "0"
+                    # prefill CUDA-graph capture uses this branch too: allow the large n_slots (= world*t_max*topk)
+                    # of captured prefill buckets while capturing (no .item() allowed inside graph capture).
+                    zero_sync = ((explicit_no_sync and n_slots <= 512) or (capturing and n_slots <= 524288)) and os.environ.get("DEEPINFER_MUSA_EP_ZERO_SYNC", "1") != "0"
                     if n_slots > 0 and mp31_gemm_musa.ep_route_plan_musa(
                         recv_slab, off_idx, row_bytes,
                         n_tok, topk, rank, n_local, num_experts,
@@ -606,7 +608,7 @@ class EPBuffer:
                 partial_all.zero_()
                 if x.shape[0] > 0:
                     valid_m = (handle.mine_tok >= 0) & (handle.mine_tok < partial_all.shape[0])
-                    if valid_m.all():
+                    if torch.cuda.is_current_stream_capturing() or valid_m.all():
                         partial_all.index_add_(0, handle.mine_tok, x.float())
                     elif valid_m.any():
                         partial_all.index_add_(0, handle.mine_tok[valid_m], x[valid_m].float())

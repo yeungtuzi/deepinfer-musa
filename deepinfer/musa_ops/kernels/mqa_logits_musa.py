@@ -339,14 +339,18 @@ def fp8_fp4_mqa_logits(q, kv, weights, ks, ke, max_seqlen_k: int = 0, *, dim: in
     if T == 0:
         w_out = _resolve_out_width(max_seqlen_k, 0, "max_seqlen_k")
         return torch.empty((0, w_out), dtype=torch.bfloat16, device=q_bf.device)
-    ks_min, ks_max, klen_max = [
-        int(v)
-        for v in torch.stack([
-            ks[:T].min(dim=0).values,
-            ks[:T].max(dim=0).values,
-            (ke[:T] - ks[:T]).max(dim=0).values,
-        ]).tolist()
-    ]
+    from deepinfer.musa_ops.capture_cache import mqa_logits_replay
+
+    ks_min, ks_max, klen_max = mqa_logits_replay.get(
+        lambda: [
+            int(v)
+            for v in torch.stack([
+                ks[:T].min(dim=0).values,
+                ks[:T].max(dim=0).values,
+                (ke[:T] - ks[:T]).max(dim=0).values,
+            ]).tolist()
+        ]
+    )
     w_out = _resolve_out_width(max_seqlen_k, max(0, klen_max), "max_seqlen_k")
     if w_out == 0:
         return torch.empty((T, 0), dtype=torch.bfloat16, device=q_bf.device)

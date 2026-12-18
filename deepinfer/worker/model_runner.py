@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -31,7 +32,7 @@ from deepinfer.sequence import PLACEHOLDER_REQUEST_ID, SamplerOutput, SequenceDa
 from deepinfer.timer import cpu_timer, cuda_timer
 from deepinfer.utils import forbid_cuda_sync
 from deepinfer.worker.cache_engine import CacheEngine, GPUCacheInterface, get_kvstore_swa_block_size, get_num_state_slots
-from deepinfer.worker.cuda_graph_runner import CudaGraphData, CudaGraphRunner
+from deepinfer.worker.cuda_graph_runner import CudaGraphData, CudaGraphRunner, PrefillCudaGraphRunner
 from deepinfer.worker.decode_perf_cache import DecodePerfCache
 from deepinfer.worker.dflash_cuda_graph_runner import DFlashCudaGraphRunner
 from deepinfer.worker.zos_status import MetadataZOS
@@ -48,6 +49,9 @@ class MainModelOutput:
     model_output: CausalLMForwardOutput
     input_metadata: InputMetadata
     graph_size: int = 0
+
+
+_PREFILL_TIMER_EVENT_KEEPER: list = []
 
 
 class ModelRunner:
@@ -83,6 +87,7 @@ class ModelRunner:
             and self.nextn > 0
             and self.model_config.model_cfg.gpt.get("dflash_cfg") is not None
         )
+        self.prefill_graph_runner: PrefillCudaGraphRunner | None = None
         self.dflash_cuda_graph_runner: DFlashCudaGraphRunner | None = None
         if self.dflash_use_cuda_graph:
             self.dflash_cuda_graph_runner = DFlashCudaGraphRunner(
@@ -180,8 +185,39 @@ class ModelRunner:
             total_q = sum(seq.seqlen_q for seq in seq_metadata_list)
         is_prompt = seq_metadata_list[0].is_prompt
         run_cuda_graph = not is_prompt and self.use_cuda_graph and bool(self.cuda_graph_runner.graphs)
+        prefill_graph = None
+        if (
+            is_prompt
+            and self.prefill_graph_runner is not None
+            and num_reqs == 1
+            and PG.context_parallel_group().size() == 1
+        ):
+            seq = seq_metadata_list[0]
+            # NOTE: the entrypoint fills in `dict(image_bytes=[], image_sizes=[])` for text-only prompts,
+            # so "no multimodal" means *empty*, not None.
+            _mm = seq.multi_modal_data
+            _mm_empty = not _mm or (isinstance(_mm, dict) and not _mm.get("image_bytes") and not _mm.get("image_sizes"))
+            if (
+                total_q in self.prefill_graph_runner.graphs
+                and int(seq.seqlen_q) == total_q
+                and int(seq.seqlen_k) == total_q
+                and _mm_empty
+            ):
+                prefill_graph = self.prefill_graph_runner.graphs[total_q]
+            elif os.environ.get("DEEPINFER_MUSA_PFG_DEBUG", "0") != "0":
+                print(
+                    f"[PFG] miss total_q={total_q} seqlen_q={int(seq.seqlen_q)} seqlen_k={int(seq.seqlen_k)} "
+                    f"mm_empty={_mm_empty} buckets={self.prefill_graph_runner.buckets}",
+                    flush=True,
+                )
 
-        if run_cuda_graph:
+        if prefill_graph is not None:
+            run_cuda_graph = True
+            graph_size, cuda_graph_used = total_q, prefill_graph
+            meta = self._prepare_input_tensors(seq_metadata_list, metadata_zos=metadata_zos)
+            cuda_graph_used.input_metadata_source.recursive_copy_(meta)
+            input_metadata = self._graph_input_metadata(cuda_graph_used, num_reqs)
+        elif run_cuda_graph:
             graph_size, cuda_graph_used = self.cuda_graph_runner.select(total_q)
             self._prepare_input_tensors(
                 seq_metadata_list + self.cuda_graph_runner.padding_seq_metadata_list[: graph_size - total_q],
@@ -324,7 +360,10 @@ class ModelRunner:
             forbid_cuda_sync(),
         ):
             if run_cuda_graph:
-                model_output = self.cuda_graph_runner.replay(cuda_graph_used)
+                if input_metadata.is_prompt and self.prefill_graph_runner is not None:
+                    model_output = self.prefill_graph_runner.replay(cuda_graph_used)
+                else:
+                    model_output = self.cuda_graph_runner.replay(cuda_graph_used)
             else:
                 model_output = self.model(kv_caches=kv_caches, input_metadata=input_metadata)
 
@@ -400,6 +439,35 @@ class ModelRunner:
             last_output_token=0,
             last_accepted_token=[],
             last_next_n_token=[] if is_prompt else nextn_pad_token_id,
+        )
+
+    def _prefill_placeholder_seq_metadata(self, total_q: int) -> SequenceMetadata:
+        import numpy as np
+
+        n_blocks = (int(total_q) + self.block_size - 1) // self.block_size
+        rng = np.random.default_rng(12345)
+        if self.model_config.use_compressed_tokenizer:
+            prompt_ids = rng.integers(0, len(CompressedTokenizer.lookup_table), size=int(total_q), dtype=np.int32)
+            compressed_prompt_ids = CompressedTokenizer.encode(prompt_ids).tolist()
+        else:
+            prompt_ids = rng.integers(0, self.vocab_size, size=int(total_q)).tolist()
+            compressed_prompt_ids = prompt_ids
+        return SequenceMetadata(
+            request_id=PLACEHOLDER_REQUEST_ID,
+            seq_id=0,
+            is_prompt=True,
+            seq_data=SequenceData(prompt_ids.tolist() if hasattr(prompt_ids, "tolist") else prompt_ids),
+            compressed_seq_data=SequenceData(compressed_prompt_ids),
+            multi_modal_data=None,
+            sampling_params=SamplingParams(temperature=0.0),
+            block_table=list(range(n_blocks)),
+            seqlen_q=int(total_q),
+            seqlen_k=int(total_q),
+            last_output_token=0,
+            last_accepted_token=[],
+            last_next_n_token=[],
+            mtp_info_write_slot=0,
+            state_id=0,
         )
 
     def _build_prompt_profile_seq_lens(self, max_num_seqs: int, max_num_batched_tokens: int) -> tuple[list[int], list[int]]:
@@ -524,6 +592,42 @@ class ModelRunner:
             prepare_input_fn=self._prepare_input_tensors,
             padding_seq_metadata=self._placeholder_seq_metadata(is_prompt=False),
         )
+
+        if envs.DEEPINFER_PREFILL_CUDA_GRAPH:
+            from deepinfer.model_executor.parallel_utils.userbuffer import userbuffer
+
+            buckets = [int(b) for b in envs.DEEPINFER_PREFILL_CUDA_GRAPH_BUCKETS.split(",") if b.strip()]
+            engram_buf = getattr(userbuffer, "engram", None)
+            self.prefill_graph_runner = PrefillCudaGraphRunner(buckets)
+            if engram_buf is not None:
+                engram_buf._capturing_warmup = True
+            # cuda_timer.record() contexts inside the forward record torch Events; the ones captured into
+            # the graph become graph event-record nodes and come back as "invalid resource handle" on the
+            # first flush_out, so drop everything the capture phase accumulated.
+            saved_timer_events = dict(cuda_timer.events)
+            try:
+                self.prefill_graph_runner.capture(
+                    model=self.model,
+                    kv_caches=kv_caches,
+                    prepare_input_fn=self._prepare_input_tensors,
+                    make_placeholder=self._prefill_placeholder_seq_metadata,
+                )
+            finally:
+                if engram_buf is not None:
+                    engram_buf._capturing_warmup = False
+                # The events recorded during warmup+capture must stay ALIVE: the captured graph keeps
+                # event-record nodes referencing them, and freeing the torch Events makes the first replay
+                # come back with "illegal memory access". Park them here instead of dropping them.
+                kept = []
+                for name, name_events in cuda_timer.events.items():
+                    old_events = saved_timer_events.get(name)
+                    if old_events is None:
+                        kept.extend(name_events)
+                    else:
+                        kept.extend(name_events[len(old_events):])
+                _PREFILL_TIMER_EVENT_KEEPER.extend(kept)
+                cuda_timer.events.clear()
+                cuda_timer.events.update(saved_timer_events)
 
         elapsed_time = time.perf_counter() - start_time
         logger.info(f"All graph capturing finished in {elapsed_time:.1f}s.")

@@ -51,6 +51,13 @@ def _gather_segments(
     return torch.where(nonempty, g, 0)
 
 
+def _seg_lens_total(seg_lens: torch.Tensor) -> int:
+    """Host total of seg_lens (replayed from the warmup pass during graph capture)."""
+    from deepinfer.musa_ops.capture_cache import kv_load_replay
+
+    return kv_load_replay.get(lambda: int(seg_lens.sum()))
+
+
 def _rows_per_segment(seg_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Segment id and in-segment row of every destination row, in destination order.
 
@@ -58,12 +65,15 @@ def _rows_per_segment(seg_lens: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     so the owner of row ``k`` is the number of segment ends ``<= k``. Both outputs have length
     ``seg_lens.sum()``; nothing of size ``num_segments * block_size`` is materialised (T13h).
     """
-    total = int(seg_lens.sum())
+    total = _seg_lens_total(seg_lens)
+    n_seg = int(seg_lens.shape[0])
     flat = torch.arange(total, dtype=torch.int64, device=seg_lens.device)
     ends = torch.cumsum(seg_lens, 0)
     # `searchsorted(right=True)` maps a row to its owning segment. MUSA has no ranking kernel here,
     # so boolean sums (whose kernels are unexercised in this build) stay off the path.
-    seg_id = torch.searchsorted(ends, flat, right=True)
+    # NOTE: `total` is frozen at capture time (host read); clamp so a prefill-graph replay whose
+    # real seg_lens sum differs from the capture's cannot index past the last segment.
+    seg_id = torch.searchsorted(ends, flat, right=True).clamp_(max=max(n_seg - 1, 0))
     starts = ends - seg_lens
     return seg_id, flat - starts[seg_id]
 
@@ -75,7 +85,7 @@ def _segment_dst_offsets(dst_offsets: torch.Tensor, seg_lens: torch.Tensor) -> t
     and its ``nonzero`` reduction: the row count and the order are identical, the temporaries are
     ``total_tokens`` instead of ``num_segments * block_size`` (T13h, see §15 of T13_FIRST_RUN.md).
     """
-    if int(seg_lens.sum()) == 0:
+    if _seg_lens_total(seg_lens) == 0:
         return dst_offsets.new_empty(0)
     seg_id, row_in_seg = _rows_per_segment(seg_lens)
     return dst_offsets[seg_id] + row_in_seg
@@ -88,7 +98,7 @@ def _segment_src_offsets(src_begins: torch.Tensor, seg_lens: torch.Tensor) -> to
     ``src_begins.unsqueeze(1) + arange(block_size)``; every segment contributed the same prefix
     ``[0, seg_lens[i])``, so the flat result is ``src_begins[seg] + row_in_seg``.
     """
-    if int(seg_lens.sum()) == 0:
+    if _seg_lens_total(seg_lens) == 0:
         return src_begins.new_empty(0)
     seg_id, row_in_seg = _rows_per_segment(seg_lens)
     return src_begins[seg_id] + row_in_seg
@@ -186,12 +196,12 @@ def load_paged_kv_cache_tl(
         seg_lens = (load_segments[:, 2] - load_segments[:, 1]).to(torch.int64)
         dst_offsets = load_segments[:, 3].to(torch.int64)
 
-        if int(seg_lens.sum()) == 0:
+        if _seg_lens_total(seg_lens) == 0:
             return
 
         # Rows come out in destination order, so compute segment mapping once (1 sync, not 3).
         seg_of_row, row_in_seg = _rows_per_segment(seg_lens)
-        dst_valid = dst_offsets[seg_of_row] + row_in_seg
+        dst_valid = (dst_offsets[seg_of_row] + row_in_seg).clamp_(max=max(int(kv.shape[0]) - 1, 0))
         safe_off = (src_begins[seg_of_row] + row_in_seg).clamp(0, block_size - 1)
         exp_blk = safe_blk[seg_of_row].unsqueeze(1)
         nonempty_rows = (src_block_ids[seg_of_row] != -1)[:, None]
