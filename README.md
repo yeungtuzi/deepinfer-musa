@@ -162,12 +162,26 @@ Measured on 4 SM100 GPUs for prefill and 64 for decode — each within one scale
   capture, so the captured graph uses the torch gate fallback; decode graphs and eager steps keep the fast gate.
 - **Gains:** `T=1024` ×1.65–1.68 (805 → 480/487 ms), `T=4096` ×1.21 (1,900 → 1,568 ms),
   `T=8192` ~8% (3,247 → 3,004/3,011 ms), decode and `GREEDY64` unchanged.
+- **Bucket choice (measured 2026-12-18, 4× S5000, `P7_PREFILL_LENS=1024,4096,4500,8192`):** the first captured
+  prefill bucket must be a small one — capturing 4096 or 8192 alone hangs in the EP `reduce_scatter` during
+  capture (MCCL "unhandled musa error", ~330 s), a 1024 anchor fixes it. With the anchor kept:
+
+  | buckets | Prefill 1024 | 4096 | 4500 | 8192 | VRAM | capture |
+  |---|---:|---:|---:|---:|---:|---:|
+  | eager (graph off) | 805 ms | 1,900 ms | 2,065 ms | 3,247 ms | — | — |
+  | `1024,4096` (+chunk) | 478 ms | **1,558 ms** | 2,132 ms | 3,845 ms | 73.7 GiB | 9.2 s |
+  | `1024,8192` (+chunk) | 474 ms | 1,906 ms | 2,074 ms | **3,000 ms** | 78.1 GiB | 13.6 s |
+  | `1024,4096,8192` | 479 ms | 1,563 ms | 2,065 ms | 2,999 ms | 78.7 GiB | 19.2 s |
+
+  **Recommended: `DEEPINFER_PREFILL_CUDA_GRAPH_BUCKETS=1024,8192`** (fixed 8K shape): it wins on the expensive
+  8K case (3,000 vs 3,845 ms, 22% faster than the fixed-4K config) and ties at 4.5K; 4K prompts pay +350 ms.
 - **Bucket-aligned splitting (experimental, off by default):** `LLMEngine._prefill_graph_chunk_checkpoints`
-  writes `chunk_checkpoints` so one prompt is chunked at bucket boundaries (4,500 → 4,096 + 404); enable with
-  `DEEPINFER_PREFILL_GRAPH_CHUNK=1`. The fresh chunk replays its graph (`[PFG] miss` shows only the 404 tail),
-  but the tail runs eager with context: 2,137–2,224 ms vs 2,055–2,110 ms for one eager step, i.e. ~5% slower,
-  so it stays off until a context-aware tail graph exists. A single 13,000-token step OOMs with the current
-  KV budget (814 MiB request, 361 MiB free).
+  writes `chunk_checkpoints` so a prompt longer than the largest bucket is chunked at that bucket
+  (`DEEPINFER_PREFILL_GRAPH_CHUNK=1`). Only the largest bucket is used as a chunk size; smaller buckets are
+  exact-size hits. The fresh chunk replays its graph, but the tail runs eager with context: 4,500 → 4,096+404
+  costs 2,132–2,181 ms vs 2,055–2,110 ms for one eager step (~5% slower), and 8,192 under a 4K config costs
+  3,845 ms vs 3,247 ms eager, so splitting stays off until a context-aware tail graph exists. A single
+  13,000-token step OOMs with the current KV budget (814 MiB request, 361 MiB free).
 
 - **Reproduce & Docs:** Run [bench_bs_sweep.py](scripts/bench_bs_sweep.py) (`source scripts/env_musa.sh && SWEEP_PROMPT_MODE=realistic DEEPINFER_USE_NEXTN_DECODE=3 DEEPINFER_ENABLE_MTP_VARLEN=1 python3 scripts/bench_bs_sweep.py`) for 8-GPU aggregate `BS=1..256` sweeps, [plot_musa_pareto.py](scripts/plot_musa_pareto.py) to regenerate the MUSA Pareto charts, or [bench_p7.py](scripts/bench_p7.py) for per-GPU P7 suites and golden checks (`DEEPINFER_MUSA_MEGA_MOE=0` toggles back to MCCL/EP). See [MP31_KERNEL_DEV_GUIDE.md](docs/musa/MP31_KERNEL_DEV_GUIDE.md) and [P7_OPTIMIZATION_LOG.md](docs/musa/P7_OPTIMIZATION_LOG.md) for MUSA kernel architecture details and full optimization logs.
 

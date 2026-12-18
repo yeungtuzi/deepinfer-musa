@@ -487,15 +487,16 @@ class LLMEngine:
         )
         if not buckets:
             return None
+        # Only the largest bucket is used as a chunk size: smaller buckets serve exact-size hits (e.g. a
+        # 1024 anchor that keeps first-bucket capture from hanging), chunking by them would shred prompts.
+        chunk = buckets[0]
+        if prompt_len <= chunk:
+            return None
         checkpoints: list[int] = []
-        pos = 0
-        remaining = prompt_len
-        for bucket in buckets:
-            while remaining >= bucket:
-                pos += bucket
-                remaining -= bucket
-                if pos < prompt_len:
-                    checkpoints.append(pos)
+        pos = chunk
+        while pos < prompt_len:
+            checkpoints.append(pos)
+            pos += chunk
         return checkpoints or None
 
     @cpu_timer.record("add_request")
